@@ -4,8 +4,10 @@
 //! starts with an allowlisted prefix, or when that exact argv has been explicitly approved.
 //! Anything else is denied with `approval_required` and recorded as pending.
 
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use harness_core::messages::{ToolRequest, ToolResponse};
@@ -20,11 +22,11 @@ use crate::supervisor::ToolBroker;
 
 pub const MAX_COMMAND_OUTPUT_BYTES: usize = 64 * 1024;
 pub const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
-pub const MAX_COMMAND_TIMEOUT: Duration = Duration::from_secs(900);
+pub const MAX_COMMAND_TIMEOUT: Duration = Duration::from_secs(600);
 const MAX_ARGV: usize = 64;
 const MAX_ARG_BYTES: usize = 8 * 1024;
 
-const ENV_ALLOWLIST: &[&str] = &[
+pub(super) const ENV_ALLOWLIST: &[&str] = &[
     "PATH",
     "Path",
     "SystemRoot",
@@ -201,6 +203,41 @@ struct CmdArgs {
     argv: Vec<String>,
     cwd: Option<String>,
     timeout_seconds: Option<u64>,
+    #[serde(default)]
+    merged_output: bool,
+    #[serde(default)]
+    run_in_background: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BashArgs {
+    command: String,
+    timeout_seconds: Option<u64>,
+    description: Option<String>,
+    #[serde(default)]
+    run_in_background: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ShellArgs {
+    shell_id: String,
+}
+
+struct Background {
+    task: Option<tokio::task::JoinHandle<std::io::Result<CommandOutput>>>,
+    output: Arc<Mutex<super::shell::Output>>,
+    argv: Vec<String>,
+    cwd: String,
+    before: Option<Vec<String>>,
+}
+impl Drop for Background {
+    fn drop(&mut self) {
+        if let Some(task) = &self.task {
+            task.abort();
+        }
+    }
 }
 
 fn fail(code: &str, detail: impl std::fmt::Display) -> ToolResponse {
@@ -230,6 +267,11 @@ pub struct RepoCommandBroker {
     default_timeout: Duration,
     timeout_limit: Duration,
     pending: Vec<Vec<String>>,
+    cwd: PathBuf,
+    jobs: BTreeMap<String, Background>,
+    finished: BTreeMap<String, Value>,
+    allow_output: bool,
+    allow_kill: bool,
     approval_store: Option<(
         harness_store::Store,
         harness_core::domain::RunId,
@@ -253,13 +295,18 @@ impl RepoCommandBroker {
             default_timeout: DEFAULT_COMMAND_TIMEOUT,
             timeout_limit: MAX_COMMAND_TIMEOUT,
             pending: Vec::new(),
+            cwd: PathBuf::from("."),
+            jobs: BTreeMap::new(),
+            finished: BTreeMap::new(),
+            allow_output: allowed_tools.iter().any(|t| t == "cmd.output"),
+            allow_kill: allowed_tools.iter().any(|t| t == "cmd.kill"),
             approval_store: None,
         })
     }
     pub fn with_task_timeout(mut self, timeout: Duration) -> Self {
         let timeout = timeout.clamp(Duration::from_secs(1), Duration::from_secs(86_400));
-        self.default_timeout = timeout;
-        self.timeout_limit = timeout;
+        self.default_timeout = DEFAULT_COMMAND_TIMEOUT.min(timeout);
+        self.timeout_limit = Duration::from_secs(600).min(timeout);
         self
     }
 
@@ -284,6 +331,72 @@ impl RepoCommandBroker {
         self.commands.approve(argv);
     }
 
+    /// Normalize before permission evaluation. No command or directory change occurs
+    /// here; shell syntax becomes a distinct shell argv requiring its own approval.
+    pub fn normalize_request(&self, request: &ToolRequest) -> Result<ToolRequest, ToolResponse> {
+        if request.tool != "cmd.run" || !request.arguments.contains_key("command") {
+            return Ok(request.clone());
+        }
+        let args: BashArgs = serde_json::from_value(Value::Object(request.arguments.clone()))
+            .map_err(|e| fail("bad_arguments", e))?;
+        if args.description.as_ref().is_some_and(|s| s.len() > 2000) {
+            return Err(fail("bad_arguments", "description too long"));
+        }
+        let argv = super::shell::parse(&args.command).map_err(|e| fail("bad_arguments", e))?;
+        let cwd = self.cwd.to_string_lossy().replace('\\', "/");
+        let value = json!({"argv":argv, "cwd":cwd, "timeout_seconds":args.timeout_seconds, "merged_output":true, "run_in_background":args.run_in_background});
+        Ok(ToolRequest {
+            tool: "cmd.run".into(),
+            arguments: value.as_object().expect("object").clone(),
+        })
+    }
+
+    fn change_directory(&mut self, cwd: &Path, argv: &[String]) -> ToolResponse {
+        if argv.len() != 2 {
+            return fail(
+                "bad_arguments",
+                "cd requires exactly one worktree directory",
+            );
+        }
+        let requested = Path::new(&argv[1]);
+        let relative = if requested.is_absolute() {
+            match requested.strip_prefix(self.policy.root()) {
+                Ok(p) => p.to_owned(),
+                Err(_) => return fail("path_denied", "cd cannot leave the worktree"),
+            }
+        } else {
+            cwd.strip_prefix(self.policy.root())
+                .unwrap_or(Path::new(""))
+                .join(requested)
+        };
+        let mut normalized = PathBuf::new();
+        for component in relative.components() {
+            match component {
+                Component::Normal(p) => normalized.push(p),
+                Component::CurDir => {}
+                Component::ParentDir if normalized.pop() => {}
+                _ => return fail("path_denied", "cd cannot leave the worktree"),
+            }
+        }
+        if normalized.as_os_str().is_empty() {
+            normalized.push(".");
+        }
+        match self.policy.resolve_existing(&normalized.to_string_lossy()) {
+            Ok(p) if p.is_dir() => {
+                self.cwd = normalized;
+                ToolResponse {
+                    ok: true,
+                    result: Some(
+                        json!({"exit_code":0,"stdout":"","stderr":"","cwd":self.cwd,"truncated":false}),
+                    ),
+                    error: None,
+                }
+            }
+            Ok(_) => fail("bad_arguments", "cd target is not a directory"),
+            Err(e) => fail("path_denied", e),
+        }
+    }
+
     async fn remove_command_artifacts(&self, before: &[String]) -> Result<usize, String> {
         let root = self.policy.root();
         let created: Vec<String> = crate::diff_gate::untracked_paths(root)
@@ -301,6 +414,83 @@ impl RepoCommandBroker {
                 .map_err(|e| e.to_string())?;
         }
         Ok(created.len())
+    }
+
+    /// Called after the agent exits, before verification. Aborting the task drops its
+    /// ManagedChild, which kills the complete process group; awaiting observes cleanup.
+    pub async fn shutdown_background(&mut self) {
+        for (_, mut job) in std::mem::take(&mut self.jobs) {
+            if let Some(task) = job.task.take() {
+                task.abort();
+                let _ = task.await;
+            }
+        }
+    }
+
+    async fn shell_control(&mut self, request: &ToolRequest) -> ToolResponse {
+        let args: ShellArgs = match serde_json::from_value(Value::Object(request.arguments.clone()))
+        {
+            Ok(a) => a,
+            Err(e) => return fail("bad_arguments", e),
+        };
+        if let Some(result) = self.finished.get(&args.shell_id) {
+            return ToolResponse {
+                ok: true,
+                result: Some(result.clone()),
+                error: None,
+            };
+        }
+        let Some(job) = self.jobs.get(&args.shell_id) else {
+            return fail("not_found", "unknown shell_id for this agent");
+        };
+        let kill = request.tool == "cmd.kill";
+        if !kill && job.task.as_ref().is_some_and(|task| !task.is_finished()) {
+            let (output, truncated) = match job.output.lock() {
+                Ok(output) => output.render(),
+                Err(_) => return fail("capture_failed", "shell output unavailable"),
+            };
+            return ToolResponse {
+                ok: true,
+                result: Some(
+                    json!({"shell_id":args.shell_id,"running":true,"stdout":output,"truncated":truncated}),
+                ),
+                error: None,
+            };
+        }
+        let mut job = self.jobs.remove(&args.shell_id).expect("owned job exists");
+        let task = job.task.take().expect("job has task");
+        if kill {
+            task.abort();
+        }
+        let outcome = task.await;
+        let (code, timed_out, output, truncated) = match outcome {
+            Ok(Ok(o)) => (o.exit_code, o.timed_out, o.stdout, o.truncated),
+            Err(e) if e.is_cancelled() && kill => {
+                let (output, truncated) = match job.output.lock() {
+                    Ok(output) => output.render(),
+                    Err(_) => return fail("capture_failed", "shell output unavailable"),
+                };
+                (None, false, output, truncated)
+            }
+            _ => return fail("shell_failed", "background shell execution failed"),
+        };
+        if let Some(before) = &job.before
+            && let Err(e) = self.remove_command_artifacts(before).await
+        {
+            return fail("cleanup_failed", e);
+        }
+        let result = json!({"shell_id":args.shell_id,"running":false,"killed":kill,"exit_code":code,"timed_out":timed_out,"stdout":output,"stderr":"","truncated":truncated,"argv":job.argv,"cwd":job.cwd});
+        if self.finished.len() >= 32
+            && let Some(old) = self.finished.keys().next().cloned()
+        {
+            self.finished.remove(&old);
+        }
+        self.finished.insert(args.shell_id, result.clone());
+        ToolResponse {
+            ok: true,
+            result: Some(result),
+            error: None,
+        }
     }
 
     async fn run(&mut self, request: &ToolRequest) -> ToolResponse {
@@ -372,6 +562,12 @@ impl RepoCommandBroker {
                 );
             }
         }
+        if args.merged_output && args.argv[0] == "cd" {
+            if args.run_in_background {
+                return fail("bad_arguments", "cd cannot run in background");
+            }
+            return self.change_directory(&cwd, &args.argv);
+        }
         let timeout = args
             .timeout_seconds
             .map_or(self.default_timeout, Duration::from_secs)
@@ -382,7 +578,48 @@ impl RepoCommandBroker {
         let before = crate::diff_gate::untracked_paths(self.policy.root())
             .await
             .ok();
-        let outcome = run_command(&cwd, &args.argv, timeout, MAX_COMMAND_OUTPUT_BYTES).await;
+        if args.run_in_background {
+            if self.jobs.len() >= 4 {
+                return fail(
+                    "shell_limit",
+                    "at most four background shells per agent; poll completed shells or kill one",
+                );
+            }
+            let process = match super::shell::Process::spawn(&cwd, &args.argv) {
+                Ok(p) => p,
+                Err(e) => return fail("spawn_failed", e),
+            };
+            let output = process.output.clone();
+            let id = uuid::Uuid::new_v4().to_string();
+            let task = tokio::spawn(process.finish(timeout));
+            self.jobs.insert(
+                id.clone(),
+                Background {
+                    task: Some(task),
+                    output,
+                    argv: args.argv,
+                    cwd: cwd
+                        .strip_prefix(self.policy.root())
+                        .unwrap_or(Path::new("."))
+                        .to_string_lossy()
+                        .into_owned(),
+                    before,
+                },
+            );
+            return ToolResponse {
+                ok: true,
+                result: Some(json!({"shell_id":id,"running":true})),
+                error: None,
+            };
+        }
+        let outcome = if args.merged_output {
+            match super::shell::Process::spawn(&cwd, &args.argv) {
+                Ok(process) => process.finish(timeout).await,
+                Err(e) => Err(e),
+            }
+        } else {
+            run_command(&cwd, &args.argv, timeout, MAX_COMMAND_OUTPUT_BYTES).await
+        };
         let removed = match before {
             Some(before) => self.remove_command_artifacts(&before).await,
             None => Ok(0),
@@ -396,12 +633,14 @@ impl RepoCommandBroker {
                 ok: true,
                 result: Some(json!({
                     "exit_code": o.exit_code,
+                    "argv": args.argv,
                     "timed_out": o.timed_out,
                     "duration_ms": u64::try_from(o.duration.as_millis()).unwrap_or(u64::MAX),
                     "stdout": o.stdout,
                     "stderr": o.stderr,
                     "truncated": o.truncated,
                     "removed_artifacts": removed,
+                    "cwd": cwd.strip_prefix(self.policy.root()).unwrap_or(Path::new(".")).to_string_lossy(),
                 })),
                 error: None,
             },
@@ -412,11 +651,23 @@ impl RepoCommandBroker {
 
 impl ToolBroker for RepoCommandBroker {
     async fn handle(&mut self, request: &ToolRequest) -> ToolResponse {
+        if matches!(request.tool.as_str(), "cmd.output" | "cmd.kill") {
+            if (request.tool == "cmd.output" && !self.allow_output)
+                || (request.tool == "cmd.kill" && !self.allow_kill)
+            {
+                return fail("tool_not_allowed", &request.tool);
+            }
+            return self.shell_control(request).await;
+        }
         if request.tool == "cmd.run" {
             if !self.allow_cmd {
                 return fail("tool_not_allowed", "cmd.run");
             }
-            return self.run(request).await;
+            let normalized = match self.normalize_request(request) {
+                Ok(r) => r,
+                Err(r) => return r,
+            };
+            return self.run(&normalized).await;
         }
         self.inner.handle(request).await
     }

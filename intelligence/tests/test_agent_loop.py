@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import shlex
 from pathlib import Path
 from typing import Any
 
@@ -77,11 +78,19 @@ class FakeBroker:
         if name == "repo.search":
             return ToolResponse(ok=True, result={"matches": [], "truncated": False})
         if name == "cmd.run":
-            exit_code = self.test_exit if args["argv"] == CHECK else 0
+            command = args.get("command", "")
+            if any(op in command for op in (" | ", "; rm", " && ", " > ", "$(")):
+                return ToolResponse(
+                    ok=False, error="approval_required: shell command needs approval"
+                )
+            argv = shlex.split(command) if command else args["argv"]
+            exit_code = self.test_exit if argv == CHECK else 0
             return ToolResponse(
                 ok=True,
                 result={
                     "exit_code": exit_code,
+                    "argv": argv,
+                    "cwd": ".",
                     "timed_out": False,
                     "stdout": "1 passed",
                     "stderr": "",
@@ -290,11 +299,11 @@ def test_permanent_turn_error_fails_task_with_reason() -> None:
     )
 
 
-def test_shell_operators_are_rejected_without_running() -> None:
+def test_shell_operators_are_delegated_for_rust_approval() -> None:
     broker = FakeBroker([[call("a", "Bash", command="pytest | tee log")], [text("ok")]])
     run(broker)
-    assert not [c for c in broker.broker_calls if c[0] == "cmd.run"]
-    assert "Shell operators" in results_of(broker.user_messages()[1])[0].content
+    assert [c for c in broker.broker_calls if c[0] == "cmd.run"]
+    assert "approval_required" in results_of(broker.user_messages()[1])[0].content
 
 
 def test_absolute_paths_outside_root_are_rejected() -> None:
@@ -319,13 +328,12 @@ def test_quoted_operators_are_ordinary_arguments() -> None:
     broker = FakeBroker([[call("a", "Bash", command=command)], [text("ok")]])
     run(broker)
     runs = [c for c in broker.broker_calls if c[0] == "cmd.run"]
-    assert runs == [
-        ("cmd.run", {"argv": ["python", "-c", "import app; assert app.add(1, 2) == 3"]})
-    ]
+    assert runs == [("cmd.run", {"command": command})]
     for bare in ("pytest; rm -rf x", "pytest && echo ok", "pytest > log", "echo $(whoami)"):
         broker = FakeBroker([[call("a", "Bash", command=bare)], [text("ok")]])
         run(broker)
-        assert not [c for c in broker.broker_calls if c[0] == "cmd.run"], bare
+        assert [c for c in broker.broker_calls if c[0] == "cmd.run"], bare
+        assert results_of(broker.user_messages()[1])[0].is_error
 
 
 def test_exact_edit_tools_delegate_atomically_to_rust() -> None:

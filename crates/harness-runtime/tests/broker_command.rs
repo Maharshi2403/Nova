@@ -299,3 +299,136 @@ async fn command_artifacts_outside_scope_are_removed() {
         "pre-existing files are never removed"
     );
 }
+
+#[tokio::test]
+async fn simple_command_runs_as_argv() {
+    let dir = TempDir::new().unwrap();
+    let mut b = broker(&dir, true);
+    let command = format!("'{}' -c 'print(42)'", python());
+    let request = ToolRequest {
+        tool: "cmd.run".into(),
+        arguments: json!({"command":command}).as_object().unwrap().clone(),
+    };
+    let normalized = b.normalize_request(&request).unwrap();
+    assert_eq!(
+        normalized.arguments["argv"],
+        json!([python(), "-c", "print(42)"])
+    );
+    let result = b.handle(&request).await;
+    assert!(result.ok, "{result:?}");
+    assert_eq!(result.result.unwrap()["stdout"], "42\n");
+    let request = ToolRequest {
+        tool: "cmd.run".into(),
+        arguments: json!({"command":"printf ';|$HOME'"})
+            .as_object()
+            .unwrap()
+            .clone(),
+    };
+    assert_eq!(
+        b.normalize_request(&request).unwrap().arguments["argv"],
+        json!(["printf", ";|$HOME"])
+    );
+    for command in ["echo $HOME", "echo `id`", "echo $(id)", "printf x > out"] {
+        let request = ToolRequest {
+            tool: "cmd.run".into(),
+            arguments: json!({"command":command}).as_object().unwrap().clone(),
+        };
+        #[cfg(unix)]
+        assert_eq!(
+            b.normalize_request(&request).unwrap().arguments["argv"][0],
+            "sh"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn pipeline_requires_rule_or_approval() {
+    let dir = TempDir::new().unwrap();
+    let mut b = broker(&dir, true);
+    let request = ToolRequest {
+        tool: "cmd.run".into(),
+        arguments: json!({"command":"printf hello | cat"})
+            .as_object()
+            .unwrap()
+            .clone(),
+    };
+    let normalized = b.normalize_request(&request).unwrap();
+    assert_eq!(
+        normalized.arguments["argv"],
+        json!(["sh", "-c", "printf hello | cat"])
+    );
+    assert!(
+        b.handle(&request)
+            .await
+            .error
+            .unwrap()
+            .starts_with("approval_required")
+    );
+    b.approve(vec!["sh".into(), "-c".into(), "printf hello | cat".into()]);
+    let r = b.handle(&request).await;
+    assert!(r.ok, "{r:?}");
+    assert_eq!(r.result.unwrap()["stdout"], "hello");
+}
+
+#[tokio::test]
+async fn cd_persists_within_worktree_only() {
+    let dir = TempDir::new().unwrap();
+    std::fs::create_dir(dir.path().join("src")).unwrap();
+    let mut b = broker(&dir, true);
+    for command in ["cd src", "cd ..", "cd ../../"] {
+        b.approve(shlex::split(command).unwrap());
+        let r = cmd(&mut b, json!({"command":command})).await;
+        if command == "cd ../../" {
+            assert!(!r.ok);
+        } else {
+            assert!(r.ok, "{r:?}");
+        }
+        if command == "cd src" {
+            let r = cmd(&mut b, json!({"command":format!("'{}' -c 'import os; print(os.path.basename(os.getcwd()))'",python())})).await;
+            assert_eq!(r.result.unwrap()["stdout"], "src\n");
+        }
+    }
+}
+
+#[tokio::test]
+async fn output_elided_in_middle() {
+    let dir = TempDir::new().unwrap();
+    let mut b = broker(&dir, true);
+    let r = cmd(&mut b, json!({"command":format!("'{}' -c 'import sys; print(\"START\" + \"x\"*100000 + \"END\"); print(\"ERR\", file=sys.stderr)'",python())})).await;
+    let value = r.result.unwrap();
+    let output = value["stdout"].as_str().unwrap();
+    assert!(
+        output.contains("START") && output.contains("END") && output.contains("ERR"),
+        "{output}"
+    );
+    assert!(output.contains("bytes omitted"));
+    assert!(output.len() <= 30_000);
+    assert_eq!(value["truncated"], true);
+}
+
+#[tokio::test]
+async fn git_push_denied_by_default() {
+    let dir = TempDir::new().unwrap();
+    let mut b = broker(&dir, false);
+    assert!(
+        cmd(&mut b, json!({"command":"git push"}))
+            .await
+            .error
+            .unwrap()
+            .starts_with("approval_required")
+    );
+}
+
+#[tokio::test]
+async fn curl_denied_by_default() {
+    let dir = TempDir::new().unwrap();
+    let mut b = broker(&dir, false);
+    assert!(
+        cmd(&mut b, json!({"command":"curl https://example.test"}))
+            .await
+            .error
+            .unwrap()
+            .starts_with("approval_required")
+    );
+}

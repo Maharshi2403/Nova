@@ -21,8 +21,6 @@ from harness_ai.assignment import ToolResponse
 from harness_ai.broker_stdio import Tool, call_tool
 
 MAX_RESULT_CHARS = 30_000
-# Unquoted shell syntax the argv-only command broker cannot honour (D4; CC-07).
-_OPERATOR_CHARS = frozenset("();<>|&")
 
 
 class _Input(BaseModel):
@@ -169,9 +167,10 @@ SPECS: dict[str, tuple[str, type[_Input], str]] = {
         "cmd.run",
         BashInput,
         "Run one command from the repository root and return its exit code, stdout and "
-        "stderr. The command is split into arguments like a POSIX shell, but no shell runs: "
-        "pipes, redirects, &&, ;, globs, variables and subshells are not available, so run "
-        "one program per call. Use it to run tests, linters, type checkers and builds. Use "
+        "stderr in one merged stream, capped with middle elision. Rust parses simple "
+        "commands as argv. Pipelines, redirects, variables and substitutions require an "
+        "explicit shell rule or approval. A standalone cd persists within the worktree. "
+        "Use it to run tests, linters, type checkers and builds. Use "
         "Read, Glob and Grep instead of cat, find or grep. The task's acceptance commands "
         "are pre-approved; other commands may need human approval, and a pending approval "
         "is returned as an error. Default timeout 120 seconds; set timeout (seconds) for "
@@ -365,26 +364,9 @@ async def _dispatch(name: str, args: Any, tool: Tool, state: ToolState) -> ToolO
 
 
 async def _bash(args: BashInput, tool: Tool, state: ToolState) -> ToolOutcome:
-    try:
-        lexer = shlex.shlex(args.command, posix=True, punctuation_chars=True)
-        lexer.whitespace_split = True
-        tokens = list(lexer)
-        argv = shlex.split(args.command)
-    except ValueError as exc:
-        return ToolOutcome(f"Could not parse command: {exc}", True)
-    # Operators inside quotes are ordinary argument text; only bare ones are shell syntax.
-    if any(token and set(token) <= _OPERATOR_CHARS for token in tokens):
-        return ToolOutcome(
-            "Shell operators (pipes, redirects, &&, ;, subshells) are not available. Run "
-            "one program per Bash call, with its arguments; quote arguments that contain "
-            "these characters.",
-            True,
-        )
-    if not argv:
-        return ToolOutcome("Empty command.", True)
-    if argv[0] == "cd":
-        return ToolOutcome("cd is not available; commands always run from the repo root.", True)
-    request: dict[str, Any] = {"argv": argv}
+    request: dict[str, Any] = {"command": args.command}
+    if args.description is not None:
+        request["description"] = args.description
     if args.timeout is not None:
         request["timeout_seconds"] = args.timeout
     response = await call_tool(tool, "cmd.run", request)
@@ -392,7 +374,8 @@ async def _bash(args: BashInput, tool: Tool, state: ToolState) -> ToolOutcome:
         return _error(response)
     result = response.result
     code = result.get("exit_code")
-    if argv in state.acceptance:
+    argv = result.get("argv")
+    if argv in state.acceptance and result.get("cwd", ".") in ("", "."):
         if argv in state.passed_checks:
             state.passed_checks.remove(argv)
         if code == 0 and not result.get("timed_out"):

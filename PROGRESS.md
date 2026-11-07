@@ -1338,3 +1338,21 @@ has no `rg` dependency. Native Grep/Glob descriptions and inputs follow suit.
 Tests: broker_read.rs (glob_sorted_by_mtime, grep_* parity tests),
 test_search_tools.py. Snapshot gate: fmt, clippy, 347 Rust tests, ruff, mypy,
 203 Python tests.
+
+## CC-07a — parsed Bash commands, persistent cwd, merged output
+
+Split: a = broker semantics; b = model-facing BashOutput/KillShell, shell cleanup on
+agent exit and the remaining tests.
+`cmd.run` accepts a `command` string. Rust parses it with POSIX shlex (D4). Simple
+words run as argv. Operators, globs, variables or substitutions become an explicit
+`sh -c` argv, which approval classification treats as a shell command needing a rule
+or exact approval (unavailable on non-Unix). A standalone `cd` persists per agent and
+cannot leave the worktree. stdout/stderr are merged through one pipe and capped at
+30k chars with middle elision. Each command runs in its own process group, which is
+killed on timeout or cancellation. The default timeout is 120 s, max min(600 s, task
+timeout). Background shells (≤4 per agent) exist in the broker as `cmd.output` and
+`cmd.kill`. Python now delegates all parsing to Rust.
+Tests: broker_command.rs (simple_command_runs_as_argv, pipeline_requires_rule_or_approval,
+cd_persists_within_worktree_only, output_elided_in_middle, git_push_denied_by_default,
+curl_denied_by_default), test_agent_loop.py updates. Snapshot gate: fmt, clippy,
+353 Rust tests, ruff, mypy, 203 Python tests.
