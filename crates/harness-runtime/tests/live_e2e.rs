@@ -31,12 +31,44 @@ fn action(value: Value) -> Reply {
         }),
     )
 }
+static CALL_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A native tool call (OpenAI-compatible `tool_calls`), as the CC-04 agent loop expects.
+fn tool_call(name: &str, input: Value) -> Reply {
+    let id = CALL_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    (
+        200,
+        json!({
+            "choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":null,
+                "tool_calls":[{"id":format!("call_{id}"),"type":"function",
+                    "function":{"name":name,"arguments":input.to_string()}}]}}],
+            "usage":{"prompt_tokens":100,"completion_tokens":50}
+        }),
+    )
+}
 fn patch(path: &str, content: &str) -> Reply {
-    action(json!({"action":"tool","tool":"repo.patch",
-        "arguments_json":json!({"path":path,"content":content}).to_string(),"summary":"write file"}))
+    tool_call("Write", json!({"file_path":path,"content":content}))
+}
+/// POSIX single-quoting, so the agent's shlex split reproduces `argv` exactly.
+fn bash(argv: &[String]) -> Reply {
+    let command = argv
+        .iter()
+        .map(|a| format!("'{}'", a.replace('\'', "'\"'\"'")))
+        .collect::<Vec<_>>()
+        .join(" ");
+    tool_call("Bash", json!({"command": command}))
+}
+fn check(code: &str) -> Vec<String> {
+    vec![python().to_str().unwrap().into(), "-c".into(), code.into()]
 }
 fn done() -> Reply {
-    action(json!({"action":"completed","tool":null,"arguments_json":null,"summary":"done"}))
+    (
+        200,
+        json!({
+            "choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"done"}}],
+            "usage":{"prompt_tokens":100,"completion_tokens":50}
+        }),
+    )
 }
 
 /// Serves replies in order (one per request) and counts requests.
@@ -95,9 +127,10 @@ async fn fake_provider_captured(script: Vec<Reply>) -> (u16, Arc<Mutex<usize>>, 
                 *n += 1;
                 *n - 1
             };
-            let (status, body) = script.get(index).cloned().unwrap_or_else(|| {
-                action(json!({"action":"failed","tool":null,"arguments_json":null,"summary":"script exhausted"}))
-            });
+            let (status, body) = script
+                .get(index)
+                .cloned()
+                .unwrap_or_else(|| (400, json!({"error":{"type":"script_exhausted"}})));
             let body = body.to_string();
             let reply = format!(
                 "HTTP/1.1 {status} Scripted\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -267,16 +300,23 @@ async fn failure(f: &Fixture, task: &TaskId) -> String {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn live_coder_completes_dependent_python_tasks_despite_check_artifacts() {
+    let checks = [
+        "from greeting import greet; assert greet('Ada') == 'Hello, Ada!'",
+        "from shout import shout; assert shout('Ada') == 'HELLO, ADA!'",
+    ];
     let (port, requests) = fake_provider(vec![
-        action(
-            json!({"action":"tool","tool":"repo.read","arguments_json":"{\"path\":\"README.md\"}","summary":"inspect"}),
+        tool_call("Read", json!({"file_path":"README.md"})),
+        patch(
+            "greeting.py",
+            "def greet(name):\n    return f'Hello, {name}!'\n",
         ),
-        patch("greeting.py", "def greet(name):\n    return f'Hello, {name}!'\n"),
+        bash(&check(checks[0])),
         done(),
         patch(
             "shout.py",
             "from greeting import greet\n\n\ndef shout(name):\n    return greet(name).upper()\n",
         ),
+        bash(&check(checks[1])),
         done(),
     ])
     .await;
@@ -285,16 +325,13 @@ async fn live_coder_completes_dependent_python_tasks_despite_check_artifacts() {
         port,
         "NOVA_FAKE_E2E_KEY_OK",
         &["greeting.py", "shout.py"],
-        &[
-            "from greeting import greet; assert greet('Ada') == 'Hello, Ada!'",
-            "from shout import shout; assert shout('Ada') == 'HELLO, ADA!'",
-        ],
+        &checks,
     )
     .await;
     if let Err(task) = settle(&f).await {
         panic!("{task} blocked: {}", failure(&f, &task).await);
     }
-    assert_eq!(*requests.lock().unwrap(), 5);
+    assert_eq!(*requests.lock().unwrap(), 7);
     for id in ["task-0", "task-1"] {
         let commit = f
             .store
@@ -339,12 +376,16 @@ async fn provider_rejection_reason_is_recorded_without_provider_message() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn invalid_model_output_is_reported_by_kind() {
-    let (port, _) = fake_provider(vec![action(json!({"unexpected":"shape"}))]).await;
+    let bad = (
+        200,
+        json!({"choices":[{"finish_reason":"mystery","message":{"role":"assistant"}}]}),
+    );
+    let (port, _) = fake_provider(vec![bad]).await;
     let f = launch(port, "NOVA_FAKE_E2E_KEY_SHAPE", &["a.py"], &["import a"]).await;
     let task = settle(&f).await.expect_err("bad output must block");
     let reason = failure(&f, &task).await;
     assert!(
-        reason.contains("provider returned invalid or incomplete structured output"),
+        reason.contains("provider returned an invalid turn"),
         "reason: {reason}"
     );
 }
@@ -355,12 +396,17 @@ async fn truncated_model_output_is_charged_and_the_coder_recovers() {
     let truncated = (
         200,
         json!({
-            "choices":[{"finish_reason":"length","message":{"role":"assistant","content":"{\"action\":\"tool\""}}],
+            "choices":[{"finish_reason":"length","message":{"role":"assistant","content":"I will now write"}}],
             "usage":{"prompt_tokens":100,"completion_tokens":1234}
         }),
     );
-    let (port, requests) =
-        fake_provider(vec![truncated, patch("a.py", "VALUE = 1\n"), done()]).await;
+    let (port, requests) = fake_provider(vec![
+        truncated,
+        patch("a.py", "VALUE = 1\n"),
+        bash(&check("import a")),
+        done(),
+    ])
+    .await;
     let f = launch(
         port,
         "NOVA_FAKE_E2E_KEY_TRUNCATED",
@@ -371,7 +417,7 @@ async fn truncated_model_output_is_charged_and_the_coder_recovers() {
     if let Err(t) = settle(&f).await {
         panic!("blocked: {}", failure(&f, &t).await);
     }
-    assert_eq!(*requests.lock().unwrap(), 3);
+    assert_eq!(*requests.lock().unwrap(), 4);
     let usage = f.store.list_usage(&f.run, None).await.unwrap();
     assert!(
         usage.iter().any(|u| u.usage.output_tokens == Some(1234)),
@@ -391,6 +437,7 @@ async fn grants_settle_to_measured_cost_so_large_reservations_do_not_starve_a_ta
         patch("a.py", "VALUE = 0\n"),
         patch("a.py", "VALUE = 1\n"),
         patch("a.py", "VALUE = 2\n"),
+        bash(&check("import a")),
         done(),
     ])
     .await;
@@ -405,7 +452,7 @@ async fn grants_settle_to_measured_cost_so_large_reservations_do_not_starve_a_ta
     if let Err(t) = settle(&f).await {
         panic!("blocked: {}", failure(&f, &t).await);
     }
-    assert_eq!(*requests.lock().unwrap(), 4);
+    assert_eq!(*requests.lock().unwrap(), 5);
 }
 
 /// The whole loop the user sees: one goal -> main agent decomposes it -> human approves
@@ -430,17 +477,27 @@ async fn user_goal_is_decomposed_by_main_agent_and_completed_by_subagents() {
              "test_command":[runner,"-c","from shout import shout; assert shout('Ada') == 'HELLO, ADA!'"]}
         ]
     });
+    let argv = |task: usize| -> Vec<String> {
+        decomposition["tasks"][task]["test_command"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_owned())
+            .collect()
+    };
     let (port, requests) = fake_provider(vec![
-        action(decomposition),
+        action(decomposition.clone()),
         patch(
             "greeting.py",
             "def greet(name):\n    return f'Hello, {name}!'\n",
         ),
+        bash(&argv(0)),
         done(),
         patch(
             "shout.py",
             "from greeting import greet\n\n\ndef shout(name):\n    return greet(name).upper()\n",
         ),
+        bash(&argv(1)),
         done(),
     ])
     .await;
@@ -550,8 +607,8 @@ async fn user_goal_is_decomposed_by_main_agent_and_completed_by_subagents() {
     }
     assert_eq!(
         *requests.lock().unwrap(),
-        5,
-        "1 planning + 2x2 subagent calls"
+        7,
+        "1 planning + 2x3 subagent turns"
     );
     let usage = f.store.list_usage(&f.run, None).await.unwrap();
     let models: std::collections::BTreeSet<_> =
@@ -585,11 +642,8 @@ async fn engine_seeds_exact_acceptance_commands_for_live_coder() {
         "-c".to_owned(),
         check.to_owned(),
     ];
-    let (port, _, captured) = fake_provider_captured(vec![
-        patch("out.txt", "ready\n"),
-        action(json!({"action":"tool", "tool":"cmd.run", "arguments_json":json!({"argv":command}).to_string(), "summary":"run approved check"})),
-        done(),
-    ]).await;
+    let (port, _, captured) =
+        fake_provider_captured(vec![patch("out.txt", "ready\n"), bash(&command), done()]).await;
     let fixture = launch(port, "H089_ENGINE_FIXTURE_KEY", &["out.txt"], &[check]).await;
     settle(&fixture).await.unwrap();
     assert!(
@@ -600,20 +654,20 @@ async fn engine_seeds_exact_acceptance_commands_for_live_coder() {
             .unwrap()
             .is_empty()
     );
+    // The third model call carries the Rust-executed command result as a native tool
+    // message: real exit code and stdout, not a model claim.
     let requests = captured.lock().unwrap();
-    let prompt: Value =
-        serde_json::from_str(requests[2]["messages"][1]["content"].as_str().unwrap()).unwrap();
-    let memory: Value = serde_json::from_str(prompt["previous_summary"].as_str().unwrap()).unwrap();
-    let record = memory["recent"]
-        .as_array()
-        .unwrap()
+    let messages = requests[2]["messages"].as_array().unwrap();
+    let result = messages
         .iter()
-        .find(|record| record["tool"] == "cmd.run")
-        .unwrap();
-    let response: Value = serde_json::from_str(record["result_excerpt"].as_str().unwrap()).unwrap();
-    assert_eq!(response["ok"], true);
-    assert_eq!(response["result"]["exit_code"], 0);
-    assert_eq!(response["result"]["stdout"], "checked\n");
+        .rev()
+        .find(|m| m["role"] == "tool")
+        .expect("tool result message");
+    let content = result["content"].as_str().unwrap();
+    assert!(
+        content.starts_with("exit code: 0") && content.contains("stdout:\nchecked\n"),
+        "{content}"
+    );
 }
 
 /// CC-00: task limits now allow 1000 tool calls and 1M output tokens, so the per-task
@@ -624,10 +678,10 @@ async fn task_cost_cap_binds_before_token_limits() {
         (
             200,
             json!({
-                "choices":[{"finish_reason":"stop","message":{"role":"assistant","content":
-                    json!({"action":"tool","tool":"repo.patch","summary":"rewrite",
-                        "arguments_json":json!({"path":"a.py","content":content}).to_string()})
-                        .to_string()}}],
+                "choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":null,
+                    "tool_calls":[{"id":format!("cost_{}", content.len() + CALL_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)),
+                        "type":"function","function":{"name":"Write",
+                        "arguments":json!({"file_path":"a.py","content":content}).to_string()}}]}}],
                 // 1k input + 1.5k output at $1/$2 per million = $0.004 per call.
                 "usage":{"prompt_tokens":1000,"completion_tokens":1500}
             }),
@@ -658,7 +712,7 @@ async fn task_cost_cap_binds_before_token_limits() {
     );
     let reason = failure(&f, &task).await;
     assert!(
-        reason.contains("budget"),
+        reason.contains("spend cap exhausted"),
         "unexpected failure reason: {reason}"
     );
 }

@@ -44,6 +44,11 @@ fn fail(code: &str, detail: impl std::fmt::Display) -> ToolResponse {
 }
 
 impl RepoWriteBroker {
+    /// Whether a repository-relative path is inside this task's writable scope.
+    pub fn is_writable(&self, relative: &str) -> bool {
+        self.writable.is_match(relative.trim_start_matches("./"))
+    }
+
     /// `assigned_paths` are the task's candidate paths: exact files, globs, or directories
     /// (a path also matches everything beneath it).
     pub fn new(

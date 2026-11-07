@@ -1,0 +1,328 @@
+"""CC-04: the tool-use agent loop against a scripted fake broker (no Rust, no network)."""
+
+import asyncio
+import json
+from pathlib import Path
+from typing import Any
+
+from harness_ai.agent_loop import run_agent
+from harness_ai.agent_types import AgentMessage, validate_transcript
+from harness_ai.assignment import ModelRef, StartTask, ToolResponse
+
+CHECK = ["python", "-m", "pytest", "-q"]
+
+
+def text(value: str) -> dict[str, Any]:
+    return {"type": "text", "text": value}
+
+
+def call(ident: str, name: str, **arguments: Any) -> dict[str, Any]:
+    return {"type": "tool_use", "id": ident, "name": name, "input": arguments}
+
+
+class FakeBroker:
+    """Plays Rust: keeps the transcript, answers model.turn from a script, fakes repo/cmd."""
+
+    def __init__(self, script: list[list[dict[str, Any]]], **options: Any) -> None:
+        self.script = list(script)
+        self.transcript: list[AgentMessage] = []
+        self.turn_requests: list[dict[str, Any]] = []
+        self.broker_calls: list[tuple[str, dict[str, Any]]] = []
+        self.transient_failures = options.get("transient_failures", 0)
+        self.stop_reasons: dict[int, str] = options.get("stop_reasons", {})
+        self.files: dict[str, str] = options.get(
+            "files", {"app.py": "def add(a, b):\n    return a - b\n"}
+        )
+        self.test_exit = options.get("test_exit", 0)
+
+    def __call__(self, name: str, args: dict[str, Any]) -> ToolResponse:
+        if name == "task.describe":
+            task = json.loads(
+                (
+                    Path(__file__).resolve().parents[2] / "tests/fixtures/plans/valid_plan.json"
+                ).read_text()
+            )["tasks"][0]
+            task["acceptance"] = [{"kind": "test", "command": CHECK}]
+            task["candidate_paths"] = ["app.py"]
+            task["runtime"] = {
+                "max_output_tokens": 4000,
+                "context_byte_cap": 65536,
+                "input_usd_per_million_tokens": 1,
+                "output_usd_per_million_tokens": 2,
+            }
+            return ToolResponse(ok=True, result=task)
+        if name == "model.turn":
+            return self.turn(args)
+        self.broker_calls.append((name, args))
+        if name == "repo.read":
+            content = self.files.get(args["path"])
+            if content is None:
+                return ToolResponse(ok=False, error="error: path does not exist")
+            return ToolResponse(
+                ok=True,
+                result={"content": content.rstrip("\n"), "start_line": 1, "truncated": False},
+            )
+        if name == "repo.patch":
+            path = args["path"]
+            if "content" in args:
+                self.files[path] = args["content"]
+                return ToolResponse(ok=True, result={"path": path})
+            current = self.files.get(path, "")
+            if current.count(args["old"]) != 1:
+                return ToolResponse(ok=False, error="no_match: old text not found")
+            self.files[path] = current.replace(args["old"], args["new"])
+            return ToolResponse(ok=True, result={"path": path})
+        if name == "repo.glob":
+            return ToolResponse(ok=True, result={"paths": sorted(self.files), "truncated": False})
+        if name == "repo.search":
+            return ToolResponse(ok=True, result={"matches": [], "truncated": False})
+        if name == "cmd.run":
+            exit_code = self.test_exit if args["argv"] == CHECK else 0
+            return ToolResponse(
+                ok=True,
+                result={
+                    "exit_code": exit_code,
+                    "timed_out": False,
+                    "stdout": "1 passed",
+                    "stderr": "",
+                },
+            )
+        raise AssertionError(name)
+
+    def turn(self, args: dict[str, Any]) -> ToolResponse:
+        self.turn_requests.append(json.loads(json.dumps(args)))
+        if self.transient_failures:
+            self.transient_failures -= 1
+            return ToolResponse(ok=False, error="transient_provider: provider HTTP 529")
+        expected = args["expect_seq"]
+        append = [AgentMessage.model_validate(m) for m in args["append"]]
+        if len(self.transcript) == expected:
+            self.transcript.extend(append)
+        else:
+            assert self.transcript[expected:] == append, "non-idempotent retry"
+        validate_transcript(self.transcript)
+        index = len([m for m in self.transcript if m.role == "assistant"])
+        content = self.script[index] if index < len(self.script) else [text("Done.")]
+        stop = self.stop_reasons.get(index) or (
+            "tool_use" if any(b["type"] == "tool_use" for b in content) else "end_turn"
+        )
+        self.transcript.append(
+            AgentMessage.model_validate({"role": "assistant", "content": content})
+        )
+        return ToolResponse(
+            ok=True,
+            result={
+                "content": content,
+                "stop_reason": stop,
+                "usage": {"input_tokens": 100, "output_tokens": 20},
+                "seq": len(self.transcript),
+            },
+        )
+
+    def user_messages(self) -> list[AgentMessage]:
+        return [m for m in self.transcript if m.role == "user"]
+
+
+def run(broker: FakeBroker, max_turns: int = 20) -> list[tuple[str, dict[str, Any]]]:
+    events: list[tuple[str, dict[str, Any]]] = []
+    assignment = StartTask(
+        role="agent",
+        worktree_id="wt",
+        model=ModelRef(provider="anthropic", model_id="claude-sonnet-5-5"),
+        context_manifest_hash="h",
+        allowed_tools=[
+            "task.describe",
+            "repo.read",
+            "repo.patch",
+            "repo.glob",
+            "repo.search",
+            "cmd.run",
+            "model.turn",
+        ],
+        max_tool_calls=100,
+        max_model_turns=max_turns,
+        max_output_tokens=100_000,
+        timeout_seconds=30,
+        cost_cap_usd=1,
+    )
+    asyncio.run(run_agent(assignment, broker, lambda k, p: events.append((k, p))))
+    return events
+
+
+def results_of(message: AgentMessage) -> list[Any]:
+    return [b for b in message.content if b.type == "tool_result"]
+
+
+FIX = [
+    [
+        text("Let me look."),
+        call("t1", "Read", file_path="app.py"),
+        call("t2", "Glob", pattern="**/*.py"),
+    ],
+    [call("t3", "Edit", file_path="app.py", old_string="return a - b", new_string="return a + b")],
+    [call("t4", "Bash", command="python -m pytest -q")],
+    [text("Fixed add() in app.py; python -m pytest -q passes.")],
+]
+
+
+def test_fix_task_end_to_end_with_parallel_reads() -> None:
+    broker = FakeBroker(FIX)
+    events = run(broker)
+    kind, payload = events[-1]
+    assert kind == "completed", payload
+    assert payload["changed_paths"] == ["app.py"]
+    assert payload["claimed_tests"] == [json.dumps(CHECK)]
+    assert "app.py" in payload["summary"]
+    assert broker.files["app.py"].endswith("return a + b\n")
+    # Both tool calls of the first turn were answered, in order, in one user message.
+    first_results = results_of(broker.user_messages()[1])
+    assert [r.tool_use_id for r in first_results] == ["t1", "t2"]
+    assert first_results[0].content.startswith("     1\tdef add(a, b):")
+    assert [e[0] for e in events].count("usage") == 4
+
+
+def test_prefix_sent_only_on_first_turn() -> None:
+    broker = FakeBroker(FIX)
+    run(broker)
+    assert "system" in broker.turn_requests[0] and "tools" in broker.turn_requests[0]
+    names = [t["name"] for t in broker.turn_requests[0]["tools"]]
+    assert names == ["Read", "Edit", "Write", "Glob", "Grep", "Bash", "TodoWrite"]
+    assert all("system" not in r and "tools" not in r for r in broker.turn_requests[1:])
+    assert [r["expect_seq"] for r in broker.turn_requests] == [0, 2, 4, 6]
+
+
+def test_bad_tool_args_returned_as_error_and_loop_continues() -> None:
+    broker = FakeBroker(
+        [
+            [call("a", "Read", path="app.py")],  # wrong argument name
+            [call("b", "Read", file_path="app.py")],
+            [text("Read it.")],
+        ]
+    )
+    events = run(broker)
+    assert events[-1][0] == "completed"
+    error = results_of(broker.user_messages()[1])[0]
+    assert error.is_error and "file_path" in error.content
+
+
+def test_unknown_tool_does_not_fail_task() -> None:
+    broker = FakeBroker([[call("a", "Teleport", where="prod")], [text("Okay.")]])
+    events = run(broker)
+    assert events[-1][0] == "completed"
+    result = results_of(broker.user_messages()[1])[0]
+    assert result.is_error and "Unknown tool" in result.content
+
+
+def test_malformed_json_arguments_are_reported() -> None:
+    broker = FakeBroker([[call("a", "Read", __invalid_arguments__="{bad")], [text("Okay.")]])
+    run(broker)
+    assert "Invalid JSON" in results_of(broker.user_messages()[1])[0].content
+
+
+def test_end_turn_without_tools_ends_loop() -> None:
+    broker = FakeBroker([[text("Nothing to change.")]])
+    events = run(broker)
+    kind, payload = events[-1]
+    assert kind == "completed"
+    assert payload["summary"] == "Nothing to change."
+    assert payload["changed_paths"] == [] and payload["claimed_tests"] == []
+    assert len(broker.turn_requests) == 1
+
+
+def test_unverified_change_gets_a_verification_nudge() -> None:
+    broker = FakeBroker(
+        [
+            [call("e", "Write", file_path="app.py", content="x = 1\n")],
+            [text("Done (untested).")],
+            [call("t", "Bash", command="python -m pytest -q")],
+            [text("Done and tested.")],
+        ]
+    )
+    events = run(broker)
+    assert events[-1][0] == "completed"
+    nudge = broker.user_messages()[2].content[0]
+    assert nudge.type == "text" and "python -m pytest -q" in nudge.text
+    assert events[-1][1]["claimed_tests"] == [json.dumps(CHECK)]
+
+
+def test_failed_check_is_not_claimed() -> None:
+    broker = FakeBroker(FIX, test_exit=1)
+    events = run(broker)
+    assert events[-1][1]["claimed_tests"] == []
+    bash = results_of(broker.user_messages()[3])[0]
+    assert bash.is_error and bash.content.startswith("exit code: 1")
+
+
+def test_max_tokens_continues_with_reminder() -> None:
+    broker = FakeBroker(
+        [[text("Writing a very long")], [text("Done.")]], stop_reasons={0: "max_tokens"}
+    )
+    events = run(broker)
+    assert events[-1][0] == "completed"
+    first = broker.user_messages()[1].content[0]
+    assert first.type == "text" and "output limit" in first.text
+
+
+def test_identical_failure_x3_injects_reminder() -> None:
+    bad = [call(f"r{i}", "Read", file_path="missing.py") for i in range(1)]
+    script = [[{**bad[0], "id": f"r{i}"}] for i in range(3)] + [[text("Giving up.")]]
+    broker = FakeBroker(script)
+    run(broker)
+    last_user = broker.user_messages()[3]
+    assert any(b.type == "text" and "different approach" in b.text for b in last_user.content)
+
+
+def test_transient_errors_retry_idempotently() -> None:
+    broker = FakeBroker([[text("Done.")]], transient_failures=2)
+    events = run(broker)
+    assert events[-1][0] == "completed"
+    assert [r["retry_attempt"] for r in broker.turn_requests] == [1, 2, 3]
+    assert {r["expect_seq"] for r in broker.turn_requests} == {0}
+
+
+def test_permanent_turn_error_fails_task_with_reason() -> None:
+    broker = FakeBroker([[text("x")]])
+    broker.turn = lambda args: ToolResponse(ok=False, error="task spend cap exhausted")  # type: ignore[method-assign]
+    events = run(broker)
+    assert events[-1] == (
+        "failed",
+        {"reason": "model turn failed: task spend cap exhausted", "retryable": False},
+    )
+
+
+def test_shell_operators_are_rejected_without_running() -> None:
+    broker = FakeBroker([[call("a", "Bash", command="pytest | tee log")], [text("ok")]])
+    run(broker)
+    assert not [c for c in broker.broker_calls if c[0] == "cmd.run"]
+    assert "Shell operators" in results_of(broker.user_messages()[1])[0].content
+
+
+def test_absolute_paths_outside_root_are_rejected() -> None:
+    broker = FakeBroker([[call("a", "Read", file_path="/etc/passwd")], [text("ok")]])
+    run(broker)
+    result = results_of(broker.user_messages()[1])[0]
+    assert result.is_error and "outside the working directory" in result.content
+    assert not broker.broker_calls
+
+
+def test_final_turn_reminder_and_budget() -> None:
+    loop = [[call(f"g{i}", "Glob", pattern="*")] for i in range(5)]
+    broker = FakeBroker(loop)
+    events = run(broker, max_turns=3)
+    assert events[-1] == ("failed", {"reason": "turn budget exhausted", "retryable": True})
+    final_request = broker.turn_requests[-1]["append"][0]["content"]
+    assert "final turn" in final_request[-1]["text"]
+
+
+def test_quoted_operators_are_ordinary_arguments() -> None:
+    command = 'python -c "import app; assert app.add(1, 2) == 3"'
+    broker = FakeBroker([[call("a", "Bash", command=command)], [text("ok")]])
+    run(broker)
+    runs = [c for c in broker.broker_calls if c[0] == "cmd.run"]
+    assert runs == [
+        ("cmd.run", {"argv": ["python", "-c", "import app; assert app.add(1, 2) == 3"]})
+    ]
+    for bare in ("pytest; rm -rf x", "pytest && echo ok", "pytest > log", "echo $(whoami)"):
+        broker = FakeBroker([[call("a", "Bash", command=bare)], [text("ok")]])
+        run(broker)
+        assert not [c for c in broker.broker_calls if c[0] == "cmd.run"], bare

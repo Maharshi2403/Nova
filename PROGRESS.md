@@ -1200,3 +1200,51 @@ models are not replayed between turns (store=false); revisit in CC-03b.
 Tests: intelligence/tests/test_turns.py (10), two serve_provider tests in
 test_broker_stdio.py. Gate: ruff, mypy, pytest 182 passed; harness-core contract
 tests pass. No network or paid calls.
+
+## CC-02 + CC-04 — Rust-owned transcript and Claude Code-style agent loop
+
+Live tasks now run a tool-use conversation instead of the structured-action coder.
+
+Rust (`live.rs` `LiveBroker::turn`, served as brokered `model.turn`):
+- owns the transcript and appends worker content idempotently, keyed by `expect_seq`;
+- pins the system prompt and tool list on the first turn;
+- validates the full transcript and every assistant turn (only offered tools);
+- reserves worst-case spend from the serialized request, settles to measured cost;
+- caps requests at 6 MiB and checks context-window fit.
+
+The engine routes `model.turn` through the same provider-call audit as
+`model.complete`, the supervisor counts it as a model turn, and live assignments use
+role `agent`.
+
+Python:
+- `agent_loop.py`: the loop and Nova's own system prompt.
+- `agent_tools.py`: Read/Edit/Write/Glob/Grep/Bash/TodoWrite mapped onto the repo.*
+  and cmd.run brokers, with numbered Read output.
+- Tool mistakes return as is_error results; the loop continues.
+- Recovery reminders for max_tokens stops and repeated identical failures.
+- A verification nudge when changes are unverified.
+- Idempotent transient retries; a final-turn reminder.
+
+Bug fixed (would have hit real runs): commands run by the agent left `__pycache__`
+and similar byproducts in the worktree, and the diff gate then blocked the task as
+out of scope. The command broker now removes new untracked out-of-scope files and
+tool caches after each command; in-scope outputs and pre-existing files are kept.
+
+Second fix: Bash rejected quoted arguments containing `;` because of a naive
+substring check. Only bare operators are refused now.
+
+Scope deviation from HANDOVER_V3 CC-02: the transcript is held in memory per
+attempt, not yet in SQLite. Crash-resume and `nova chat --resume` need the
+persisted store, so persistence is split to CC-02b.
+
+Tests:
+- Rust live_turn.rs (5): prefix pinning, idempotent retry after transient failure,
+  stale-seq denial, forged tool_result denial, spend-cap reservation.
+- broker_command command_artifacts_outside_scope_are_removed.
+- live_e2e.rs (8) ported to native tool calls. The scripted model now reads, writes,
+  runs checks with Bash and finishes, as a real agent would.
+- Python test_agent_loop.py (16).
+
+Gate on macOS arm64, 2026-11-07: fmt, clippy -D warnings, cargo test workspace
+(319 passed), ruff, mypy, pytest (198 passed). Offline demos: 3 tasks, 100 tasks,
+fault, cancel all PASS. No paid calls, push or dependencies.

@@ -4,9 +4,18 @@
 pub const MAX_CONTEXT_BYTES: usize = 256 * 1024;
 /// Per model call, matching Claude Code's 10-minute API timeout; long responses need it.
 pub const MODEL_CALL_TIMEOUT_SECONDS: f64 = 600.0;
+/// Largest serialized `model.turn` provider request (system + tools + transcript). Stays
+/// below the 8 MiB frame cap; agents must compact before reaching it.
+pub const MAX_TRANSCRIPT_BYTES: usize = 6 * 1024 * 1024;
+/// Conservative bytes-per-token used only for the context-window fit check.
+const BYTES_PER_TOKEN_ESTIMATE: usize = 3;
 
 use crate::worker::{Worker, WorkerSpec};
 use harness_core::{
+    agent::{
+        AgentMessage, ProviderTurnRequest, ProviderTurnResult, Role, ToolSpec, TurnRequest,
+        TurnResult, validate_assistant_turn, validate_system, validate_tools, validate_transcript,
+    },
     domain::{Task, UseCase},
     messages::{PriceSource, ToolRequest, ToolResponse, Usage},
     protocol::{Envelope, MessageKind, ProtocolVersion},
@@ -71,6 +80,10 @@ pub struct LiveBroker {
     run: String,
     task: String,
     attempt: u32,
+    /// Agent conversation owned by Rust (CC-02). Workers only append.
+    transcript: Vec<AgentMessage>,
+    system: Option<String>,
+    tools: Option<Vec<ToolSpec>>,
 }
 impl LiveBroker {
     pub fn new(model: ModelDefinition, task: &Task, python: PathBuf, api_key: String) -> Self {
@@ -110,6 +123,9 @@ impl LiveBroker {
             run: task.run_id.to_string(),
             task: task.id().to_string(),
             attempt: task.attempt,
+            transcript: Vec::new(),
+            system: None,
+            tools: None,
         }
     }
     pub fn with_profile(mut self, profile: crate::provider_config::ProviderProfile) -> Self {
@@ -193,21 +209,9 @@ impl LiveBroker {
             self.authorized_cost -= reserved;
             return (denied("invalid provider timeout"), None);
         }
-        let mut spec = WorkerSpec::python_worker(&self.python);
-        spec.args = ["-I", "-m", "harness_ai", "provider"]
-            .map(Into::into)
-            .to_vec();
-        spec.env = self.profile.adapter_env(&self.api_key);
-        if self.profile.kind == crate::provider_config::ProviderKind::Anthropic
-            && self.model.cached_input_usd_per_million_tokens.is_some()
-            && self.model.cache_write_usd_per_million_tokens.is_some()
-        {
-            spec.env
-                .push(("NOVA_PROVIDER_CACHE_ENABLED".into(), "1".into()));
-        }
         // Only this adapter subprocess gets credentials; cwd is never a repository.
         let outcome = invoke(
-            spec,
+            self.adapter_spec(),
             request,
             &self.run,
             &self.task,
@@ -297,6 +301,245 @@ impl LiveBroker {
         };
         (
             response,
+            Some(Usage {
+                cost_usd: cost,
+                input_tokens: input,
+                output_tokens: output,
+                cached_input_tokens: cached,
+                price_source: if cost.is_some() {
+                    PriceSource::RegistryEstimate
+                } else {
+                    PriceSource::Unknown
+                },
+                ..unknown
+            }),
+        )
+    }
+
+    fn adapter_spec(&self) -> WorkerSpec {
+        let mut spec = WorkerSpec::python_worker(&self.python);
+        spec.args = ["-I", "-m", "harness_ai", "provider"]
+            .map(Into::into)
+            .to_vec();
+        spec.env = self.profile.adapter_env(&self.api_key);
+        if self.profile.kind == crate::provider_config::ProviderKind::Anthropic
+            && self.model.cached_input_usd_per_million_tokens.is_some()
+            && self.model.cache_write_usd_per_million_tokens.is_some()
+        {
+            spec.env
+                .push(("NOVA_PROVIDER_CACHE_ENABLED".into(), "1".into()));
+        }
+        spec
+    }
+
+    /// The Rust-owned agent transcript (read-only view).
+    pub fn transcript(&self) -> &[AgentMessage] {
+        &self.transcript
+    }
+
+    fn unknown_usage(&self) -> Usage {
+        Usage {
+            provider: self.model.provider.clone(),
+            model_id: self.model.model_id.clone(),
+            input_tokens: None,
+            output_tokens: None,
+            cached_input_tokens: None,
+            cost_usd: None,
+            price_source: PriceSource::Unknown,
+        }
+    }
+
+    /// One native tool-use turn (CC-02/CC-04). Appends the worker's user message to the
+    /// Rust-owned transcript (idempotently, keyed by `expect_seq`), reserves worst-case
+    /// spend, calls the adapter, validates the assistant turn, settles to measured cost
+    /// and appends the assistant message.
+    pub async fn turn(&mut self, request: &ToolRequest) -> (ToolResponse, Option<Usage>) {
+        let Ok(req) = serde_json::from_value::<TurnRequest>(serde_json::Value::Object(
+            request.arguments.clone(),
+        )) else {
+            return (denied("invalid model turn"), None);
+        };
+        // The prefix is pinned on the first turn so it stays cacheable and cannot be
+        // swapped mid-conversation (e.g. to offer tools that were not authorized).
+        match (&self.system, &req.system) {
+            (None, Some(system)) => {
+                if let Err(e) = validate_system(system) {
+                    return (denied(&e.to_string()), None);
+                }
+            }
+            (None, None) => return (denied("first turn must include the system prompt"), None),
+            (Some(current), Some(system)) if current != system => {
+                return (denied("system prompt cannot change mid-conversation"), None);
+            }
+            _ => {}
+        }
+        match (&self.tools, &req.tools) {
+            (None, Some(tools)) => {
+                if let Err(e) = validate_tools(tools) {
+                    return (denied(&e.to_string()), None);
+                }
+            }
+            (None, None) => return (denied("first turn must include the tool list"), None),
+            (Some(current), Some(tools)) if current != tools => {
+                return (denied("tool list cannot change mid-conversation"), None);
+            }
+            _ => {}
+        }
+        let current = self.transcript.len();
+        let expected = req.expect_seq as usize;
+        let candidate: Vec<AgentMessage> = if current == expected {
+            self.transcript.iter().chain(&req.append).cloned().collect()
+        } else if current == expected + req.append.len()
+            && self.transcript[expected..] == req.append[..]
+        {
+            // Retried request whose append was already recorded.
+            self.transcript.clone()
+        } else {
+            return (denied("transcript out of sync"), None);
+        };
+        if candidate.last().map(|m| m.role) != Some(Role::User) {
+            return (denied("a turn must end with a user message"), None);
+        }
+        if let Err(e) = validate_transcript(&candidate) {
+            return (denied(&format!("invalid transcript: {e}")), None);
+        }
+        let system = self
+            .system
+            .clone()
+            .or(req.system.clone())
+            .unwrap_or_default();
+        let tools = self.tools.clone().or(req.tools.clone()).unwrap_or_default();
+        let provider_request = ProviderTurnRequest {
+            model_id: req.model_id.clone(),
+            system: system.clone(),
+            tools: tools.clone(),
+            messages: candidate.clone(),
+            max_output_tokens: req.max_output_tokens,
+            timeout_seconds: req.timeout_seconds,
+        };
+        let Ok(arguments) = serde_json::to_value(&provider_request) else {
+            return (denied("invalid model turn"), None);
+        };
+        let input_bytes = serde_json::to_vec(&arguments).map_or(usize::MAX, |v| v.len());
+        if input_bytes > MAX_TRANSCRIPT_BYTES {
+            return (
+                denied("transcript too large; compact the conversation"),
+                None,
+            );
+        }
+        if self.calls >= self.max_calls
+            || req.model_id != self.model.model_id
+            || !(1..=3).contains(&req.retry_attempt)
+            || req.max_output_tokens == 0
+            || req.max_output_tokens > self.model.max_output_tokens
+            || u64::from(req.max_output_tokens) > self.remaining_output
+            || (input_bytes / BYTES_PER_TOKEN_ESTIMATE) as u64 + u64::from(req.max_output_tokens)
+                > u64::from(self.model.context_window)
+        {
+            return (denied("model grant exceeds policy"), None);
+        }
+        if !req.timeout_seconds.is_finite()
+            || req.timeout_seconds <= 0.0
+            || req.timeout_seconds > MODEL_CALL_TIMEOUT_SECONDS
+        {
+            return (denied("invalid provider timeout"), None);
+        }
+        // Worst case: every byte is a token at the highest input rate.
+        let reserved = (input_bytes as f64 * self.model.input_reservation_price()
+            + f64::from(req.max_output_tokens) * self.model.output_usd_per_million_tokens)
+            / 1_000_000.0;
+        if !reserved.is_finite() || self.authorized_cost + reserved > self.task_cap {
+            return (denied("task spend cap exhausted"), None);
+        }
+        self.transcript = candidate;
+        if self.system.is_none() {
+            self.system = Some(system);
+            self.tools = Some(tools.clone());
+        }
+        self.authorized_cost += reserved;
+        self.calls += 1;
+
+        let call = ToolRequest {
+            tool: "model.turn".into(),
+            arguments: arguments.as_object().cloned().unwrap_or_default(),
+        };
+        let outcome = invoke(
+            self.adapter_spec(),
+            &call,
+            &self.run,
+            &self.task,
+            self.attempt,
+            Duration::from_secs_f64(req.timeout_seconds + 5.0),
+        )
+        .await;
+        let unknown = self.unknown_usage();
+        let response = match outcome {
+            Ok(v) => v,
+            Err(reason) => {
+                return (
+                    ToolResponse {
+                        ok: false,
+                        result: None,
+                        error: Some(format!("transient_provider: {reason}")),
+                    },
+                    Some(unknown),
+                );
+            }
+        };
+        if !response.ok {
+            return (response, Some(unknown));
+        }
+        let Some(result) = response
+            .result
+            .and_then(|v| serde_json::from_value::<ProviderTurnResult>(v).ok())
+        else {
+            return (denied("invalid provider turn"), Some(unknown));
+        };
+        let usage = &result.usage;
+        let (input, output) = (usage.input_tokens, usage.output_tokens);
+        let (cached, created) = (usage.cached_input_tokens, usage.cache_creation_input_tokens);
+        if result.provider != self.model.provider
+            || result.model_id != self.model.model_id
+            // Providers add a small tool-use preamble on top of our serialized bytes.
+            || input.is_some_and(|n| n > input_bytes as u64 + 8192)
+            || output.is_some_and(|n| n > u64::from(req.max_output_tokens))
+            || cached
+                .unwrap_or(0)
+                .checked_add(created.unwrap_or(0))
+                .is_none_or(|total| input.is_some_and(|input| total > input))
+        {
+            return (denied("invalid provider measurements"), Some(unknown));
+        }
+        if let Err(e) = validate_assistant_turn(&result.content, result.stop_reason, &tools) {
+            return (
+                denied(&format!("invalid provider turn: {e}")),
+                Some(unknown),
+            );
+        }
+        self.remaining_output = output.map_or(0, |n| self.remaining_output.saturating_sub(n));
+        let cost = input.zip(output).and_then(|(input, output)| {
+            self.model
+                .estimate_cost(input, output, cached.unwrap_or(0), created.unwrap_or(0))
+        });
+        if let Some(actual) = cost.filter(|c| c.is_finite() && *c >= 0.0) {
+            self.authorized_cost = (self.authorized_cost - reserved + actual).max(0.0);
+        }
+        self.transcript.push(AgentMessage {
+            role: Role::Assistant,
+            content: result.content.clone(),
+        });
+        let turn = TurnResult {
+            content: result.content,
+            stop_reason: result.stop_reason,
+            usage: result.usage.clone(),
+            seq: u32::try_from(self.transcript.len()).unwrap_or(u32::MAX),
+        };
+        (
+            ToolResponse {
+                ok: true,
+                result: serde_json::to_value(turn).ok(),
+                error: None,
+            },
             Some(Usage {
                 cost_usd: cost,
                 input_tokens: input,

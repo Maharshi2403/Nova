@@ -108,6 +108,30 @@ def run_mock_assignment(start: Envelope, stdin: BinaryIO, stdout: BinaryIO) -> b
         return False
     if (
         assignment.model.provider != "mock"
+        and assignment.role == "agent"
+        and "model.turn" in assignment.allowed_tools
+    ):
+        from harness_ai.agent_loop import run_agent
+        from harness_ai.broker_stdio import AsyncBroker as AgentBroker
+
+        async def run_agent_live() -> None:
+            broker = AgentBroker(start, stdin, stdout)
+
+            def emit(kind: str, payload: dict[str, Any]) -> None:
+                write_frame(stdout, _envelope(start, kind, payload))  # type: ignore[arg-type]
+
+            try:
+                await run_agent(assignment, broker.tool, emit)
+            except asyncio.CancelledError:
+                emit("failed", Failed(reason="cancelled", retryable=False).model_dump())
+            finally:
+                await broker.close()
+
+        asyncio.run(run_agent_live())
+        # The dedicated reader owns stdin for this one-shot live worker.
+        return True
+    if (
+        assignment.model.provider != "mock"
         and assignment.role == "coder"
         and "model.complete" in assignment.allowed_tools
     ):

@@ -72,8 +72,12 @@ estimated spend. Unknown/interrupted costs retain conservative reservations. Pri
 are registry estimates, not a billing guarantee; cached counts are measured only
 when supplied by the provider. Missing output usage stops further coder calls.
 
-The coder reads/searches/patches assigned paths and requests commands through the
-broker. An unapproved command creates a durable request and stops the attempt; it
+The live agent (a tool-use conversation; see `intelligence/README.md`) reads,
+searches and edits assigned paths and requests commands through the broker. After
+each agent command, Rust removes new untracked files outside the task scope, and
+tool caches (`__pycache__`, `.pytest_cache`, `.mypy_cache`, `.ruff_cache`, `*.pyc`)
+anywhere, so test byproducts cannot reach the diff gate or commit. Pre-existing
+files and in-scope outputs are kept. An unapproved command creates a durable request and stops the attempt; it
 does not execute or wait indefinitely. High-risk/large diffs stay blocked for review.
 There is no automatic conflict/review resolution UI: inspect retained branches and
 create a revised reviewed run as needed.

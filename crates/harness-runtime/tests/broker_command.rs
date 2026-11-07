@@ -257,3 +257,45 @@ async fn command_cannot_raise_task_timeout() {
     assert_eq!(response.result.unwrap()["timed_out"], true);
     assert!(now.elapsed() < Duration::from_secs(5));
 }
+
+/// CC-04: agents now run their own checks. Byproducts outside the task scope, and tool
+/// caches anywhere, must not survive to the diff gate; in-scope outputs are kept.
+#[tokio::test]
+async fn command_artifacts_outside_scope_are_removed() {
+    let dir = TempDir::new().unwrap();
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "user.name", "T"],
+        &["config", "user.email", "t@example.test"],
+    ] {
+        harness_runtime::git::git(dir.path(), args).await.unwrap();
+    }
+    std::fs::write(dir.path().join("keep-untracked.txt"), "pre-existing\n").unwrap();
+    std::fs::create_dir(dir.path().join("src")).unwrap();
+    let mut b = broker(&dir, true);
+    let code = "import os\n\
+        open('junk.txt','w').write('x')\n\
+        open('src/gen.txt','w').write('x')\n\
+        os.makedirs('src/__pycache__', exist_ok=True)\n\
+        open('src/__pycache__/m.cpython-314.pyc','w').write('x')\n\
+        os.makedirs('.pytest_cache', exist_ok=True)\n\
+        open('.pytest_cache/v','w').write('x')";
+    let r = cmd(&mut b, json!({"argv": argv(code, &[])})).await;
+    assert!(r.ok, "{r:?}");
+    assert_eq!(r.result.as_ref().unwrap()["removed_artifacts"], 3);
+    assert!(!dir.path().join("junk.txt").exists());
+    assert!(
+        !dir.path()
+            .join("src/__pycache__/m.cpython-314.pyc")
+            .exists()
+    );
+    assert!(!dir.path().join(".pytest_cache/v").exists());
+    assert!(
+        dir.path().join("src/gen.txt").exists(),
+        "in-scope output kept"
+    );
+    assert!(
+        dir.path().join("keep-untracked.txt").exists(),
+        "pre-existing files are never removed"
+    );
+}

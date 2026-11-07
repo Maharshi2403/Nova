@@ -211,6 +211,16 @@ fn fail(code: &str, detail: impl std::fmt::Display) -> ToolResponse {
     }
 }
 
+/// Tool caches that are never task output, even inside the writable scope.
+fn is_cache_artifact(path: &str) -> bool {
+    path.split('/').any(|part| {
+        matches!(
+            part,
+            "__pycache__" | ".pytest_cache" | ".mypy_cache" | ".ruff_cache"
+        )
+    }) || path.ends_with(".pyc")
+}
+
 /// File tools plus `cmd.run`.
 pub struct RepoCommandBroker {
     inner: RepoWriteBroker,
@@ -272,6 +282,25 @@ impl RepoCommandBroker {
     pub fn approve(&mut self, argv: Vec<String>) {
         self.pending.retain(|p| p != &argv);
         self.commands.approve(argv);
+    }
+
+    async fn remove_command_artifacts(&self, before: &[String]) -> Result<usize, String> {
+        let root = self.policy.root();
+        let created: Vec<String> = crate::diff_gate::untracked_paths(root)
+            .await
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .filter(|p| before.binary_search(p).is_err())
+            .filter(|p| is_cache_artifact(p) || !self.inner.is_writable(p))
+            .collect();
+        for batch in created.chunks(256) {
+            let mut args = vec!["clean", "-f", "-q", "--"];
+            args.extend(batch.iter().map(String::as_str));
+            crate::git::git(root, &args)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(created.len())
     }
 
     async fn run(&mut self, request: &ToolRequest) -> ToolResponse {
@@ -347,7 +376,22 @@ impl RepoCommandBroker {
             .timeout_seconds
             .map_or(self.default_timeout, Duration::from_secs)
             .clamp(Duration::from_secs(1), self.timeout_limit);
-        match run_command(&cwd, &args.argv, timeout, MAX_COMMAND_OUTPUT_BYTES).await {
+        // Commands run by the agent (tests, linters) leave byproducts such as caches. Only
+        // in-scope files may become task output, so new out-of-scope files and caches are
+        // removed before they can reach the diff gate or commit (verifier does the same).
+        let before = crate::diff_gate::untracked_paths(self.policy.root())
+            .await
+            .ok();
+        let outcome = run_command(&cwd, &args.argv, timeout, MAX_COMMAND_OUTPUT_BYTES).await;
+        let removed = match before {
+            Some(before) => self.remove_command_artifacts(&before).await,
+            None => Ok(0),
+        };
+        let removed = match removed {
+            Ok(n) => n,
+            Err(e) => return fail("cleanup_failed", e),
+        };
+        match outcome {
             Ok(o) => ToolResponse {
                 ok: true,
                 result: Some(json!({
@@ -357,6 +401,7 @@ impl RepoCommandBroker {
                     "stdout": o.stdout,
                     "stderr": o.stderr,
                     "truncated": o.truncated,
+                    "removed_artifacts": removed,
                 })),
                 error: None,
             },

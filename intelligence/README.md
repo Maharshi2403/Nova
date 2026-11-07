@@ -33,7 +33,22 @@ assignment, emits `failed` with reason `cancelled`, and exits successfully.
 Each live worker handles one assignment; the reader is stopped on completion.
 No credentials enter the coder process; Rust still authorizes provider calls.
 
-Coder working memory retains six bounded turn records without summarizing them
+Live tasks run the tool-use agent loop (`agent_loop.py`, role `agent`). The model
+gets Claude Code-style tools (Read, Edit, Write, Glob, Grep, Bash, TodoWrite)
+through native provider tool calling, and may call several per turn. Each call is
+validated and translated onto the Rust brokers (`agent_tools.py`). Mistakes such as
+bad arguments, unknown tools, missing files or failed edits come back to the model as
+`is_error` tool results; they do not fail the task. The loop ends when the model
+replies without tool calls. Rust owns the conversation transcript: the worker sends
+only new user content through `model.turn`, keyed by `expect_seq` so retries never
+append twice, and the system prompt and tool list are pinned on the first turn.
+If the agent changed files but never ran the acceptance commands successfully, the
+loop reminds it (at most twice) before finishing. Bash takes a command string that
+is split like a POSIX shell, but bare operators (pipes, `&&`, `;`, redirects,
+subshells) are refused; quoted arguments may contain them.
+
+The older structured-action coder (`coder.py`, role `coder`) remains for
+compatibility. Its working memory retains six bounded turn records without summarizing them
 again. Older turns compact deterministically into successful read ranges,
 changed files, command argv/exit codes and model hypotheses. The memory block
 has a 24 KiB default ceiling; smaller context budgets reduce it further, allowing

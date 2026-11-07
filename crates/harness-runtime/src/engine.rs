@@ -365,7 +365,7 @@ impl ToolBroker for Broker {
                 |live| live.authorize(request),
             );
         }
-        if request.tool == "model.complete" {
+        if request.tool == "model.complete" || request.tool == "model.turn" {
             let Some(live) = self.live.as_mut() else {
                 return ToolResponse {
                     ok: false,
@@ -386,7 +386,11 @@ impl ToolBroker for Broker {
                     error: Some("provider call audit failed".into()),
                 };
             }
-            let (response, usage) = live.complete(request).await;
+            let (response, usage) = if request.tool == "model.turn" {
+                live.turn(request).await
+            } else {
+                live.complete(request).await
+            };
             if let Some(usage) = usage
                 && self
                     .store
@@ -468,6 +472,7 @@ impl Execution {
             "repo.search".into(),
             "model.authorize".into(),
             "model.complete".into(),
+            "model.turn".into(),
         ];
         let inner = RepoWriteBroker::new(&worktree.path, &tools, &task.spec.candidate_paths)
             .map_err(|e| e.to_string())?;
@@ -532,8 +537,10 @@ impl Execution {
                 .map_err(|e| e.to_string())?;
             task = transition(&self.store, &task, TaskState::Running).await?;
             let start = StartTask {
+                // Live work uses the tool-use agent loop (CC-04); `coder` remains for
+                // workers pinned to the older structured-action protocol.
                 role: if self.live.is_some() {
-                    "coder"
+                    "agent"
                 } else {
                     "mock_coder"
                 }
