@@ -914,3 +914,61 @@ async fn mode_change_requires_auth_and_revision() {
     );
     assert_eq!(store.permission_events(&project.id).await.unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn agents_endpoint_lists_subagents_and_shows_transcripts() {
+    use harness_core::agent::{AgentMessage, ContentBlock, Role};
+    let (_data, store, _repo, _run) = running_fixture().await;
+    let record = |id: &'static str, parent: Option<&'static str>, kind: &'static str| {
+        harness_store::agents::AgentRecord {
+            id,
+            run_id: "run-1",
+            task_id: Some("task-1"),
+            parent_id: parent,
+            agent_type: kind,
+            tier: "main",
+            model: "m",
+        }
+    };
+    store
+        .ensure_agent(&record("a:task", None, "coder"))
+        .await
+        .unwrap();
+    store
+        .ensure_agent(&record("a:task/d1-explore-1", Some("a:task"), "explore"))
+        .await
+        .unwrap();
+    let hello = AgentMessage {
+        role: Role::User,
+        content: vec![ContentBlock::Text {
+            text: "Where is greet?".into(),
+        }],
+    };
+    store
+        .append_blocks("a:task/d1-explore-1", 0, &[hello])
+        .await
+        .unwrap();
+    let app = api_router(TOKEN.into(), store.clone());
+    let (status, body) = send(
+        &app,
+        local(Request::get("/v1/runs/run-1/agents"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["agents"].as_array().unwrap().len(), 2);
+    assert_eq!(body["agents"][1]["parent_id"], "a:task");
+    let show = "/v1/runs/run-1/agents?agent_id=a%3Atask%2Fd1-explore-1";
+    let (status, body) = send(&app, local(Request::get(show)).body(Body::empty()).unwrap()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["agent"]["agent_type"], "explore");
+    assert_eq!(body["messages"][0]["content"][0]["text"], "Where is greet?");
+    let missing = "/v1/runs/run-1/agents?agent_id=nope";
+    let (status, _) = send(
+        &app,
+        local(Request::get(missing)).body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}

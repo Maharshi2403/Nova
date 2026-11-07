@@ -40,6 +40,8 @@ pub struct Engine {
     locks: ResourceLocks,
     running: Arc<Mutex<HashSet<String>>>,
     capacity: Arc<Semaphore>,
+    /// Concurrent subagents across this engine's runs (CC-13).
+    subagent_slots: Arc<Semaphore>,
     stopping: Arc<std::sync::atomic::AtomicBool>,
 }
 #[derive(Clone)]
@@ -72,6 +74,7 @@ impl Engine {
             locks: ResourceLocks::default(),
             running: Default::default(),
             capacity: Arc::new(Semaphore::new(2)),
+            subagent_slots: Arc::new(Semaphore::new(crate::subagents::MAX_CONCURRENT)),
             stopping: Default::default(),
         }
     }
@@ -311,6 +314,7 @@ impl Engine {
                             manager: manager.clone(),
                             integrator: integrator.clone(),
                             capacity: self.capacity.clone(),
+                            subagent_slots: self.subagent_slots.clone(),
                         };
                         async move { context.execute(task, lease, cancel).await }
                     },
@@ -341,6 +345,7 @@ struct Execution {
     manager: Arc<WorktreeManager>,
     integrator: Arc<Integrator>,
     capacity: Arc<Semaphore>,
+    subagent_slots: Arc<Semaphore>,
     live: Option<(
         crate::live::LiveConfig,
         Arc<crate::provider_config::Connections>,
@@ -364,6 +369,140 @@ struct Broker {
     hooks: harness_core::hooks::HooksConfig,
     hooks_trusted: bool,
     stop_blocks: u32,
+    /// Subagents (CC-13): what children need, this agent's depth, the child task
+    /// description served by `task.describe`, and whether this agent is read-only.
+    spawn: Option<SpawnContext>,
+    depth: u32,
+    subagent: Option<serde_json::Value>,
+    read_only: bool,
+    worktree_id: String,
+    children: u32,
+}
+
+#[derive(Clone)]
+struct SpawnContext {
+    connections: Arc<crate::provider_config::Connections>,
+    python: PathBuf,
+    slots: Arc<Semaphore>,
+    custom: Arc<Vec<crate::subagents::AgentDefinition>>,
+    cancel: watch::Receiver<bool>,
+}
+
+/// Release a whole children reservation when a batch cannot start.
+fn live_release(live: &mut Option<crate::live::LiveBroker>, reserved: (f64, u64)) {
+    if let Some(live) = live {
+        live.settle_children(reserved, (0.0, 0));
+    }
+}
+
+/// What one child returns to its parent.
+struct ChildReport {
+    description: String,
+    agent_type: String,
+    agent_id: String,
+    outcome: Result<String, String>,
+    used: (f64, u64),
+}
+
+type ChildFuture = std::pin::Pin<Box<dyn std::future::Future<Output = ChildReport> + Send>>;
+
+/// Poll every child future to completion on the current task (no `Send` + `'static`
+/// spawn needed), returning results in input order.
+async fn join_all(mut futures: Vec<ChildFuture>) -> Vec<ChildReport> {
+    let mut done: Vec<Option<ChildReport>> = futures.iter().map(|_| None).collect();
+    std::future::poll_fn(|cx| {
+        let mut pending = false;
+        for (slot, future) in done.iter_mut().zip(futures.iter_mut()) {
+            if slot.is_none() {
+                match future.as_mut().poll(cx) {
+                    std::task::Poll::Ready(report) => *slot = Some(report),
+                    std::task::Poll::Pending => pending = true,
+                }
+            }
+        }
+        if pending {
+            std::task::Poll::Pending
+        } else {
+            std::task::Poll::Ready(())
+        }
+    })
+    .await;
+    done.into_iter().flatten().collect()
+}
+
+/// Run one child agent to completion in its own worker process. Boxed so the
+/// recursion Broker::handle -> child supervise -> Broker::handle has a finite type.
+fn run_child(
+    mut broker: Broker,
+    start: StartTask,
+    python: PathBuf,
+    slots: Arc<Semaphore>,
+    cancel: watch::Receiver<bool>,
+    description: String,
+    agent_type: String,
+) -> ChildFuture {
+    Box::pin(async move {
+        let agent_id = broker
+            .live
+            .as_ref()
+            .map(|l| l.agent_id())
+            .unwrap_or_default();
+        let _slot = slots.acquire_owned().await;
+        let outcome: Result<String, String> = async {
+            let mut spec = WorkerSpec::python_worker(python);
+            spec.cwd = Some(broker.worktree.clone());
+            let mut worker = Worker::spawn(&spec).map_err(|e| e.to_string())?;
+            let result = async {
+                worker
+                    .handshake(Duration::from_secs(10))
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let mut session = AssignmentSession::new(
+                    broker.task.run_id.as_str(),
+                    broker.task.id().as_str(),
+                    broker.task.attempt,
+                    start.max_tool_calls,
+                );
+                let limits = supervisor::Limits {
+                    idle_timeout: Duration::from_secs(10),
+                    deadline: Duration::from_secs(u64::from(start.timeout_seconds)),
+                    max_messages: start.max_tool_calls.saturating_mul(4).saturating_add(20),
+                };
+                match supervisor::supervise(
+                    &mut worker,
+                    &mut session,
+                    &start,
+                    limits,
+                    &mut broker,
+                    cancel,
+                )
+                .await
+                .map_err(|e| e.to_string())?
+                {
+                    Outcome::Completed(_) => Ok(()),
+                    Outcome::Failed(f) => Err(f.reason),
+                }
+            }
+            .await;
+            worker.shutdown(Duration::from_millis(500)).await;
+            broker.inner.shutdown_background().await;
+            result?;
+            Ok(broker
+                .live
+                .as_ref()
+                .map(|l| crate::subagents::final_text(l.transcript()))
+                .unwrap_or_default())
+        }
+        .await;
+        let used = broker.live.as_ref().map_or((0.0, 0), |l| l.spent());
+        ChildReport {
+            description,
+            agent_type,
+            agent_id,
+            outcome,
+            used,
+        }
+    })
 }
 
 /// Times a Stop hook may send a finished agent back to work in one attempt.
@@ -417,6 +556,290 @@ impl Broker {
         Ok(outcome)
     }
 
+    /// Task tool (CC-13): run a batch of subagents concurrently, each with a fresh
+    /// transcript, its type's tools and tier, and a budget carved from this agent.
+    /// Only each child's final message (≤16 KB) returns.
+    async fn spawn_batch(&mut self, request: &ToolRequest) -> ToolResponse {
+        use crate::subagents;
+        let fail = |message: String| ToolResponse {
+            ok: false,
+            result: None,
+            error: Some(message),
+        };
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Spec {
+            description: String,
+            prompt: String,
+            subagent_type: String,
+        }
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Args {
+            tasks: Vec<Spec>,
+        }
+        let Some(ctx) = self.spawn.clone() else {
+            return fail("unavailable: subagents need a live model".into());
+        };
+        if self.depth >= subagents::MAX_DEPTH {
+            return fail("denied: subagent depth limit reached".into());
+        }
+        let Ok(args) =
+            serde_json::from_value::<Args>(serde_json::Value::Object(request.arguments.clone()))
+        else {
+            return fail(
+                "invalid_arguments: expected tasks[{description, prompt, subagent_type}]".into(),
+            );
+        };
+        let count = args.tasks.len();
+        if count == 0 || count > subagents::MAX_BATCH {
+            return fail(format!(
+                "invalid_arguments: 1..={} tasks per call",
+                subagents::MAX_BATCH
+            ));
+        }
+        let mut defs = Vec::with_capacity(count);
+        for spec in &args.tasks {
+            if spec.prompt.trim().is_empty() || spec.prompt.len() > 32 * 1024 {
+                return fail("invalid_arguments: prompt must be 1..=32 KiB".into());
+            }
+            match subagents::resolve(&spec.subagent_type, &ctx.custom) {
+                Some(def) => defs.push(def),
+                None => {
+                    let mut names: Vec<String> = ["general", "explore", "reviewer", "debugger"]
+                        .iter()
+                        .map(|n| (*n).to_owned())
+                        .collect();
+                    names.extend(ctx.custom.iter().map(|d| d.name.clone()));
+                    return fail(format!(
+                        "invalid_arguments: unknown subagent_type {:?}; available: {}",
+                        spec.subagent_type,
+                        names.join(", ")
+                    ));
+                }
+            }
+        }
+        let Some(live) = self.live.as_mut() else {
+            return fail("unavailable: subagents need a live model".into());
+        };
+        let (remaining_usd, remaining_out) = live.remaining();
+        let cap = subagents::carve_budget(remaining_usd, count);
+        let output = ((remaining_out as f64 * subagents::BUDGET_FRACTION) / count as f64) as u64;
+        let output = output.min(u64::from(u32::MAX)) as u32;
+        if cap <= 0.0 || output < 512 {
+            return fail("budget_exhausted: not enough budget left to run subagents".into());
+        }
+        let reserved = (cap * count as f64, u64::from(output) * count as u64);
+        if let Err(reason) = live.reserve_for_children(reserved.0, reserved.1) {
+            return fail(format!("budget_exhausted: {reason}"));
+        }
+        let parent_tier = live.tier();
+        let parent_id = live.agent_id();
+        let parent_model = live.model.clone();
+        let routing = live
+            .routing_policy()
+            .map(|(policy, registry)| (policy.clone(), registry.clone()));
+        // Several children in one batch would share the worktree: none may write.
+        let concurrent = count > 1;
+        let mut children: Vec<ChildFuture> = Vec::with_capacity(count);
+        for (spec, def) in args.tasks.into_iter().zip(defs) {
+            self.children += 1;
+            let writes = !def.read_only && !concurrent && !self.read_only;
+            let tier = subagents::child_tier(&def, parent_tier);
+            let model = routing
+                .as_ref()
+                .and_then(|(policy, registry)| {
+                    registry
+                        .require(policy.model_for_tier(tier), None, true)
+                        .ok()
+                        .filter(|m| ctx.connections.get(&m.provider).is_some())
+                        .cloned()
+                })
+                .unwrap_or_else(|| parent_model.clone());
+            let Some(connection) = ctx.connections.get(&model.provider) else {
+                live_release(&mut self.live, reserved);
+                return fail("unavailable: no provider connection for the subagent model".into());
+            };
+            let mut child_task = self.task.clone();
+            child_task.spec.limits.cost_cap_usd = cap;
+            child_task.spec.limits.max_output_tokens = output;
+            child_task.spec.limits.max_tool_calls = child_task.spec.limits.max_tool_calls.min(200);
+            child_task.spec.limits.timeout_seconds =
+                child_task.spec.limits.timeout_seconds.min(1800);
+            let suffix = format!("d{}-{}-{}", self.depth + 1, def.name, self.children);
+            let decision = harness_core::routing_tiers::RoutingDecision {
+                role: def.name.clone(),
+                tier,
+                model: model.id.clone(),
+                reason: format!(
+                    "subagent {} at the {} tier (parent {})",
+                    def.name,
+                    tier.as_str(),
+                    parent_tier.as_str()
+                ),
+                score: 0,
+            };
+            let mut child_live = crate::live::LiveBroker::new(
+                model.clone(),
+                &child_task,
+                ctx.python.clone(),
+                connection.key.clone(),
+            )
+            .with_profile(connection.profile.clone());
+            if let Some((policy, registry)) = &routing {
+                child_live = child_live.with_routing(policy.clone(), registry.clone(), &decision);
+            }
+            let child_live = child_live
+                .with_identity(suffix, def.name.clone(), parent_id.clone())
+                .with_transcript_store(self.store.clone());
+            let tools = subagents::broker_grants(
+                &def.tools,
+                writes,
+                self.depth + 1 < subagents::MAX_DEPTH && writes,
+            );
+            let inner = match RepoWriteBroker::new(
+                &self.worktree,
+                &tools,
+                &child_task.spec.candidate_paths,
+            )
+            .map_err(|e| e.to_string())
+            .and_then(|inner| {
+                RepoCommandBroker::new(
+                    inner,
+                    &self.worktree,
+                    &tools,
+                    CommandPolicy::from_approved_acceptance(&child_task.spec.acceptance),
+                )
+                .map_err(|e| e.to_string())
+            }) {
+                Ok(inner) => inner
+                    .with_task_timeout(Duration::from_secs(u64::from(
+                        child_task.spec.limits.timeout_seconds,
+                    )))
+                    .with_approval_store(
+                        self.store.clone(),
+                        child_task.run_id.clone(),
+                        child_task.id().clone(),
+                        child_task.attempt,
+                    ),
+                Err(e) => {
+                    live_release(&mut self.live, reserved);
+                    return fail(format!("unavailable: {e}"));
+                }
+            };
+            let start = StartTask {
+                role: "agent".into(),
+                worktree_id: self.worktree_id.clone(),
+                model: ModelRef {
+                    provider: model.provider.clone(),
+                    model_id: model.model_id.clone(),
+                },
+                context_manifest_hash: "subagent".into(),
+                allowed_tools: tools,
+                max_tool_calls: child_task.spec.limits.max_tool_calls,
+                max_model_turns: Some(child_task.spec.limits.max_tool_calls),
+                max_output_tokens: output,
+                timeout_seconds: child_task.spec.limits.timeout_seconds,
+                cost_cap_usd: cap,
+            };
+            let child = Broker {
+                inner,
+                task: child_task,
+                store: self.store.clone(),
+                lease: self.lease.clone(),
+                live: Some(child_live),
+                permissions: self.permissions.clone(),
+                project: self.project.clone(),
+                worktree: self.worktree.clone(),
+                project_memory: self.project_memory.clone(),
+                verify_commands: Vec::new(),
+                failed_rounds: 0,
+                hooks: self.hooks.clone(),
+                hooks_trusted: self.hooks_trusted,
+                stop_blocks: 0,
+                spawn: Some(ctx.clone()),
+                depth: self.depth + 1,
+                subagent: Some(serde_json::json!({
+                    "type": def.name,
+                    "description": spec.description.chars().take(200).collect::<String>(),
+                    "prompt": spec.prompt,
+                    "system": def.system,
+                    "writes": writes,
+                })),
+                read_only: !writes,
+                worktree_id: self.worktree_id.clone(),
+                children: 0,
+            };
+            children.push(run_child(
+                child,
+                start,
+                ctx.python.clone(),
+                ctx.slots.clone(),
+                ctx.cancel.clone(),
+                spec.description,
+                def.name.clone(),
+            ));
+        }
+        let reports = join_all(children).await;
+        let used = reports
+            .iter()
+            .fold((0.0, 0u64), |acc, r| (acc.0 + r.used.0, acc.1 + r.used.1));
+        if let Some(live) = self.live.as_mut() {
+            live.settle_children(reserved, used);
+        }
+        let mut results = Vec::with_capacity(reports.len());
+        for report in reports {
+            let (ok, mut text) = match &report.outcome {
+                Ok(text) => (true, text.clone()),
+                Err(reason) => (
+                    false,
+                    format!(
+                        "subagent failed: {}",
+                        harness_core::redaction::redact(reason)
+                    ),
+                ),
+            };
+            if let Ok(hook) = self
+                .hook(
+                    harness_core::hooks::HookEvent::SubagentStop,
+                    Some(&report.agent_type),
+                    serde_json::json!({"agent_id": report.agent_id, "ok": ok}),
+                )
+                .await
+            {
+                for note in hook.context.iter().chain(hook.blocked.iter()) {
+                    text.push_str(&format!("\n[SubagentStop hook] {note}"));
+                }
+            }
+            let summary = serde_json::json!({
+                "description": report.description,
+                "subagent_type": report.agent_type,
+                "agent_id": report.agent_id,
+                "ok": ok,
+                "cost_usd": report.used.0,
+                "output_tokens": report.used.1,
+            });
+            let _ = self
+                .store
+                .record_task_event(
+                    &self.task.run_id,
+                    self.task.id(),
+                    self.task.attempt,
+                    "agent.spawned",
+                    &summary,
+                )
+                .await;
+            let mut item = summary;
+            item["result"] = text.into();
+            results.push(item);
+        }
+        ToolResponse {
+            ok: true,
+            result: Some(serde_json::json!({ "results": results })),
+            error: None,
+        }
+    }
+
     async fn permission(&self, request: &ToolRequest) -> Result<(), String> {
         use harness_core::permissions::{PermissionDecision, PermissionEngine};
         let tool = match model_tool_name(request) {
@@ -435,12 +858,15 @@ impl Broker {
         {
             settings.mode = Some(mode);
         }
+        if self.read_only {
+            settings.mode = Some(harness_core::permissions::PermissionMode::Plan);
+        }
         let trusted = self
             .store
             .project_is_trusted(&self.project)
             .await
             .map_err(|e| e.to_string())?;
-        let engine = PermissionEngine::new(settings, trusted)?;
+        let engine = PermissionEngine::new(settings.clone(), trusted)?;
         let input = serde_json::Value::Object(request.arguments.clone());
         // The approved plan is an existing explicit grant for scoped edits and exact
         // acceptance argv at the root. Inner brokers still enforce every path/scope.
@@ -456,6 +882,26 @@ impl Broker {
                     }
                     _ => false,
                 }));
+        if self.read_only && tool == "Bash" {
+            // Read-only subagents: inspection commands and exact acceptance argv only,
+            // and deny rules still apply.
+            let argv: Vec<String> =
+                serde_json::from_value(input.get("argv").cloned().unwrap_or_default())
+                    .unwrap_or_default();
+            if !granted && !crate::subagents::is_read_only_command(&argv) {
+                return Err(
+                    "permission_denied: this subagent is read-only; only read-only commands \
+                     (ls, cat, grep, find, git status/log/diff/show, ...) may run"
+                        .into(),
+                );
+            }
+            settings.mode = Some(harness_core::permissions::PermissionMode::Default);
+            let engine = PermissionEngine::new(settings, trusted)?;
+            return match engine.decide_with_grant(tool, &input, true) {
+                PermissionDecision::Deny { reason } => Err(format!("permission_denied: {reason}")),
+                _ => Ok(()),
+            };
+        }
         match engine.decide_with_grant(tool, &input, granted) {
             PermissionDecision::Allow => Ok(()),
             PermissionDecision::Deny { reason } => Err(format!("permission_denied: {reason}")),
@@ -742,6 +1188,25 @@ impl ToolBroker for Broker {
                 error: None,
             };
         }
+        if request.tool == "agent.spawn" {
+            return self.spawn_batch(request).await;
+        }
+        if request.tool == "task.describe"
+            && let Some(subagent) = &self.subagent
+        {
+            let mut description = serde_json::json!({ "subagent": subagent });
+            if let Some(live) = &self.live {
+                description["runtime"] = live.runtime_context();
+            }
+            if !self.project_memory.is_empty() {
+                description["project_memory"] = self.project_memory.clone().into();
+            }
+            return ToolResponse {
+                ok: true,
+                result: Some(description),
+                error: None,
+            };
+        }
         if request.tool == "task.describe" {
             let mut description = serde_json::to_value(&self.task.spec).expect("task serializes");
             if !self.project_memory.is_empty() {
@@ -910,6 +1375,7 @@ impl Execution {
             "model.compact".into(),
             "todo.write".into(),
             "task.verify".into(),
+            "agent.spawn".into(),
         ];
         let inner = RepoWriteBroker::new(&worktree.path, &tools, &task.spec.candidate_paths)
             .map_err(|e| e.to_string())?;
@@ -1001,6 +1467,18 @@ impl Execution {
             hooks,
             hooks_trusted,
             stop_blocks: 0,
+            spawn: self.live.as_ref().map(|(_, connections)| SpawnContext {
+                connections: connections.clone(),
+                python: self.python.clone(),
+                slots: self.subagent_slots.clone(),
+                custom: Arc::new(crate::subagents::load_custom(&worktree.path).0),
+                cancel: cancel.clone(),
+            }),
+            depth: 0,
+            subagent: None,
+            read_only: false,
+            worktree_id: worktree.branch.clone(),
+            children: 0,
         };
         let session = broker
             .hook(

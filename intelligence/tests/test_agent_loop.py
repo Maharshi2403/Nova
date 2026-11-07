@@ -107,6 +107,21 @@ class FakeBroker:
                     "stderr": "",
                 },
             )
+        if name == "agent.spawn":
+            return ToolResponse(
+                ok=True,
+                result={
+                    "results": [
+                        {
+                            "description": t["description"],
+                            "subagent_type": t["subagent_type"],
+                            "ok": True,
+                            "result": f"report for {t['description']}",
+                        }
+                        for t in args["tasks"]
+                    ]
+                },
+            )
         if name == "model.compact":
             self.compactions += 1
             return ToolResponse(
@@ -538,3 +553,50 @@ def test_compaction_triggers_at_threshold() -> None:
     without_grant = FakeBroker(FIX, context_window=140)
     run(without_grant)
     assert without_grant.compactions == 0
+
+
+def test_parallel_task_calls_are_one_rust_batch_in_order() -> None:
+    script = [
+        [
+            call("t1", "Task", description="one", prompt="Find A.", subagent_type="explore"),
+            call("g1", "Glob", pattern="*.py"),
+            call("t2", "Task", description="two", prompt="Find B.", subagent_type="explore"),
+            call("t3", "Task", description="bad", prompt=""),
+        ],
+        [text("Done.")],
+    ]
+    broker = FakeBroker(script)
+    run(broker, extra_tools=("agent.spawn",))
+    spawns = [args for name, args in broker.broker_calls if name == "agent.spawn"]
+    assert len(spawns) == 1 and [t["description"] for t in spawns[0]["tasks"]] == ["one", "two"]
+    results = results_of(broker.user_messages()[1])
+    assert [r.tool_use_id for r in results] == ["t1", "g1", "t2", "t3"]
+    assert "report for one" in results[0].content and "report for two" in results[2].content
+    assert results[3].is_error and "prompt" in results[3].content
+
+
+def test_subagent_mode_uses_its_prompt_and_role() -> None:
+    class Child(FakeBroker):
+        def __call__(self, name: str, args: dict[str, Any]) -> ToolResponse:
+            if name == "task.describe":
+                return ToolResponse(
+                    ok=True,
+                    result={
+                        "subagent": {
+                            "type": "explore",
+                            "prompt": "Where is add defined?",
+                            "system": "You are an explore subagent.",
+                            "writes": False,
+                        },
+                        "runtime": {"max_output_tokens": 4000},
+                    },
+                )
+            return super().__call__(name, args)
+
+    broker = Child([[text("add is in app.py:1.")]])
+    events = run(broker)
+    assert events[-1][0] == "completed" and events[-1][1]["summary"] == "add is in app.py:1."
+    first = broker.turn_requests[0]
+    assert "Nova subagent" in first["system"] and "explore subagent" in first["system"]
+    assert "read-only" in first["system"]
+    assert first["append"][0]["content"][0]["text"] == "Where is add defined?"

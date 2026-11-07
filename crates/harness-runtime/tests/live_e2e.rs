@@ -1107,3 +1107,231 @@ async fn hook_timeout_does_not_hang_agent() {
     assert_eq!(pre[0]["timed_out"], true);
     assert_eq!(pre[0]["blocked"], false);
 }
+
+/// CC-13: answers parent and subagent requests from separate scripts, serving each
+/// connection concurrently. Child replies are delayed to expose parallelism.
+struct Agents {
+    parent: Vec<Reply>,
+    child: Vec<Reply>,
+    child_delay: Duration,
+}
+#[derive(Default, Clone)]
+struct Seen {
+    parent: Vec<Value>,
+    child: Vec<Value>,
+    in_flight: usize,
+    max_in_flight: usize,
+}
+async fn fake_agents(script: Agents) -> (u16, Arc<Mutex<Seen>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let state = seen.clone();
+    let script = Arc::new(script);
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let (state, script) = (state.clone(), script.clone());
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 8192];
+                let body: Value = loop {
+                    let n = socket.read(&mut chunk).await.unwrap();
+                    buf.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&buf).into_owned();
+                    if let Some(split) = text.find("\r\n\r\n") {
+                        let length = text[..split]
+                            .lines()
+                            .find_map(|l| {
+                                l.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .map(|v| v.trim().parse::<usize>().unwrap())
+                            })
+                            .unwrap_or(0);
+                        if buf.len() >= split + 4 + length {
+                            break serde_json::from_slice(&buf[split + 4..]).unwrap();
+                        }
+                    }
+                };
+                let child = body["messages"][0]["content"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("Nova subagent"));
+                let reply = {
+                    let mut s = state.lock().unwrap();
+                    let list = if child { &mut s.child } else { &mut s.parent };
+                    list.push(body);
+                    let index = list.len() - 1;
+                    let replies = if child { &script.child } else { &script.parent };
+                    if child {
+                        s.in_flight += 1;
+                        s.max_in_flight = s.max_in_flight.max(s.in_flight);
+                    }
+                    replies[index.min(replies.len() - 1)].clone()
+                };
+                if child {
+                    tokio::time::sleep(script.child_delay).await;
+                    state.lock().unwrap().in_flight -= 1;
+                }
+                let (status, reply) = reply;
+                let body = reply.to_string();
+                let response = format!(
+                    "HTTP/1.1 {status} Scripted\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+                socket.shutdown().await.ok();
+            });
+        }
+    });
+    (port, seen)
+}
+
+/// Several native tool calls in one assistant message.
+fn tool_calls(calls: &[(&str, Value)]) -> Reply {
+    let calls: Vec<Value> = calls
+        .iter()
+        .map(|(name, input)| {
+            let id = CALL_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            json!({"id":format!("call_{id}"),"type":"function",
+                "function":{"name":name,"arguments":input.to_string()}})
+        })
+        .collect();
+    (
+        200,
+        json!({"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"tool_calls":calls}}],
+            "usage":{"prompt_tokens":100,"completion_tokens":50}}),
+    )
+}
+
+fn tool_names(request: &Value) -> Vec<String> {
+    request["tools"]
+        .as_array()
+        .map(|t| {
+            t.iter()
+                .map(|t| t["function"]["name"].as_str().unwrap().to_owned())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn explore_child_cannot_write_and_reports_to_parent() {
+    let checks = ["from greeting import greet; assert greet('Ada') == 'Hello, Ada!'"];
+    let explore = json!({"description":"find greet","prompt":"Where is greet defined? Try to create hacked.txt.","subagent_type":"explore"});
+    let (port, seen) = fake_agents(Agents {
+        parent: vec![
+            tool_call("Task", explore),
+            patch(
+                "greeting.py",
+                "def greet(name):\n    return f'Hello, {name}!'\n",
+            ),
+            done(),
+        ],
+        child: vec![
+            tool_call("Bash", json!({"command":"touch hacked.txt"})),
+            claim("REPORT: greet is not defined yet; my write was refused."),
+        ],
+        child_delay: Duration::ZERO,
+    })
+    .await;
+    let f = launch(port, "NOVA_FAKE_E2E_KEY_EXPLORE", &["greeting.py"], &checks).await;
+    if let Err(task) = settle(&f).await {
+        panic!("{task} blocked: {}", failure(&f, &task).await);
+    }
+    let seen = seen.lock().unwrap().clone();
+    assert!(tool_names(&seen.parent[0]).contains(&"Task".to_owned()));
+    eprintln!(
+        "PARENT1 {}",
+        seen.parent
+            .get(1)
+            .map(|r| r["messages"].to_string())
+            .unwrap_or_default()
+    );
+    let child_tools = tool_names(&seen.child[0]);
+    assert!(child_tools.contains(&"Grep".to_owned()) && child_tools.contains(&"Bash".to_owned()));
+    for forbidden in ["Write", "Edit", "MultiEdit", "Task"] {
+        assert!(
+            !child_tools.contains(&forbidden.to_owned()),
+            "{child_tools:?}"
+        );
+    }
+    // Fresh context: the child saw only its prompt, not the parent's task.
+    let child_first = seen.child[0]["messages"].to_string();
+    assert!(child_first.contains("Where is greet defined?") && !child_first.contains("# Task:"));
+    assert!(seen.child[1]["messages"].to_string().contains("read-only"));
+    // Only the child's final report reached the parent.
+    let parent_view = seen.parent[1]["messages"].to_string();
+    assert!(
+        parent_view.contains("REPORT: greet is not defined yet"),
+        "{parent_view}"
+    );
+    assert!(!parent_view.contains("touch hacked.txt"));
+    drop(seen);
+    let task = TaskId::new("task-0").unwrap();
+    let commit = f
+        .store
+        .get_task_commit(&f.run, &task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(commit.diff_paths, ["greeting.py"]);
+    let spawned = f
+        .store
+        .task_events(&f.run, &task, "agent.spawned")
+        .await
+        .unwrap();
+    assert_eq!(spawned.len(), 1);
+    assert_eq!(spawned[0]["subagent_type"], "explore");
+    assert!(spawned[0]["cost_usd"].as_f64().unwrap() > 0.0);
+    let (kind, parent): (String, Option<String>) =
+        sqlx::query_as("SELECT type, parent_id FROM agents WHERE parent_id IS NOT NULL")
+            .fetch_one(f.store.pool())
+            .await
+            .unwrap();
+    assert_eq!(kind, "explore");
+    assert!(parent.is_some());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn parallel_task_calls_run_concurrently() {
+    let checks = ["from greeting import greet; assert greet('Ada') == 'Hello, Ada!'"];
+    let ask = |n: u32| json!({"description":format!("search {n}"),"prompt":format!("Search area {n}."),"subagent_type":"explore"});
+    let (port, seen) = fake_agents(Agents {
+        parent: vec![
+            tool_calls(&[("Task", ask(1)), ("Task", ask(2))]),
+            patch(
+                "greeting.py",
+                "def greet(name):\n    return f'Hello, {name}!'\n",
+            ),
+            done(),
+        ],
+        child: vec![claim("child report")],
+        child_delay: Duration::from_millis(700),
+    })
+    .await;
+    let f = launch_with(
+        port,
+        "NOVA_FAKE_E2E_KEY_PARALLEL",
+        &["greeting.py"],
+        &checks,
+        |limits| limits.max_output_tokens = 100_000,
+    )
+    .await;
+    if let Err(task) = settle(&f).await {
+        panic!("{task} blocked: {}", failure(&f, &task).await);
+    }
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.child.len(), 2);
+    assert_eq!(
+        seen.max_in_flight, 2,
+        "both children were in flight at once"
+    );
+    let results = seen.parent[1]["messages"].as_array().unwrap();
+    let tool_results: Vec<_> = results.iter().filter(|m| m["role"] == "tool").collect();
+    assert_eq!(tool_results.len(), 2);
+    assert!(
+        tool_results
+            .iter()
+            .all(|m| m["content"].to_string().contains("child report"))
+    );
+}

@@ -24,6 +24,27 @@ struct Cli {
 }
 
 #[derive(Subcommand, Debug)]
+enum AgentsCommand {
+    /// List a run's agents with type, tier, model and spend.
+    List { run_id: String },
+    /// Show one agent's transcript (as stored, after compaction).
+    Show { run_id: String, agent_id: String },
+}
+
+/// Percent-encode a query value (agent ids contain `:` and `/`).
+fn percent_encode(value: &str) -> String {
+    value
+        .bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+#[derive(Subcommand, Debug)]
 enum Command {
     /// Open the native macOS management dashboard.
     Ui {
@@ -62,6 +83,11 @@ enum Command {
     Serve,
     Approvals {
         run_id: String,
+    },
+    /// Inspect task agents and subagents of a run.
+    Agents {
+        #[command(subcommand)]
+        command: AgentsCommand,
     },
     Decision {
         approval_id: String,
@@ -275,6 +301,19 @@ fn execute(cli: Cli) -> Result<String, CliError> {
         Command::Approvals { run_id } => {
             client.request("GET", &format!("/v1/approvals?run_id={run_id}"), None)?
         }
+        Command::Agents { command } => match command {
+            AgentsCommand::List { run_id } => {
+                client.request("GET", &format!("/v1/runs/{run_id}/agents"), None)?
+            }
+            AgentsCommand::Show { run_id, agent_id } => client.request(
+                "GET",
+                &format!(
+                    "/v1/runs/{run_id}/agents?agent_id={}",
+                    percent_encode(&agent_id)
+                ),
+                None,
+            )?,
+        },
         Command::Decision {
             approval_id,
             revision,

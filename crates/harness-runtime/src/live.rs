@@ -149,6 +149,8 @@ pub struct LiveBroker {
     assigned: ModelDefinition,
     routing: Option<Routing>,
     route_events: Vec<RoutingDecision>,
+    /// Subagent identity (CC-13): id suffix, type and parent agent id.
+    identity: Option<(String, String, String)>,
 }
 impl LiveBroker {
     pub fn new(model: ModelDefinition, task: &Task, python: PathBuf, api_key: String) -> Self {
@@ -197,6 +199,7 @@ impl LiveBroker {
             assigned: model,
             routing: None,
             route_events: Vec::new(),
+            identity: None,
         }
     }
     pub fn with_profile(mut self, profile: crate::provider_config::ProviderProfile) -> Self {
@@ -302,15 +305,73 @@ impl LiveBroker {
         self
     }
 
-    fn agent_id(&self) -> String {
-        format!(
+    /// Mark this broker as a subagent: `suffix` distinguishes its transcript from the
+    /// parent's; `agent_type` and `parent` are recorded with the agent.
+    pub fn with_identity(mut self, suffix: String, agent_type: String, parent: String) -> Self {
+        self.identity = Some((suffix, agent_type, parent));
+        self
+    }
+
+    /// Rust-derived agent id (task attempt, plus the subagent suffix for children).
+    pub fn agent_id(&self) -> String {
+        let base = format!(
             "{}:{}:{}:{}:{}",
             self.run.len(),
             self.run,
             self.task.len(),
             self.task,
             self.attempt
+        );
+        match &self.identity {
+            Some((suffix, _, _)) => format!("{base}/{suffix}"),
+            None => base,
+        }
+    }
+
+    /// The tier currently answering this agent.
+    pub fn tier(&self) -> ModelTier {
+        self.routing.as_ref().map_or(ModelTier::Main, |r| r.tier)
+    }
+
+    /// The routing policy and registry, for routing children (CC-13).
+    pub fn routing_policy(&self) -> Option<(&RoutingPolicy, &ModelRegistry)> {
+        self.routing.as_ref().map(|r| (&r.policy, &r.registry))
+    }
+
+    /// Remaining spend and output allowance of this agent.
+    pub fn remaining(&self) -> (f64, u64) {
+        (
+            (self.task_cap - self.authorized_cost).max(0.0),
+            self.remaining_output,
         )
+    }
+
+    /// Measured spend and output used so far.
+    pub fn spent(&self) -> (f64, u64) {
+        (
+            self.authorized_cost,
+            self.total_output_cap.saturating_sub(self.remaining_output),
+        )
+    }
+
+    /// Reserve spend and output for children before they run; never exceeds the cap.
+    pub fn reserve_for_children(&mut self, usd: f64, output: u64) -> Result<(), String> {
+        if !usd.is_finite() || usd < 0.0 || self.authorized_cost + usd > self.task_cap {
+            return Err("task spend cap exhausted".into());
+        }
+        if output > self.remaining_output {
+            return Err("output token budget exhausted".into());
+        }
+        self.authorized_cost += usd;
+        self.remaining_output -= output;
+        Ok(())
+    }
+
+    /// Settle a children reservation to what they actually used (capped by it).
+    pub fn settle_children(&mut self, reserved: (f64, u64), used: (f64, u64)) {
+        let usd = used.0.clamp(0.0, reserved.0);
+        self.authorized_cost = (self.authorized_cost - reserved.0 + usd).max(0.0);
+        self.remaining_output += reserved.1.saturating_sub(used.1.min(reserved.1));
     }
 
     async fn restore_transcript(&mut self) -> Result<(), harness_store::StoreError> {
@@ -324,9 +385,17 @@ impl LiveBroker {
                     id: &id,
                     run_id: &self.run,
                     task_id: Some(&self.task),
-                    parent_id: None,
-                    agent_type: "coder",
-                    tier: "main",
+                    parent_id: self.identity.as_ref().map(|(_, _, p)| p.as_str()),
+                    agent_type: self
+                        .identity
+                        .as_ref()
+                        .map_or("coder", |(_, t, _)| t.as_str()),
+                    // Children are fresh per spawn; the task agent keeps a stable record
+                    // so a restored attempt matches even if re-measurement routes anew.
+                    tier: match (&self.identity, &self.routing) {
+                        (Some(_), Some(r)) => r.tier.as_str(),
+                        _ => "main",
+                    },
                     model: &self.model.model_id,
                 })
                 .await?;
@@ -662,7 +731,15 @@ impl LiveBroker {
         if let Err(reason) = self.escalate_if_signalled(estimate_bytes, req.max_output_tokens) {
             return (denied(&format!("blocked: {reason}")), None);
         }
-        let max_output = req.max_output_tokens.min(self.model.max_output_tokens);
+        // Clamp to what remains: children (CC-13) and compaction spend output the worker
+        // does not see, so its own estimate may be high.
+        let max_output = req
+            .max_output_tokens
+            .min(self.model.max_output_tokens)
+            .min(u32::try_from(self.remaining_output).unwrap_or(u32::MAX));
+        if max_output == 0 {
+            return (denied("output token budget exhausted"), None);
+        }
         let provider_request = ProviderTurnRequest {
             model_id: self.model.model_id.clone(),
             system: system.clone(),

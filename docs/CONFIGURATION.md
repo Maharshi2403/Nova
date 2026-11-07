@@ -99,3 +99,35 @@ order: user, then project, then local. Events are `PreToolUse`, `PostToolUse`,
 ```json
 {"hooks":{"PostToolUse":[{"matcher":"Edit|Write|MultiEdit","command":["ruff","format","."]}]}}
 ```
+
+## Subagents
+
+Live agents can delegate with the Task tool. Built-in types:
+- `explore`: fast tier, read-only.
+- `reviewer`: read-only, returns a `VERDICT:` line.
+- `debugger` and `general`: main tier, may edit within the task scope when run alone.
+
+Rust limits:
+- Depth is at most 2, and at most 4 subagents run concurrently per engine.
+- Each Task batch may use a quarter of the parent's remaining spend and output,
+  split evenly; the parent is charged what the children actually used.
+- Parallel children in one batch are read-only.
+- Read-only children may run only inspection commands (`ls`, `cat`, `grep`,
+  `find` without `-exec`/`-delete`, `git status/log/diff/show/blame/grep`) or exact
+  acceptance argv, and deny rules still apply.
+- Only the child's final message (≤16 KB) returns to the parent.
+
+Project-defined types live in `<repo>/.nova/agents/<name>.md`:
+
+```markdown
+---
+name: docs
+description: Writes and updates documentation
+tools: Read, Grep, Edit
+model: fast        # fast | main | strong | inherit
+---
+You write concise user documentation...
+```
+
+A child never runs above its parent's current tier. `nova agents list <run>` and
+`nova agents show <run> <agent-id>` print stored agents and transcripts.

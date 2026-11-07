@@ -21,6 +21,20 @@ pub struct AgentRecord<'a> {
     pub model: &'a str,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentSummary {
+    pub id: String,
+    pub task_id: Option<String>,
+    pub parent_id: Option<String>,
+    pub agent_type: String,
+    pub tier: String,
+    pub model: String,
+    pub state: String,
+    pub calls: i64,
+    pub reserved_usd: f64,
+    /// Messages ever stored, including ones hidden by compaction.
+    pub stored_messages: i64,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentPrefix {
     pub system: String,
     pub tools: Vec<ToolSpec>,
@@ -214,6 +228,32 @@ impl Store {
         }
         tx.commit().await?;
         Ok(())
+    }
+
+    /// Agents of a run (task agents and subagents), oldest first, for inspection.
+    pub async fn list_run_agents(&self, run_id: &str) -> Result<Vec<AgentSummary>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT id,task_id,parent_id,type,tier,model,state,calls,reserved_usd,next_seq FROM agents WHERE run_id=? ORDER BY rowid",
+        )
+        .bind(run_id)
+        .fetch_all(self.pool())
+        .await?;
+        rows.iter()
+            .map(|row| {
+                Ok(AgentSummary {
+                    id: row.try_get("id")?,
+                    task_id: row.try_get("task_id")?,
+                    parent_id: row.try_get("parent_id")?,
+                    agent_type: row.try_get("type")?,
+                    tier: row.try_get("tier")?,
+                    model: row.try_get("model")?,
+                    state: row.try_get("state")?,
+                    calls: row.try_get("calls")?,
+                    reserved_usd: row.try_get("reserved_usd")?,
+                    stored_messages: row.try_get("next_seq")?,
+                })
+            })
+            .collect()
     }
 
     pub async fn load_agent(&self, id: &str) -> Result<AgentSnapshot, StoreError> {

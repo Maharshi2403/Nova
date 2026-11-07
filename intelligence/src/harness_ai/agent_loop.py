@@ -22,6 +22,7 @@ from harness_ai.agent_tools import (
     describe_acceptance,
     execute,
     render_todos,
+    run_tasks,
     tool_specs,
 )
 from harness_ai.agent_types import (
@@ -49,6 +50,7 @@ MAX_VERIFY_NUDGES = 2
 REPEAT_FAILURE_LIMIT = 3
 
 SYSTEM_PROMPT = load_prompt()
+SUBAGENT_PROMPT = load_prompt("subagent")
 
 
 COMPACT_THRESHOLD = 0.85  # fraction of the context window that triggers compaction (CC-08)
@@ -67,6 +69,22 @@ def system_prompt(root: str, tools: list[ToolSpec] | None = None, project_memory
             "(NOVA.md, CLAUDE.md, AGENTS.md). Follow them unless they conflict with the "
             "rules above.\n\n" + project_memory.strip() + "\n"
         )
+    return text
+
+
+def subagent_system_prompt(
+    root: str, tools: list[ToolSpec], role: str, project_memory: str = "", writes: bool = False
+) -> str:
+    """Prefix for a subagent: the shared subagent base plus its type's instructions."""
+    version = prompt_version(tools, "subagent")
+    text = f"[Nova prompt version: {version}]\n" + SUBAGENT_PROMPT.format(
+        root=root, platform=f"{platform.system()} {platform.machine()}"
+    )
+    text += "\n# Your role\n" + role.strip() + "\n"
+    if not writes:
+        text += "You are read-only: you cannot edit files or run mutating commands.\n"
+    if project_memory.strip():
+        text += "\n# Project memory\n" + project_memory.strip() + "\n"
     return text
 
 
@@ -143,21 +161,36 @@ async def _converse(assignment: StartTask, tool: Tool, emit: Emit) -> Completed 
     runtime: dict[str, Any] = data.pop("runtime", {}) or {}
     memory = data.pop("project_memory", "")
     project_memory = memory if isinstance(memory, str) else ""
-    try:
-        task = TaskProposal.model_validate(data)
-    except ValueError:
-        return Failed(reason="invalid task description", retryable=False)
-    acceptance = [
-        list(check.command)
-        for check in task.acceptance
-        if check.kind == "test" and check.command is not None
-    ]
+    subagent = data.pop("subagent", None)
     root = os.getcwd()
+    tools = tool_specs(assignment.allowed_tools)
+    acceptance: list[list[str]]
+    if isinstance(subagent, dict):
+        # CC-13: a fresh-context child; its request is the first user message.
+        acceptance = []
+        first_message = str(subagent.get("prompt", ""))
+        system = subagent_system_prompt(
+            root,
+            tools,
+            str(subagent.get("system", "")),
+            project_memory,
+            writes=subagent.get("writes") is True,
+        )
+    else:
+        try:
+            task = TaskProposal.model_validate(data)
+        except ValueError:
+            return Failed(reason="invalid task description", retryable=False)
+        acceptance = [
+            list(check.command)
+            for check in task.acceptance
+            if check.kind == "test" and check.command is not None
+        ]
+        first_message = task_message(task, acceptance)
+        system = system_prompt(root, tools, project_memory)
     state = ToolState(
         root=root, acceptance=acceptance, todo_broker="todo.write" in assignment.allowed_tools
     )
-    tools = tool_specs(assignment.allowed_tools)
-    system = system_prompt(root, tools, project_memory)
     rust_verifies = "task.verify" in assignment.allowed_tools
     can_compact = "model.compact" in assignment.allowed_tools
     context_window = int(runtime.get("context_window") or 0)
@@ -167,7 +200,7 @@ async def _converse(assignment: StartTask, tool: Tool, emit: Emit) -> Completed 
     remaining_output = assignment.max_output_tokens
     max_turns = assignment.max_model_turns or assignment.max_tool_calls
 
-    pending: list[ContentBlock] = [TextBlock(text=task_message(task, acceptance))]
+    pending: list[ContentBlock] = [TextBlock(text=first_message)]
     seq = 0
     truncations = 0
     verify_nudges = 0
@@ -306,8 +339,21 @@ async def _converse(assignment: StartTask, tool: Tool, emit: Emit) -> Completed 
             return Failed(reason="turn budget exhausted", retryable=True)
 
         results: list[ContentBlock] = []
+        batched: dict[str, Any] = {}
         for call in calls:
-            outcome = await execute(call.name, call.input, tool, state)
+            if call.name == "Task" and "agent.spawn" in assignment.allowed_tools:
+                if call.id not in batched:
+                    # Every Task call of this response runs as one concurrent batch.
+                    task_calls = [c for c in calls if c.name == "Task"]
+                    for c, o in zip(
+                        task_calls,
+                        await run_tasks([c.input for c in task_calls], tool),
+                        strict=True,
+                    ):
+                        batched[c.id] = o
+                outcome = batched[call.id]
+            else:
+                outcome = await execute(call.name, call.input, tool, state)
             results.append(
                 ToolResultBlock(
                     tool_use_id=call.id, content=outcome.content, is_error=outcome.is_error

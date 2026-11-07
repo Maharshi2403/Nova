@@ -1548,3 +1548,54 @@ compaction_cost_recorded, compaction_persists_across_broker_restart),
 test_agent_loop.py compaction_triggers_at_threshold.
 Gate on macOS arm64: fmt, clippy -D warnings, 397 Rust tests, ruff, mypy, 214 Python
 tests, scripted evals pass_rate 1.0 (mean turns 4.05).
+
+## CC-13 — brokered subagents via the Task tool
+
+The model-facing `Task` tool (offered when Rust grants `agent.spawn`) starts a
+subagent with a fresh transcript. Several Task calls in one response travel as one
+`agent.spawn` batch. Rust runs the children concurrently on the parent's task (a
+poll-based join, so no extra spawned tasks), each as its own Python worker process
+supervised like a task agent.
+
+`harness_runtime::subagents` policy:
+- Built-in types: explore/reviewer are read-only (explore on the fast tier),
+  debugger/general may write. Project types come from `.nova/agents/*.md`
+  frontmatter (name, description, tools, model) and are validated.
+- Depth ≤2 and ≤4 concurrent per engine.
+- Budget: a quarter of the parent's remaining spend and output per batch, reserved
+  up front and settled to the children's measured use, so it is never additive.
+- A child never exceeds its parent's tier (`inherit` uses the parent's).
+- Children in a parallel batch are read-only. Read-only children run in plan mode,
+  with Bash limited to inspection commands or exact acceptance argv, and deny rules
+  apply.
+- Each child gets its own read ledger, cwd and background shells. Its transcript is
+  stored under `<task agent id>/d<depth>-<type>-<n>` with `parent_id` and type.
+- Only its final message (≤16 KB) returns. Each child is recorded as an
+  `agent.spawned` event with its cost. SubagentStop hooks annotate the report.
+
+Python side: a subagent mode in the agent loop, using a new `prompts/subagent.md`
+plus role instructions with its own prompt-version hash. The agent prompt now advises
+delegating broad searches to explore.
+
+Fix found by the e2e: Rust now clamps each turn's output allowance to what remains
+instead of denying. Children and compaction spend output that the worker's own
+accounting cannot see.
+
+Inspection: store `list_run_agents`, daemon `GET /v1/runs/{id}/agents[?agent_id=]`,
+and CLI `nova agents list|show`. Docs: CONFIGURATION.md "Subagents".
+
+Limits:
+- The parent's own stored reservation does not include children's spend; children
+  persist their own rows.
+- Child routing reuses the parent's policy; no per-type tier override in config.
+
+Tests: tests/subagents.rs (child_budget_carved_from_parent, depth_limit_enforced,
+explore_child_cannot_write_by_grant_or_command, child_result_capped,
+custom_agent_frontmatter_loaded, child_cannot_raise_own_budget_or_tier), live_e2e
+(explore_child_cannot_write_and_reports_to_parent,
+parallel_task_calls_run_concurrently: two children in flight at once), daemon
+agents_endpoint_lists_subagents_and_shows_transcripts, test_agent_loop.py (batch
+order and validation, subagent mode).
+Gate on macOS arm64: fmt, clippy -D warnings, 406 Rust tests, ruff, mypy, 216 Python
+tests, scripted evals pass_rate 1.0 (mean turns 4.05). The prompt version changed
+(Task tool and the delegation line); evals are unchanged.

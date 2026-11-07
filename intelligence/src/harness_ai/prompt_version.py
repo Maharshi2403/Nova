@@ -9,17 +9,17 @@ from pathlib import Path
 from harness_ai.agent_types import ToolSpec
 
 
-def load_prompt() -> str:
+def load_prompt(name: str = "agent") -> str:
     # The wheel packages prompts beside this module; an editable source tree keeps
     # the reviewable assets in intelligence/prompts.
-    packaged = Path(__file__).with_name("prompts") / "agent.md"
-    source = Path(__file__).resolve().parents[2] / "prompts" / "agent.md"
+    packaged = Path(__file__).with_name("prompts") / f"{name}.md"
+    source = Path(__file__).resolve().parents[2] / "prompts" / f"{name}.md"
     return (packaged if packaged.is_file() else source).read_text(encoding="utf-8")
 
 
-def prompt_version(tools: list[ToolSpec]) -> str:
+def prompt_version(tools: list[ToolSpec], name: str = "agent") -> str:
     prefix = {
-        "template": load_prompt(),
+        "template": load_prompt(name),
         "tools": [tool.model_dump(mode="json") for tool in tools],
     }
     return hashlib.sha256(

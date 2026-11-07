@@ -24,6 +24,7 @@ pub mod recovery;
 pub mod routing;
 pub mod sandbox;
 pub mod scheduler;
+pub mod subagents;
 pub mod supervisor;
 pub mod todos;
 pub mod vault;

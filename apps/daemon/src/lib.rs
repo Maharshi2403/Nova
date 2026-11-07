@@ -310,6 +310,7 @@ fn api_router_with_lifecycle(
             .route("/runs/{run_id}/cancel", post(cancel_run))
             .route("/runs/{run_id}/execute", post(execute_run))
             .route("/runs/{run_id}/tasks", get(list_tasks))
+            .route("/runs/{run_id}/agents", get(list_agents))
             .route(
                 "/tasks/{run_id}/{task_id}/priority",
                 patch(update_task_priority),
@@ -1561,6 +1562,50 @@ async fn list_approvals(
         )
     })?;
     Ok((StatusCode::OK, Json(approvals)))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AgentQuery {
+    #[serde(default)]
+    agent_id: Option<String>,
+}
+/// CC-13: list a run's agents, or show one agent's (compacted) transcript.
+async fn list_agents(
+    State(state): State<ApiState>,
+    RoutePath(run_id): RoutePath<String>,
+    Query(query): Query<AgentQuery>,
+) -> ApiResult<serde_json::Value> {
+    let run = load_run(&state.store, run_id).await?;
+    let failed = |_| {
+        api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "agent_read_failed",
+            "could not read agents",
+        )
+    };
+    let agents = state
+        .store
+        .list_run_agents(run.id.as_str())
+        .await
+        .map_err(failed)?;
+    let Some(agent_id) = query.agent_id else {
+        return Ok((
+            StatusCode::OK,
+            Json(serde_json::json!({ "agents": agents })),
+        ));
+    };
+    let Some(agent) = agents.into_iter().find(|a| a.id == agent_id) else {
+        return Err(api_error(
+            StatusCode::NOT_FOUND,
+            "agent_not_found",
+            "no such agent in this run",
+        ));
+    };
+    let snapshot = state.store.load_agent(&agent.id).await.map_err(failed)?;
+    Ok((
+        StatusCode::OK,
+        Json(serde_json::json!({ "agent": agent, "messages": snapshot.messages })),
+    ))
 }
 async fn decide_approval(
     State(state): State<ApiState>,

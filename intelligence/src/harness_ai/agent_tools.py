@@ -100,6 +100,12 @@ class Todo(_Input):
     activeForm: str = Field(default="", max_length=500)  # noqa: N815 - model-facing name
 
 
+class TaskInput(_Input):
+    description: str = Field(min_length=1, max_length=200)
+    prompt: str = Field(min_length=1, max_length=32_000)
+    subagent_type: str = Field(default="general", min_length=1, max_length=64)
+
+
 class TodoWriteInput(_Input):
     todos: list[Todo] = Field(max_length=50)
 
@@ -197,6 +203,19 @@ SPECS: dict[str, tuple[str, type[_Input], str]] = {
         ShellIdInput,
         "Stop a background shell and its whole process group, returning its output so "
         "far. Use it when a background process is no longer needed.",
+    ),
+    "Task": (
+        "agent.spawn",
+        TaskInput,
+        "Start a subagent with a fresh context for a self-contained piece of work; only "
+        "its final report comes back to you. subagent_type: explore (fast, read-only "
+        "search; use it for broad searches across many files so their contents stay out "
+        "of your context), reviewer (read-only review returning a VERDICT line), debugger "
+        "(finds and fixes the root cause of a failure), general (any other side task), or "
+        "a project-defined type. Give a short description and a complete, specific prompt: "
+        "the subagent cannot see your conversation. Several Task calls in one response run "
+        "in parallel, but parallel subagents are read-only. Do not use it for a single "
+        "file read or a known path: use Read, Glob or Grep directly.",
     ),
     "TodoWrite": (
         "",
@@ -378,6 +397,8 @@ async def _dispatch(name: str, args: Any, tool: Tool, state: ToolState) -> ToolO
         return await _bash(args, tool, state)
     if isinstance(args, ShellIdInput):
         return await _shell_control(name, args, tool)
+    if isinstance(args, TaskInput):
+        return (await run_tasks([args.model_dump()], tool))[0]
     if isinstance(args, TodoWriteInput):
         if sum(t.status == "in_progress" for t in args.todos) > 1:
             return ToolOutcome("At most one todo can be in_progress.", True)
@@ -456,3 +477,43 @@ def describe_acceptance(acceptance: list[list[str]]) -> str:
 
 def render_todos(todos: list[dict[str, str]]) -> str:
     return json.dumps(todos, ensure_ascii=False)
+
+
+async def run_tasks(raws: list[dict[str, Any]], tool: Tool) -> list[ToolOutcome]:
+    """Run several Task calls as one brokered batch so Rust starts them concurrently."""
+    outcomes: list[ToolOutcome | None] = []
+    valid: list[dict[str, Any]] = []
+    for raw in raws:
+        if "__invalid_arguments__" in raw:
+            outcomes.append(
+                ToolOutcome("Invalid JSON arguments for Task; send a JSON object.", True)
+            )
+            continue
+        try:
+            valid.append(TaskInput.model_validate(raw).model_dump())
+            outcomes.append(None)
+        except ValidationError as exc:
+            problems = "; ".join(
+                f"{'.'.join(str(p) for p in e['loc']) or 'input'}: {e['msg']}" for e in exc.errors()
+            )
+            outcomes.append(ToolOutcome(f"Invalid input for Task: {problems[:1000]}", True))
+    if valid:
+        response = await call_tool(tool, "agent.spawn", {"tasks": valid})
+        results = response.result.get("results") if isinstance(response.result, dict) else None
+        rendered: list[ToolOutcome]
+        if not response.ok or not isinstance(results, list) or len(results) != len(valid):
+            rendered = [_error(response)] * len(valid)
+        else:
+            rendered = [
+                ToolOutcome(
+                    _clip(
+                        f"[{item.get('subagent_type')} subagent: {item.get('description')}]\n"
+                        f"{item.get('result', '')}"
+                    ),
+                    is_error=item.get("ok") is not True,
+                )
+                for item in results
+            ]
+        replies = iter(rendered)
+        outcomes = [o if o is not None else next(replies) for o in outcomes]
+    return [o for o in outcomes if o is not None]
