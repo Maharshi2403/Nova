@@ -3,6 +3,7 @@
 //! Every result is bounded. Paths are resolved by [`PathPolicy`], and protected files
 //! (Git internals, key material, dotenv files) never appear in results.
 
+use std::cmp::Reverse;
 use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::Path;
@@ -10,6 +11,7 @@ use std::path::Path;
 use globset::GlobBuilder;
 use harness_core::messages::{ToolRequest, ToolResponse};
 use ignore::WalkBuilder;
+use ignore::types::{Types, TypesBuilder};
 use regex::RegexBuilder;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -39,15 +41,40 @@ struct ReadArgs {
 #[serde(deny_unknown_fields)]
 struct GlobArgs {
     pattern: String,
+    path: Option<String>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SearchArgs {
     pattern: String,
+    path: Option<String>,
     glob: Option<String>,
     max_results: Option<u32>,
+    #[serde(alias = "-i")]
     case_insensitive: Option<bool>,
+    // Rendering is performed by native Grep; broker results always retain line metadata.
+    #[serde(rename = "line_numbers", alias = "-n")]
+    _line_numbers: Option<bool>,
+    output_mode: Option<SearchMode>,
+    #[serde(rename = "type")]
+    file_type: Option<String>,
+    multiline: Option<bool>,
+    head_limit: Option<u32>,
+    #[serde(alias = "-B")]
+    before: Option<u32>,
+    #[serde(alias = "-A")]
+    after: Option<u32>,
+    #[serde(alias = "-C")]
+    context: Option<u32>,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum SearchMode {
+    FilesWithMatches,
+    Content,
+    Count,
 }
 
 pub struct RepoReadBroker {
@@ -215,9 +242,19 @@ impl RepoReadBroker {
             Ok(g) => g.compile_matcher(),
             Err(e) => return fail("bad_arguments", e),
         };
+        let target = match self
+            .policy
+            .resolve_existing(args.path.as_deref().unwrap_or("."))
+        {
+            Ok(p) => p,
+            Err(e) => return fail("error", e),
+        };
         let mut paths = BTreeSet::new();
         let mut truncated = false;
         for entry in self.walk().build().flatten() {
+            if !entry.path().starts_with(&target) {
+                continue;
+            }
             if !entry.file_type().is_some_and(|t| t.is_file()) {
                 continue;
             }
@@ -226,13 +263,32 @@ impl RepoReadBroker {
             };
             let rel = rel.to_string_lossy().replace('\\', "/");
             if matcher.is_match(&rel) {
-                if paths.len() >= MAX_GLOB_RESULTS {
+                let modified = entry
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .unwrap_or(std::time::UNIX_EPOCH);
+                paths.insert((Reverse(modified), rel));
+                if paths.len() > MAX_GLOB_RESULTS {
+                    paths.pop_last();
                     truncated = true;
-                    break;
                 }
-                paths.insert(rel);
             }
         }
+        let mut bytes = 0;
+        let paths: Vec<_> = paths
+            .into_iter()
+            .map(|(_, path)| path)
+            .take_while(|path| {
+                bytes += path.len() + 8;
+                if bytes > MAX_OUTPUT_BYTES {
+                    truncated = true;
+                    false
+                } else {
+                    true
+                }
+            })
+            .collect();
         success(json!({"paths": paths, "truncated": truncated}))
     }
 
@@ -243,6 +299,8 @@ impl RepoReadBroker {
         };
         let regex = match RegexBuilder::new(&args.pattern)
             .case_insensitive(args.case_insensitive.unwrap_or(false))
+            .multi_line(true)
+            .dot_matches_new_line(args.multiline.unwrap_or(false))
             .size_limit(1 << 20)
             .build()
         {
@@ -258,42 +316,148 @@ impl RepoReadBroker {
             Some(Ok(g)) => Some(g.compile_matcher()),
             Some(Err(e)) => return fail("bad_arguments", e),
         };
-        let limit = args.max_results.unwrap_or(100).clamp(1, MAX_SEARCH_RESULTS) as usize;
-        let mut matches = Vec::new();
+        let target = match self
+            .policy
+            .resolve_existing(args.path.as_deref().unwrap_or("."))
+        {
+            Ok(p) => p,
+            Err(e) => return fail("error", e),
+        };
+        let types: Option<Types> = if let Some(name) = &args.file_type {
+            let mut builder = TypesBuilder::new();
+            builder.add_defaults();
+            builder.select(name);
+            match builder.build() {
+                Ok(t) => Some(t),
+                Err(_) => return fail("bad_arguments", "unknown file type"),
+            }
+        } else {
+            None
+        };
+        // Omitted mode retains the v1 broker's content contract. Native Grep always
+        // sends its explicit default, files_with_matches.
+        let mode = args.output_mode.unwrap_or(SearchMode::Content);
+        let limit = args
+            .head_limit
+            .or(args.max_results)
+            .unwrap_or(100)
+            .clamp(1, MAX_SEARCH_RESULTS) as usize;
+        let before = args.context.or(args.before).unwrap_or(0).min(200) as usize;
+        let after = args.context.or(args.after).unwrap_or(0).min(200) as usize;
+        let mut rows = Vec::new();
+        let mut paths = Vec::new();
+        let mut counts = Vec::new();
         let mut truncated = false;
-        let mut output_bytes = 0usize;
-        'files: for entry in self.walk().build().flatten() {
-            if !entry.file_type().is_some_and(|t| t.is_file()) {
+        let mut output_bytes = 0;
+        let mut scanned = 0;
+        let mut scanned_bytes = 0usize;
+        let mut walker = self.walk();
+        walker.sort_by_file_path(|a, b| a.cmp(b));
+        'files: for entry in walker.build().flatten() {
+            if !entry.file_type().is_some_and(|t| t.is_file()) || !entry.path().starts_with(&target)
+            {
                 continue;
             }
+            if scanned >= 10_000 {
+                truncated = true;
+                break;
+            }
+            scanned += 1;
             let Ok(rel) = entry.path().strip_prefix(self.policy.root()) else {
                 continue;
             };
             let rel = rel.to_string_lossy().replace('\\', "/");
-            if filter.as_ref().is_some_and(|g| !g.is_match(&rel)) {
+            if filter
+                .as_ref()
+                .is_some_and(|g| !g.is_match(&rel) && !g.is_match(entry.file_name()))
+                || types
+                    .as_ref()
+                    .is_some_and(|t| t.matched(entry.path(), false).is_ignore())
+            {
                 continue;
             }
-            let Ok((bytes, _)) = read_bounded(entry.path()) else {
+            let Ok((bytes, file_truncated)) = read_bounded(entry.path()) else {
                 continue;
             };
+            scanned_bytes += bytes.len();
+            if scanned_bytes > 32 * 1024 * 1024 {
+                truncated = true;
+                break;
+            }
+            truncated |= file_truncated;
             if bytes.contains(&0) {
                 continue;
             }
-            for (i, line) in String::from_utf8_lossy(&bytes).lines().enumerate() {
-                if !regex.is_match(line) {
-                    continue;
+            let text = String::from_utf8_lossy(&bytes);
+            let lines: Vec<_> = text.lines().collect();
+            let mut hit = vec![false; lines.len()];
+            if args.multiline.unwrap_or(false) {
+                let mut starts = vec![0];
+                starts.extend(text.match_indices('\n').map(|(i, _)| i + 1));
+                for m in regex.find_iter(&text) {
+                    let from = starts
+                        .partition_point(|&i| i <= m.start())
+                        .saturating_sub(1);
+                    let to = starts
+                        .partition_point(|&i| i <= m.end().saturating_sub(1))
+                        .saturating_sub(1);
+                    for value in hit.iter_mut().take(to + 1).skip(from) {
+                        *value = true;
+                    }
                 }
-                let mut text = line.to_owned();
-                clip(&mut text, MAX_MATCH_TEXT);
-                output_bytes += text.len() + rel.len() + 16;
-                if matches.len() >= limit || output_bytes > MAX_OUTPUT_BYTES {
-                    truncated = true;
-                    break 'files;
+            } else {
+                for (i, line) in lines.iter().enumerate() {
+                    hit[i] = regex.is_match(line);
                 }
-                matches.push(json!({"path": rel, "line": i + 1, "text": text}));
+            }
+            let count = hit.iter().filter(|&&v| v).count();
+            if count == 0 {
+                continue;
+            }
+            match mode {
+                SearchMode::FilesWithMatches | SearchMode::Count => {
+                    if paths.len() + counts.len() >= limit
+                        || output_bytes + rel.len() + 64 > MAX_OUTPUT_BYTES
+                    {
+                        truncated = true;
+                        break;
+                    }
+                    output_bytes += rel.len() + 64;
+                    if matches!(mode, SearchMode::FilesWithMatches) {
+                        paths.push(rel);
+                    } else {
+                        counts.push(json!({"path":rel, "count":count}));
+                    }
+                }
+                SearchMode::Content => {
+                    let mut selected = BTreeSet::new();
+                    for (i, matched) in hit.iter().enumerate() {
+                        if *matched {
+                            selected.extend(
+                                i.saturating_sub(before)..=(i + after).min(lines.len() - 1),
+                            );
+                        }
+                    }
+                    for i in selected {
+                        let mut line = lines[i].to_owned();
+                        let clipped = clip(&mut line, MAX_MATCH_TEXT);
+                        truncated |= clipped;
+                        if rows.len() >= limit
+                            || output_bytes + rel.len() + line.len() + 64 > MAX_OUTPUT_BYTES
+                        {
+                            truncated = true;
+                            break 'files;
+                        }
+                        output_bytes += rel.len() + line.len() + 64;
+                        rows.push(json!({"path":rel, "line":i+1, "text":line, "is_match":hit[i]}));
+                    }
+                }
             }
         }
-        success(json!({"matches": matches, "truncated": truncated}))
+        success(
+            json!({"matches":rows, "paths":paths, "counts":counts, "truncated":truncated,
+            "note": if truncated { "results truncated; narrow the pattern, path, or glob" } else { "" }}),
+        )
     }
 }
 

@@ -14,7 +14,7 @@ import shlex
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, ValidationError
 
 from harness_ai.agent_types import ToolSpec
 from harness_ai.assignment import ToolResponse
@@ -57,13 +57,31 @@ class MultiEditInput(_Input):
 
 class GlobInput(_Input):
     pattern: str = Field(min_length=1)
+    path: str | None = None
 
 
 class GrepInput(_Input):
     pattern: str = Field(min_length=1)
+    path: str | None = None
     glob: str | None = None
-    case_insensitive: bool = False
+    type: str | None = None
+    output_mode: Literal["files_with_matches", "content", "count"] = "files_with_matches"
+    case_insensitive: bool = Field(
+        default=False, validation_alias=AliasChoices("case_insensitive", "-i")
+    )
+    line_numbers: bool = Field(default=True, validation_alias=AliasChoices("line_numbers", "-n"))
     max_results: int | None = Field(default=None, ge=1, le=200)
+    head_limit: int | None = Field(default=None, ge=1, le=200)
+    before: int | None = Field(
+        default=None, ge=0, le=200, validation_alias=AliasChoices("before", "-B")
+    )
+    after: int | None = Field(
+        default=None, ge=0, le=200, validation_alias=AliasChoices("after", "-A")
+    )
+    context: int | None = Field(
+        default=None, ge=0, le=200, validation_alias=AliasChoices("context", "-C")
+    )
+    multiline: bool = False
 
 
 class BashInput(_Input):
@@ -133,15 +151,19 @@ SPECS: dict[str, tuple[str, type[_Input], str]] = {
         "repo.glob",
         GlobInput,
         "Find files by glob pattern, such as **/*.py or src/**/test_*.ts. Respects "
-        ".gitignore. Use this to locate files by name; use Grep to search contents.",
+        ".gitignore and returns newest files first. Optional path restricts the search "
+        "inside the worktree. Use this to locate files by name; use Grep to search contents.",
     ),
     "Grep": (
         "repo.search",
         GrepInput,
         "Search file contents with a regular expression (Rust regex syntax; escape "
-        "literal braces and parentheses). Returns matching lines as path:line:text. Use "
-        "glob to restrict files (for example *.py) and case_insensitive for "
-        "case-insensitive search. Prefer this over running grep through Bash.",
+        "literal braces and parentheses). Default output_mode=files_with_matches returns "
+        "paths; content returns numbered matching lines, count returns matching-line counts "
+        "per file. Use before/after/context for surrounding lines, type (such as py or rust) "
+        "or glob to filter files, path to restrict the worktree search, case_insensitive, "
+        "and multiline for patterns spanning lines (dot also matches newlines). head_limit "
+        "caps results at 200. Respects .gitignore. Prefer this over grep through Bash.",
     ),
     "Bash": (
         "cmd.run",
@@ -293,7 +315,10 @@ async def _dispatch(name: str, args: Any, tool: Tool, state: ToolState) -> ToolO
         snippet = response.result.get("snippet", "") if isinstance(response.result, dict) else ""
         return ToolOutcome(f"{path} updated.\n{snippet}".rstrip())
     if isinstance(args, GlobInput):
-        response = await call_tool(tool, "repo.glob", {"pattern": args.pattern})
+        request = {"pattern": args.pattern}
+        if args.path is not None:
+            request["path"] = _relative(state, args.path)
+        response = await call_tool(tool, "repo.glob", request)
         if not response.ok or not isinstance(response.result, dict):
             return _error(response)
         paths = [str(p) for p in response.result.get("paths", [])]
@@ -302,19 +327,28 @@ async def _dispatch(name: str, args: Any, tool: Tool, state: ToolState) -> ToolO
             text += "\n[results truncated; use a more specific pattern]"
         return ToolOutcome(_clip(text))
     if isinstance(args, GrepInput):
-        request = {"pattern": args.pattern, "case_insensitive": args.case_insensitive}
-        if args.glob:
-            request["glob"] = args.glob
-        if args.max_results:
-            request["max_results"] = args.max_results
+        request = args.model_dump(exclude_none=True)
+        if args.path is not None:
+            request["path"] = _relative(state, args.path)
         response = await call_tool(tool, "repo.search", request)
         if not response.ok or not isinstance(response.result, dict):
             return _error(response)
-        matches = response.result.get("matches", [])
-        text = (
-            "\n".join(f"{m.get('path')}:{m.get('line')}:{m.get('text')}" for m in matches)
-            or "No matches found."
-        )
+        if args.output_mode == "files_with_matches":
+            text = "\n".join(str(p) for p in response.result.get("paths", []))
+        elif args.output_mode == "count":
+            text = "\n".join(
+                f"{m.get('path')}:{m.get('count')}" for m in response.result.get("counts", [])
+            )
+        else:
+            text = "\n".join(
+                (
+                    f"{m.get('path')}:{m.get('line')}:{m.get('text')}"
+                    if args.line_numbers
+                    else f"{m.get('path')}:{m.get('text')}"
+                )
+                for m in response.result.get("matches", [])
+            )
+        text = text or "No matches found."
         if response.result.get("truncated"):
             text += "\n[results truncated; narrow the pattern or glob]"
         return ToolOutcome(_clip(text))

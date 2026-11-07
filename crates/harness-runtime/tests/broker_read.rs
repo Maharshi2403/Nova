@@ -261,3 +261,155 @@ async fn tool_gating_and_bad_arguments() {
     let r = call(&mut limited, "repo.read", json!({"path": "README.md"})).await;
     assert!(err(&r).starts_with("tool_not_allowed"));
 }
+
+#[tokio::test]
+async fn glob_sorted_by_mtime() {
+    let mut f = fx();
+    let old = f.wt.join("a_old.txt");
+    let new = f.wt.join("z_new.txt");
+    std::fs::write(&old, "needle").unwrap();
+    std::fs::write(&new, "needle").unwrap();
+    std::fs::File::open(old)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(100))
+        .unwrap();
+    std::fs::File::open(new)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(200))
+        .unwrap();
+    let r = call(&mut f.broker, "repo.glob", json!({"pattern":"*.txt"}))
+        .await
+        .result
+        .unwrap();
+    assert_eq!(r["paths"], json!(["z_new.txt", "a_old.txt"]));
+}
+
+#[tokio::test]
+async fn grep_files_with_matches_default() {
+    let mut f = fx();
+    let r = call(
+        &mut f.broker,
+        "repo.search",
+        json!({"pattern":"hello", "output_mode":"files_with_matches"}),
+    )
+    .await
+    .result
+    .unwrap();
+    assert_eq!(r["paths"], json!(["README.md", "src/main.py"]));
+}
+
+#[tokio::test]
+async fn grep_content_with_context_lines() {
+    let mut f = fx();
+    let r = call(
+        &mut f.broker,
+        "repo.search",
+        json!({"pattern":"return", "output_mode":"content", "context":1}),
+    )
+    .await
+    .result
+    .unwrap();
+    assert_eq!(r["matches"].as_array().unwrap().len(), 3);
+    assert_eq!(r["matches"][0]["is_match"], false);
+    assert_eq!(r["matches"][1]["is_match"], true);
+    assert_eq!(r["matches"][2]["line"], 3);
+}
+
+#[tokio::test]
+async fn grep_count_mode() {
+    let mut f = fx();
+    std::fs::write(f.wt.join("counts.txt"), "needle needle\nneedle\n").unwrap();
+    let r = call(
+        &mut f.broker,
+        "repo.search",
+        json!({"pattern":"needle", "output_mode":"count"}),
+    )
+    .await
+    .result
+    .unwrap();
+    assert_eq!(r["counts"], json!([{"path":"counts.txt", "count":2}]));
+}
+
+#[tokio::test]
+async fn grep_type_filter() {
+    let mut f = fx();
+    let r = call(
+        &mut f.broker,
+        "repo.search",
+        json!({"pattern":"hello", "output_mode":"files_with_matches", "type":"py"}),
+    )
+    .await
+    .result
+    .unwrap();
+    assert_eq!(r["paths"], json!(["src/main.py"]));
+    // A basename glob applies beneath directories, as ripgrep -g '*.py' does.
+    let r = call(
+        &mut f.broker,
+        "repo.search",
+        json!({"pattern":"hello", "glob":"*.py", "output_mode":"files_with_matches"}),
+    )
+    .await
+    .result
+    .unwrap();
+    assert_eq!(r["paths"], json!(["src/main.py"]));
+    let r = call(
+        &mut f.broker,
+        "repo.search",
+        json!({"pattern":"hello", "type":"unknown-type"}),
+    )
+    .await;
+    assert!(err(&r).contains("unknown file type"));
+}
+
+#[tokio::test]
+async fn grep_head_limit_truncation_note() {
+    let mut f = fx();
+    let r = call(
+        &mut f.broker,
+        "repo.search",
+        json!({"pattern":"hello", "output_mode":"files_with_matches", "head_limit":1}),
+    )
+    .await
+    .result
+    .unwrap();
+    assert_eq!(r["paths"].as_array().unwrap().len(), 1);
+    assert_eq!(r["truncated"], true);
+    assert!(r["note"].as_str().unwrap().contains("truncated"));
+}
+
+#[tokio::test]
+async fn grep_respects_gitignore() {
+    let mut f = fx();
+    std::fs::write(f.wt.join(".gitignore"), "ignored.txt\n").unwrap();
+    std::fs::write(f.wt.join("ignored.txt"), "unique_hidden_needle").unwrap();
+    let r = call(
+        &mut f.broker,
+        "repo.search",
+        json!({"pattern":"unique_hidden_needle", "output_mode":"files_with_matches"}),
+    )
+    .await
+    .result
+    .unwrap();
+    assert_eq!(r["paths"], json!([]));
+}
+
+#[tokio::test]
+async fn grep_multiline_paths_and_context_are_bounded() {
+    let mut f = fx();
+    let r = call(&mut f.broker, "repo.search", json!({"pattern":"MAIN\\(\\):\\n.*RETURN", "case_insensitive":true, "multiline":true, "path":"src", "output_mode":"content"})).await.result.unwrap();
+    assert_eq!(r["matches"].as_array().unwrap().len(), 2);
+    for path in ["../", ".git", "/tmp"] {
+        for tool in ["repo.search", "repo.glob"] {
+            let r = call(&mut f.broker, tool, json!({"pattern":"x", "path":path})).await;
+            assert!(err(&r).contains("path_denied"));
+        }
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(f.wt.parent().unwrap(), f.wt.join("escape")).unwrap();
+        for tool in ["repo.search", "repo.glob"] {
+            let r = call(&mut f.broker, tool, json!({"pattern":"x", "path":"escape"})).await;
+            assert!(err(&r).contains("path_denied"));
+        }
+    }
+}

@@ -1327,3 +1327,14 @@ Tests: harness-store tests/agents.rs (append-only ordering, compaction visibilit
 redaction), live_turn.rs (restore after restart, spend cap after restore, redaction
 before dispatch, assembled_request_respects_grant). Snapshot gate: fmt, clippy, 339 Rust
 tests, ruff, mypy, 199 Python tests.
+
+## CC-06 — ripgrep-compatible Grep and mtime-sorted Glob
+
+`repo.glob` accepts an optional worktree `path` and returns newest files first.
+`repo.search` supports `files_with_matches` (default), `content` and `count` output
+modes, `-A/-B/-C` context, `type` and `glob` filters, `-i`, multiline and `head_limit`
+with a truncation note. It runs in-process (`ignore` + regex), respects .gitignore and
+has no `rg` dependency. Native Grep/Glob descriptions and inputs follow suit.
+Tests: broker_read.rs (glob_sorted_by_mtime, grep_* parity tests),
+test_search_tools.py. Snapshot gate: fmt, clippy, 347 Rust tests, ruff, mypy,
+203 Python tests.
