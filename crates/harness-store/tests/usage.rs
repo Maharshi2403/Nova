@@ -1,6 +1,6 @@
 use harness_core::domain::*;
 use harness_store::budgets::BudgetRequest;
-use harness_store::leases::LeaseRequest;
+use harness_store::leases::{LeaseRepository, LeaseRequest};
 use harness_store::repository::Repository;
 use harness_store::{Store, StoreError};
 use tempfile::TempDir;
@@ -208,4 +208,62 @@ async fn interrupted_provider_call_keeps_reservation_even_with_prior_known_usage
             .await
             .unwrap();
     assert_eq!(amount, 100_000);
+}
+
+async fn stopped_attempt(calls: &[&str]) -> (tempfile::TempDir, Store) {
+    let (d, store, rev) = ready_store(&["a"]).await;
+    let (task, _) = store
+        .grant_budgeted_lease(
+            &rid(),
+            &tid("a"),
+            rev,
+            &req("l", "w", 0),
+            budget(100_000, 100_000, 100_000),
+        )
+        .await
+        .unwrap();
+    for call in calls {
+        store.begin_provider_call(call, "l").await.unwrap();
+        store.finish_provider_call(call).await.unwrap();
+    }
+    store
+        .transition_task(&rid(), &tid("a"), task.revision, TaskState::Blocked, None)
+        .await
+        .unwrap();
+    store.settle_usage("l").await.unwrap();
+    (d, store)
+}
+
+async fn reserved(store: &Store) -> i64 {
+    sqlx::query_scalar("SELECT amount FROM budget_reservations WHERE lease_id='l'")
+        .fetch_one(store.pool())
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn an_attempt_that_never_called_a_provider_releases_its_whole_reservation() {
+    // e.g. the coder failed while building its first prompt.
+    let (_d, store) = stopped_attempt(&[]).await;
+    assert_eq!(reserved(&store).await, 0);
+}
+
+#[tokio::test]
+async fn a_provider_call_without_recorded_usage_keeps_the_reservation() {
+    let (_d, store) = stopped_attempt(&["sent"]).await;
+    assert_eq!(reserved(&store).await, 100_000);
+}
+
+#[tokio::test]
+async fn startup_resettles_finished_reservations_still_held() {
+    let (_d, store) = stopped_attempt(&[]).await;
+    // Simulate a reservation held by an older settlement rule.
+    sqlx::query("UPDATE budget_reservations SET amount=100000, settled=0 WHERE lease_id='l'")
+        .execute(store.pool())
+        .await
+        .unwrap();
+    store.release_lease("l", 10).await.unwrap();
+    assert_eq!(store.settle_finished_reservations().await.unwrap(), 1);
+    assert_eq!(reserved(&store).await, 0);
+    assert_eq!(store.settle_finished_reservations().await.unwrap(), 0);
 }

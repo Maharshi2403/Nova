@@ -72,9 +72,10 @@ enum Command {
     /// Execute an approved run (offline mock by default; explicit live opt-in).
     Execute {
         run_id: String,
-        /// JSON array of exact argv arrays approved for verifier execution.
-        #[arg(long)]
-        test_commands: PathBuf,
+        /// Exact argv arrays approved for verifier execution: inline JSON such as
+        /// '[["python3","-m","pytest"]]', or a path to a file containing that JSON.
+        #[arg(long, value_name = "JSON|FILE")]
+        test_commands: String,
         #[arg(long, default_value_t = 2)]
         concurrency: usize,
         #[arg(long)]
@@ -171,6 +172,18 @@ enum CliError {
     Protocol(String),
     #[error("request input is invalid: {0}")]
     Input(#[source] std::io::Error),
+    #[error("--test-commands must be a JSON array of argv arrays: {0}")]
+    TestCommands(#[source] serde_json::Error),
+}
+
+/// `--test-commands` accepts inline JSON (starting with `[`) or a path to a JSON file.
+fn parse_test_commands(value: &str) -> Result<Vec<Vec<String>>, CliError> {
+    let json = if value.trim_start().starts_with('[') {
+        value.to_owned()
+    } else {
+        std::fs::read_to_string(value).map_err(CliError::Input)?
+    };
+    serde_json::from_str(&json).map_err(CliError::TestCommands)
 }
 
 struct Client {
@@ -280,9 +293,7 @@ fn execute(cli: Cli) -> Result<String, CliError> {
             run_cap,
             daily_cap,
         } => {
-            let commands = std::fs::read_to_string(test_commands).map_err(CliError::Input)?;
-            let commands: Vec<Vec<String>> =
-                serde_json::from_str(&commands).map_err(CliError::DiscoveryJson)?;
+            let commands = parse_test_commands(&test_commands)?;
             let run_cap = run_cap
                 .map(settings::microdollars)
                 .transpose()
@@ -462,6 +473,30 @@ fn default_data_dir() -> Result<PathBuf, CliError> {
 mod tests {
     use super::*;
     use clap::CommandFactory;
+
+    #[test]
+    fn test_commands_accept_inline_json_or_a_file() {
+        let expected = vec![vec!["python3".to_string(), "-c".into(), "print(1)".into()]];
+        assert_eq!(
+            parse_test_commands(r#" [["python3","-c","print(1)"]]"#).unwrap(),
+            expected
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("tests.json");
+        std::fs::write(&file, r#"[["python3","-c","print(1)"]]"#).unwrap();
+        assert_eq!(
+            parse_test_commands(file.to_str().unwrap()).unwrap(),
+            expected
+        );
+        assert!(matches!(
+            parse_test_commands("[not json"),
+            Err(CliError::TestCommands(_))
+        ));
+        assert!(matches!(
+            parse_test_commands("/no/such/tests.json"),
+            Err(CliError::Input(_))
+        ));
+    }
 
     #[test]
     fn cli_definition_is_valid() {

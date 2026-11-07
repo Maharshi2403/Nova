@@ -721,9 +721,16 @@ async fn project_trust_is_explicit_and_removal_never_deletes_files_or_runs() {
         )
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::CONFLICT);
-    assert!(store.get_run(&run.id).await.is_ok());
-    assert!(store.project_is_trusted(&project.id).await.unwrap());
+    // One-click removal archives a project with history: its run is kept (cancelled),
+    // trust is revoked and the files on disk are untouched.
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        store.get_run(&run.id).await.unwrap().state,
+        harness_core::domain::RunState::Cancelled
+    );
+    assert!(!store.project_is_trusted(&project.id).await.unwrap());
+    assert!(repo.path().join("unfinished.txt").exists());
+    assert_eq!(store.dashboard(0, 50).await.unwrap().project_count, 0);
     let empty = Project::new(
         ProjectId::new("empty").unwrap(),
         "Empty",

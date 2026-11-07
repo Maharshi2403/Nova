@@ -31,8 +31,11 @@ Uncommitted changes are excluded from that source. Turn snapshot mode off only
 when you want the strict clean-checkout workflow. The source revision is pinned
 per run and reused on resume; Details shows its hash. Untrusted projects show “Trust needed” with an explicit Enable action. Enabling
 local execution is a separate trust decision, and does not approve or execute a
-plan. Empty project registrations can be removed without deleting repository files;
-projects with runs are retained. Tests run with your user
+plan. The trash button on a project removes it in one click; repository files are
+never touched. A project without runs is deleted. A project with run history is
+archived: it and its runs are hidden, unfinished runs are cancelled, local-execution
+trust is revoked, and the audit history is kept. Removal is refused while agents are
+working on one of its runs. Tests run with your user
 permissions; worktrees are not an OS sandbox.
 
 The task-plan editor constructs an operator-authored plan without JSON. Enter a

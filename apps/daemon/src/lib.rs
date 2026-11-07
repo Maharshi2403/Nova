@@ -55,10 +55,51 @@ struct Discovery {
     port: u16,
 }
 
+/// Identity of the executable this process was started from.
+#[derive(Debug, PartialEq, Eq)]
+struct ExecutableStamp {
+    path: PathBuf,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    inode: u64,
+}
+
+impl ExecutableStamp {
+    fn of(path: PathBuf) -> Option<Self> {
+        let meta = std::fs::metadata(&path).ok()?;
+        Some(Self {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            #[cfg(unix)]
+            inode: std::os::unix::fs::MetadataExt::ino(&meta),
+            path,
+        })
+    }
+}
+
+static STARTED_FROM: std::sync::OnceLock<Option<ExecutableStamp>> = std::sync::OnceLock::new();
+
+/// True when the executable this service started from has since been replaced on disk
+/// (for example by an upgrade). A stale service keeps running old Rust code while the
+/// Python worker is loaded fresh from disk, so callers should restart it when idle.
+fn executable_replaced() -> bool {
+    let Some(Some(started)) = STARTED_FROM.get() else {
+        return false;
+    };
+    ExecutableStamp::of(started.path.clone()).as_ref() != Some(started)
+}
+
 pub async fn start(data_dir: impl AsRef<Path>, bind: SocketAddr) -> Result<Daemon, DaemonError> {
     if !bind.ip().is_loopback() {
         return Err(DaemonError::NonLoopback(bind));
     }
+    STARTED_FROM.get_or_init(|| {
+        std::env::current_exe()
+            .and_then(std::fs::canonicalize)
+            .ok()
+            .and_then(ExecutableStamp::of)
+    });
     let data_dir = data_dir.as_ref();
     std::fs::create_dir_all(data_dir).map_err(DaemonError::DataDirectory)?;
     #[cfg(unix)]
@@ -115,6 +156,10 @@ pub async fn start(data_dir: impl AsRef<Path>, bind: SocketAddr) -> Result<Daemo
         .await
         .map_err(DaemonError::Store)?;
     harness_runtime::recovery::reconcile_interrupted(&store, unix_seconds())
+        .await
+        .map_err(DaemonError::Store)?;
+    store
+        .settle_finished_reservations()
         .await
         .map_err(DaemonError::Store)?;
     let address = listener.local_addr().map_err(DaemonError::Bind)?;
@@ -491,7 +536,7 @@ async fn execution_source(
 }
 
 async fn control() -> Json<serde_json::Value> {
-    Json(serde_json::json!({"status": "authenticated"}))
+    Json(serde_json::json!({"status": "authenticated", "stale": executable_replaced()}))
 }
 
 async fn require_local_bearer(
@@ -711,7 +756,7 @@ async fn remove_project(
             e.to_string(),
         )
     })?;
-    state.store.remove_empty_project(&id).await.map_err(|e| {
+    let removal = state.store.remove_project(&id).await.map_err(|e| {
         api_error(
             if matches!(e, harness_store::StoreError::NotFound(_)) {
                 StatusCode::NOT_FOUND
@@ -722,7 +767,10 @@ async fn remove_project(
             e.to_string(),
         )
     })?;
-    Ok((StatusCode::OK, Json(serde_json::json!({"removed":id}))))
+    Ok((
+        StatusCode::OK,
+        Json(serde_json::json!({"removed":id, "outcome":removal})),
+    ))
 }
 
 async fn create_project(
@@ -1488,4 +1536,27 @@ pub fn default_data_dir() -> Result<PathBuf, DaemonError> {
 
 pub fn loopback_ephemeral() -> SocketAddr {
     SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0)
+}
+
+#[cfg(test)]
+mod executable_stamp_tests {
+    use super::ExecutableStamp;
+
+    #[test]
+    fn replacing_the_executable_changes_its_stamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nova");
+        std::fs::write(&path, b"old build").unwrap();
+        let started = ExecutableStamp::of(path.clone()).unwrap();
+        assert_eq!(ExecutableStamp::of(path.clone()).as_ref(), Some(&started));
+
+        // Installers replace the file (new inode/size/mtime) rather than editing it.
+        let staged = dir.path().join("nova.new");
+        std::fs::write(&staged, b"newer build!").unwrap();
+        std::fs::rename(&staged, &path).unwrap();
+        assert_ne!(ExecutableStamp::of(path.clone()).as_ref(), Some(&started));
+
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(ExecutableStamp::of(path), None);
+    }
 }

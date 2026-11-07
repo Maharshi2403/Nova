@@ -128,6 +128,26 @@ impl Store {
 
     /// Once an attempt is no longer running, replace the reservation with known cost.
     /// Missing cost retains the full reservation; repeated settlement is harmless.
+    /// Retry settlement for every finished attempt whose reservation is still held, e.g.
+    /// after a crash or a settlement rule fix. Returns how many were settled.
+    pub async fn settle_finished_reservations(&self) -> Result<usize, StoreError> {
+        let leases: Vec<String> = sqlx::query_scalar("SELECT b.lease_id FROM budget_reservations b JOIN leases l ON l.id=b.lease_id WHERE b.released=0 AND b.settled=0 AND l.released_at IS NOT NULL")
+            .fetch_all(self.pool())
+            .await?;
+        let mut settled = 0;
+        for lease in leases {
+            // An attempt that is still active or has unknown cost keeps its reservation.
+            if self.settle_usage(&lease).await.is_ok() {
+                let done: i64 =
+                    sqlx::query_scalar("SELECT settled FROM budget_reservations WHERE lease_id=?")
+                        .bind(&lease)
+                        .fetch_one(self.pool())
+                        .await?;
+                settled += usize::from(done == 1);
+            }
+        }
+        Ok(settled)
+    }
     pub async fn settle_usage(&self, lease_id: &str) -> Result<(), StoreError> {
         let mut tx = self.pool().begin().await?;
         sqlx::query("UPDATE budget_reservations SET amount = amount WHERE lease_id = ?")
@@ -149,13 +169,15 @@ impl Store {
                 .bind(lease_id)
                 .fetch_all(&mut *tx)
                 .await?;
-        let unfinished: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM provider_calls WHERE lease_id=? AND finished=0",
+        let (calls, unfinished): (i64, i64) = sqlx::query_as(
+            "SELECT COUNT(*), COALESCE(SUM(finished=0),0) FROM provider_calls WHERE lease_id=?",
         )
         .bind(lease_id)
         .fetch_one(&mut *tx)
         .await?;
-        let mut cost = if payloads.is_empty() || unfinished > 0 {
+        // Every provider request is recorded in provider_calls before it is sent, so an
+        // attempt that never started one spent nothing and must not hold its reservation.
+        let mut cost = if unfinished > 0 || (payloads.is_empty() && calls > 0) {
             None
         } else {
             Some(0.0)

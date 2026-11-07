@@ -156,7 +156,6 @@ struct Dashboard: View {
   @State var executionReview = false
   @State var approveReview = false
   @State var trustProject: ProjectItem?
-  @State var removingProject: ProjectItem?
   var body: some View {
     VStack(spacing: 0) {
       HStack(spacing: 9) {
@@ -315,23 +314,6 @@ struct Dashboard: View {
           "\(trustProject?.repo_path ?? "")\nRepository code and tests run with your user permissions. An approved plan is still required. Snapshot mode leaves unfinished files untouched."
         )
       }
-      .confirmationDialog(
-        "Remove empty project?",
-        isPresented: Binding(
-          get: { removingProject != nil }, set: { if !$0 { removingProject = nil } }),
-        titleVisibility: .visible
-      ) {
-        Button("Remove registration", role: .destructive) {
-          guard let project = removingProject else { return }
-          removingProject = nil
-          model.perform {
-            _ = try await Bridge.api("DELETE", "/v1/projects/\(project.id)")
-            model.notice = "Project registration removed. Files are untouched."
-          }
-        }
-      } message: {
-        Text("Only projects without runs can be removed. Files on disk are kept.")
-      }
   }
   var pillActivity: String {
     if model.busy { return "Working" }
@@ -465,14 +447,14 @@ struct Dashboard: View {
           HStack {
             Text(project.name).font(.callout.weight(.medium)).lineLimit(1)
             Spacer()
-            Menu {
-              if !project.trusted_local {
-                Button("Enable local execution") { trustProject = project }
-              }
-              Button("Remove empty project", role: .destructive) { removingProject = project }
+            Button(role: .destructive) {
+              removeProject(project)
             } label: {
-              Image(systemName: "ellipsis")
-            }.menuStyle(.borderlessButton).fixedSize()
+              Image(systemName: "trash")
+            }
+            .buttonStyle(.borderless)
+            .disabled(model.busy)
+            .help("Remove project from Nova. Files on disk are kept.")
           }
           Text(project.repo_path).font(.system(size: 10, design: .monospaced)).lineLimit(1)
             .truncationMode(.middle).foregroundStyle(.secondary)
@@ -487,6 +469,16 @@ struct Dashboard: View {
           Divider().padding(.top, 3)
         }
       }
+    }
+  }
+  func removeProject(_ project: ProjectItem) {
+    model.perform {
+      let data = try await Bridge.api("DELETE", "/v1/projects/\(project.id)")
+      let outcome = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["outcome"]
+      model.notice =
+        outcome as? String == "archived"
+        ? "\(project.name) removed. Unfinished runs were cancelled; history and files are kept."
+        : "\(project.name) removed. Files are untouched."
     }
   }
   var models: some View {

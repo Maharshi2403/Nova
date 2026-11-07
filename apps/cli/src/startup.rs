@@ -9,7 +9,17 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// A reachable service and whether its executable was replaced after it started.
+struct Service {
+    client: Client,
+    stale: bool,
+}
+
 fn running(directory: &Path) -> Result<Option<Client>, CliError> {
+    Ok(service(directory)?.map(|s| s.client))
+}
+
+fn service(directory: &Path) -> Result<Option<Service>, CliError> {
     let client = match Client::from_data_dir(directory) {
         Ok(client) => client,
         Err(CliError::Discovery(e) | CliError::Token(e))
@@ -26,7 +36,8 @@ fn running(directory: &Path) -> Result<Option<Client>, CliError> {
             if status["status"] != "authenticated" {
                 return Err(CliError::Startup("another process owns port".into()));
             }
-            Ok(Some(client))
+            let stale = status["stale"] == true;
+            Ok(Some(Service { client, stale }))
         }
         Err(CliError::Connect(_)) => Ok(None),
         Err(CliError::Rejected(_)) => Err(CliError::Startup("another process owns port".into())),
@@ -34,23 +45,37 @@ fn running(directory: &Path) -> Result<Option<Client>, CliError> {
     }
 }
 
-fn ready(directory: &Path, json: bool, started: bool) -> String {
+fn ready(directory: &Path, json: bool, started: bool, stale: bool) -> String {
     if json {
-        return serde_json::json!({"name":"Nova","status":"running","started":started,"data_dir":directory}).to_string();
+        return serde_json::json!({"name":"Nova","status":"running","started":started,"stale":stale,"data_dir":directory}).to_string();
     }
     format!(
-        "Nova is running{}.\n\nUse `nova --help` to see commands.\nUse `nova stop` to stop the service.\n\nNo agents start until you approve and execute a plan.",
+        "Nova is running{}.\n\nUse `nova --help` to see commands.\nUse `nova stop` to stop the service.\n\nNo agents start until you approve and execute a plan.{}",
         if started {
             " in the background"
         } else {
             " (already started)"
+        },
+        if stale {
+            "\n\nWarning: the running service is from an older Nova build and has active runs, \
+             so it was not restarted. Run `nova stop` and `nova start` once they finish."
+        } else {
+            ""
         }
     )
 }
 
 pub(super) fn start(directory: &Path, json: bool) -> Result<String, CliError> {
-    if running(directory)?.is_some() {
-        return Ok(ready(directory, json, false));
+    if let Some(service) = service(directory)? {
+        if !service.stale {
+            return Ok(ready(directory, json, false, false));
+        }
+        // The installed binary changed after this service started. Reusing it would run
+        // old Rust code against the current Python worker, so restart it when idle. The
+        // service itself refuses to stop while runs are active.
+        if stop(directory, true).is_err() {
+            return Ok(ready(directory, json, false, true));
+        }
     }
     std::fs::create_dir_all(directory).map_err(|e| CliError::Startup(e.to_string()))?;
     let log_path = directory.join("nova-service.log");
@@ -88,7 +113,7 @@ pub(super) fn start(directory: &Path, json: bool) -> Result<String, CliError> {
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
         match running(directory) {
-            Ok(Some(_)) => return Ok(ready(directory, json, true)),
+            Ok(Some(_)) => return Ok(ready(directory, json, true, false)),
             Ok(None) | Err(CliError::DiscoveryJson(_)) => {}
             Err(error) => {
                 let _ = child.kill();

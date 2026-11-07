@@ -30,13 +30,14 @@ impl Store {
             return Err(StoreError::Corrupt("dashboard limit must be 1..200".into()));
         }
         let mut tx = self.pool().begin().await?;
-        let project_count = sqlx::query_scalar("SELECT COUNT(*) FROM projects")
+        let project_count =
+            sqlx::query_scalar("SELECT COUNT(*) FROM projects WHERE archived_at IS NULL")
+                .fetch_one(&mut *tx)
+                .await?;
+        let run_count = sqlx::query_scalar("SELECT COUNT(*) FROM runs r JOIN projects p ON p.id=r.project_id WHERE p.archived_at IS NULL")
             .fetch_one(&mut *tx)
             .await?;
-        let run_count = sqlx::query_scalar("SELECT COUNT(*) FROM runs")
-            .fetch_one(&mut *tx)
-            .await?;
-        let rows=sqlx::query("SELECT p.id,p.name,p.repo_path,COALESCE(t.trusted_local,0) AS trusted_local FROM projects p LEFT JOIN project_trust t ON t.project_id=p.id ORDER BY p.rowid DESC LIMIT ? OFFSET ?").bind(limit).bind(offset).fetch_all(&mut *tx).await?;
+        let rows=sqlx::query("SELECT p.id,p.name,p.repo_path,COALESCE(t.trusted_local,0) AS trusted_local FROM projects p LEFT JOIN project_trust t ON t.project_id=p.id WHERE p.archived_at IS NULL ORDER BY p.rowid DESC LIMIT ? OFFSET ?").bind(limit).bind(offset).fetch_all(&mut *tx).await?;
         let projects = rows
             .into_iter()
             .map(|r| {
@@ -51,7 +52,7 @@ impl Store {
             })
             .collect::<Result<Vec<_>, StoreError>>()?;
         let rows = sqlx::query(
-            "SELECT id,project_id,state,revision,(SELECT MAX(version) FROM plans WHERE run_id=runs.id) AS plan_version FROM runs ORDER BY rowid DESC LIMIT ? OFFSET ?",
+            "SELECT runs.id,runs.project_id,runs.state,runs.revision,(SELECT MAX(version) FROM plans WHERE run_id=runs.id) AS plan_version FROM runs JOIN projects p ON p.id=runs.project_id WHERE p.archived_at IS NULL ORDER BY runs.rowid DESC LIMIT ? OFFSET ?",
         )
         .bind(limit)
         .bind(offset)

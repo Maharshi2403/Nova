@@ -155,14 +155,21 @@ impl Repository for Store {
     }
 
     async fn create_run(&self, run: &Run) -> Result<(), StoreError> {
-        sqlx::query("INSERT INTO runs (id, project_id, state, revision) VALUES (?, ?, ?, ?)")
-            .bind(run.id.as_str())
-            .bind(run.project_id.as_str())
-            .bind(enum_to_text(&run.state)?)
-            .bind(to_i64(run.revision)?)
-            .execute(self.pool())
-            .await
-            .map_err(StoreError::from_insert)?;
+        // Archived projects accept no new runs.
+        let inserted = sqlx::query(
+            "INSERT INTO runs (id, project_id, state, revision) SELECT ?, id, ?, ? \
+             FROM projects WHERE id = ? AND archived_at IS NULL",
+        )
+        .bind(run.id.as_str())
+        .bind(enum_to_text(&run.state)?)
+        .bind(to_i64(run.revision)?)
+        .bind(run.project_id.as_str())
+        .execute(self.pool())
+        .await
+        .map_err(StoreError::from_insert)?;
+        if inserted.rows_affected() == 0 {
+            return Err(StoreError::NotFound("project"));
+        }
         Ok(())
     }
 

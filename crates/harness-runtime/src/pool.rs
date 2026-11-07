@@ -166,6 +166,13 @@ impl WorkerPool {
                                     .await
                             {
                                 errors.push(format!("task transition: {e}"));
+                            } else if destination == TaskState::Blocked
+                                && let Err(e) = store
+                                    .resume_approved_block(&task_run, &task_id, current.attempt)
+                                    .await
+                            {
+                                // Approval may have been granted while the worker was stopping.
+                                errors.push(format!("approval resume: {e}"));
                             }
                         }
                         Ok(_) => {}

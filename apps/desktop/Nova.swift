@@ -229,10 +229,9 @@ struct Bridge {
       runCount = inventory.run_count
       connected = true
       settings = try Bridge.decode(Settings.self, await Bridge.call(["op": "settings"]))
-      if selectedRun == nil { selectedRun = runs.first }
-      if let selected = selectedRun, let latest = runs.first(where: { $0.id == selected.id }) {
-        selectedRun = latest
-      }
+      // A run hidden by project removal falls back to the newest visible run.
+      selectedRun = selectedRun.flatMap { selected in runs.first(where: { $0.id == selected.id }) }
+        ?? runs.first
       if let selected = selectedRun { try await loadRun(selected) }
     } catch {
       connected = false
