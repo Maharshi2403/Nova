@@ -181,9 +181,36 @@ async fn launch_with_permission_mode(
     adjust: impl Fn(&mut harness_core::domain::TaskLimits),
     mode: Option<harness_core::permissions::PermissionMode>,
 ) -> Fixture {
+    launch_full(port, key_var, files, checks, adjust, mode, None).await
+}
+
+/// CC-11: launch with a project `.nova/settings.json` (e.g. hooks) in the checkout.
+async fn launch_with_settings(
+    port: u16,
+    key_var: &str,
+    files: &[&str],
+    checks: &[&str],
+    settings: Value,
+) -> Fixture {
+    launch_full(port, key_var, files, checks, |_| {}, None, Some(settings)).await
+}
+
+async fn launch_full(
+    port: u16,
+    key_var: &str,
+    files: &[&str],
+    checks: &[&str],
+    adjust: impl Fn(&mut harness_core::domain::TaskLimits),
+    mode: Option<harness_core::permissions::PermissionMode>,
+    settings: Option<Value>,
+) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path().join("repo");
     std::fs::create_dir(&repo).unwrap();
+    if let Some(settings) = settings {
+        std::fs::create_dir(repo.join(".nova")).unwrap();
+        std::fs::write(repo.join(".nova/settings.json"), settings.to_string()).unwrap();
+    }
     for args in [
         &["init", "-q", "-b", "main"][..],
         &["config", "user.name", "Harness Test"],
@@ -198,6 +225,9 @@ async fn launch_with_permission_mode(
     )
     .unwrap();
     git(&repo, &["add", "README.md", "NOVA.md"]).await.unwrap();
+    if repo.join(".nova").exists() {
+        git(&repo, &["add", ".nova"]).await.unwrap();
+    }
     git(&repo, &["commit", "-qm", "init"]).await.unwrap();
 
     // SAFETY: test-only environment variable, unique per test.
@@ -927,4 +957,153 @@ async fn model_claim_never_counts_as_pass() {
     use harness_store::verification::VerificationRepository;
     let results = f.store.list_test_results(&f.run, &task).await.unwrap();
     assert!(!results.is_empty() && results.iter().all(|r| r.exit_code != Some(0)));
+}
+
+fn py_hook(code: &str) -> Value {
+    json!([python().to_str().unwrap(), "-c", code])
+}
+
+fn hook_records(events: &[Value], event: &str) -> Vec<Value> {
+    events
+        .iter()
+        .filter(|e| e["event"] == event)
+        .cloned()
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pretooluse_exit2_blocks_with_stderr_to_model() {
+    let checks = ["import greeting"];
+    let (port, _, requests) = fake_provider_captured(vec![
+        patch("greeting.py", "x = 1\n"),
+        claim("Blocked by policy."),
+        claim("Still blocked."),
+        claim("Giving up."),
+    ])
+    .await;
+    let settings = json!({"hooks":{"PreToolUse":[{"matcher":"Write|Edit",
+        "command": py_hook("import sys, json; d = json.load(sys.stdin); sys.stderr.write('NO_WRITES ' + d['tool_name']); sys.exit(2)")}]}});
+    let f = launch_with_settings(
+        port,
+        "NOVA_FAKE_E2E_KEY_PRE",
+        &["greeting.py"],
+        &checks,
+        settings,
+    )
+    .await;
+    let task = settle(&f).await.expect_err("nothing was written");
+    let second = requests.lock().unwrap()[1]["messages"].to_string();
+    assert!(second.contains("hook_blocked: NO_WRITES Write"), "{second}");
+    let events = f
+        .store
+        .task_events(&f.run, &task, "hook.run")
+        .await
+        .unwrap();
+    let pre = hook_records(&events, "PreToolUse");
+    assert_eq!(pre.len(), 1);
+    assert_eq!(pre[0]["blocked"], true);
+    assert_eq!(pre[0]["exit_code"], 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn posttooluse_formatter_runs_after_edit() {
+    let checks = ["assert open('greeting.py').read() == 'x = 1\\n# formatted\\n'"];
+    let (port, _, requests) =
+        fake_provider_captured(vec![patch("greeting.py", "x = 1\n"), done()]).await;
+    let formatter = "import sys, json; d = json.load(sys.stdin); p = d['tool_input']['path']; \
+        open(p, 'a').write('# formatted\\n'); print('formatted ' + p)";
+    let settings = json!({"hooks":{"PostToolUse":[{"matcher":"Write|Edit|MultiEdit","command": py_hook(formatter)}]}});
+    let f = launch_with_settings(
+        port,
+        "NOVA_FAKE_E2E_KEY_POST",
+        &["greeting.py"],
+        &checks,
+        settings,
+    )
+    .await;
+    if let Err(task) = settle(&f).await {
+        panic!("{task} blocked: {}", failure(&f, &task).await);
+    }
+    let second = requests.lock().unwrap()[1]["messages"].to_string();
+    assert!(second.contains("PostToolUse hook"), "{second}");
+    assert!(second.contains("formatted greeting.py"), "{second}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_hook_can_force_continue() {
+    let checks = ["from greeting import greet; assert greet('Ada') == 'Hello, Ada!'"];
+    let (port, _, requests) = fake_provider_captured(vec![
+        patch(
+            "greeting.py",
+            "def greet(name):\n    return f'Hello, {name}!'\n",
+        ),
+        claim("Done."),
+        claim("Changelog considered; done."),
+    ])
+    .await;
+    let marker = tempfile::tempdir().unwrap();
+    let flag = marker.path().join("stopped-once");
+    let code = format!(
+        "import os, sys; p = {flag:?}\nif not os.path.exists(p):\n    open(p, 'w').close(); sys.stderr.write('UPDATE_CHANGELOG'); sys.exit(2)"
+    );
+    let settings = json!({"hooks":{"Stop":[{"command": py_hook(&code)}]}});
+    let f = launch_with_settings(
+        port,
+        "NOVA_FAKE_E2E_KEY_STOP",
+        &["greeting.py"],
+        &checks,
+        settings,
+    )
+    .await;
+    if let Err(task) = settle(&f).await {
+        panic!("{task} blocked: {}", failure(&f, &task).await);
+    }
+    let requests = requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 3, "the Stop hook sent the agent back once");
+    let last = requests[2]["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()
+        .to_string();
+    assert!(
+        last.contains("Stop hook") && last.contains("UPDATE_CHANGELOG"),
+        "{last}"
+    );
+    let events = f
+        .store
+        .task_events(&f.run, &TaskId::new("task-0").unwrap(), "hook.run")
+        .await
+        .unwrap();
+    assert_eq!(hook_records(&events, "Stop").len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hook_timeout_does_not_hang_agent() {
+    let checks = ["import greeting"];
+    let (port, _) = fake_provider(vec![patch("greeting.py", "x = 1\n"), done()]).await;
+    let settings = json!({"hooks":{"PreToolUse":[{"matcher":"*","timeout_seconds":1,
+        "command": py_hook("import time; time.sleep(30)")}]}});
+    let started = std::time::Instant::now();
+    let f = launch_with_settings(
+        port,
+        "NOVA_FAKE_E2E_KEY_SLOW",
+        &["greeting.py"],
+        &checks,
+        settings,
+    )
+    .await;
+    if let Err(task) = settle(&f).await {
+        panic!("{task} blocked: {}", failure(&f, &task).await);
+    }
+    assert!(started.elapsed() < Duration::from_secs(25));
+    let events = f
+        .store
+        .task_events(&f.run, &TaskId::new("task-0").unwrap(), "hook.run")
+        .await
+        .unwrap();
+    let pre = hook_records(&events, "PreToolUse");
+    assert_eq!(pre.len(), 1);
+    assert_eq!(pre[0]["timed_out"], true);
+    assert_eq!(pre[0]["blocked"], false);
 }

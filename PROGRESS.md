@@ -1486,3 +1486,32 @@ contains the assertion text and exit code), fix_rounds_bounded_then_blocked_with
 test_agent_loop.py feedback re-entry and exhausted-round failure.
 Gate on macOS arm64: fmt, clippy -D warnings, 384 Rust tests, ruff, mypy, 213 Python
 tests, scripted evals pass_rate 1.0 (mean turns 4.05).
+
+## CC-11 — lifecycle hooks executed by the runtime
+
+`harness_core::hooks`: event enum, `HookSpec {matcher, command argv, timeout_seconds}`,
+anchored matchers, validation (non-empty argv, valid pattern, timeout 1..=60 s, ≤16
+per event) and layer merging. The settings loader reads `hooks` from the user, project
+and local files (in that order) and fails closed on invalid hooks.
+`harness_runtime::hooks::run` executes each matching hook as argv in the worktree,
+with JSON on stdin, the env allowlist, a 60 s cap and 16 KiB of captured output.
+- Exit 0 adds stdout (or JSON `additionalContext`) as model context. Exit 2, or JSON
+  `decision: block`, blocks with stderr/reason. Other exits and timeouts don't block.
+- Hooks run only when the project is trusted.
+- Engine wiring: PreToolUse can deny a brokered tool (`hook_blocked: <stderr>`).
+  PostToolUse output is attached as `hook_context`, and the agent loop turns it into a
+  `<system-reminder>`.
+- A blocking Stop hook (run before `task.verify`) returns the agent to work, at most
+  3 times. SessionStart output joins the pinned prefix after project memory.
+- Every invocation is recorded as a `hook.run` task event with exit code, timing and
+  output tails. `run_command_with_stdin` feeds hook input.
+- Not wired yet: UserPromptSubmit (CC-16), SubagentStop (CC-13), PreCompact (CC-08).
+- A formatter that rewrites a file makes the read ledger report it stale, so the agent
+  re-reads before editing again.
+Docs: CONFIGURATION.md "Lifecycle hooks".
+Tests: tests/hooks.rs (matcher, validation, hooks_disabled_for_untrusted, settings
+precedence), live_e2e (pretooluse_exit2_blocks_with_stderr_to_model,
+posttooluse_formatter_runs_after_edit, stop_hook_can_force_continue,
+hook_timeout_does_not_hang_agent).
+Gate on macOS arm64: fmt, clippy -D warnings, 392 Rust tests, ruff, mypy, 213 Python
+tests, scripted evals pass_rate 1.0 (mean turns 4.05).

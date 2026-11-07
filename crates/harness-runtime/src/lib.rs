@@ -8,6 +8,7 @@ pub mod diff_gate;
 pub mod engine;
 pub mod feedback;
 pub mod git;
+pub mod hooks;
 pub mod integration;
 pub mod live;
 pub mod locks;

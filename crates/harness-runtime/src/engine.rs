@@ -360,19 +360,69 @@ struct Broker {
     /// Verifier allowlist and failed closed-loop rounds this attempt (CC-14).
     verify_commands: Vec<Vec<String>>,
     failed_rounds: u32,
+    /// Lifecycle hooks (CC-11) and whether this project may run them.
+    hooks: harness_core::hooks::HooksConfig,
+    hooks_trusted: bool,
+    stop_blocks: u32,
+}
+
+/// Times a Stop hook may send a finished agent back to work in one attempt.
+const MAX_STOP_HOOK_BLOCKS: u32 = 3;
+
+/// Model-facing tool name of a brokered repo/command request.
+fn model_tool_name(request: &ToolRequest) -> Option<&'static str> {
+    Some(match request.tool.as_str() {
+        "repo.read" => "Read",
+        "repo.glob" => "Glob",
+        "repo.search" => "Grep",
+        "repo.patch" if request.arguments.contains_key("content") => "Write",
+        "repo.patch" if request.arguments.contains_key("edits") => "MultiEdit",
+        "repo.patch" => "Edit",
+        "cmd.run" => "Bash",
+        "cmd.output" => "BashOutput",
+        "cmd.kill" => "KillShell",
+        _ => return None,
+    })
 }
 
 impl Broker {
+    /// Run hooks for `event` and record every invocation as evidence.
+    async fn hook(
+        &self,
+        event: harness_core::hooks::HookEvent,
+        tool: Option<&str>,
+        payload: serde_json::Value,
+    ) -> Result<crate::hooks::HookOutcome, String> {
+        let outcome = crate::hooks::run(
+            &self.hooks,
+            self.hooks_trusted,
+            event,
+            tool,
+            payload,
+            &self.worktree,
+        )
+        .await;
+        for record in &outcome.records {
+            self.store
+                .record_task_event(
+                    &self.task.run_id,
+                    self.task.id(),
+                    self.task.attempt,
+                    "hook.run",
+                    record,
+                )
+                .await
+                .map_err(|_| "hook audit failed".to_owned())?;
+        }
+        Ok(outcome)
+    }
+
     async fn permission(&self, request: &ToolRequest) -> Result<(), String> {
         use harness_core::permissions::{PermissionDecision, PermissionEngine};
-        let tool = match request.tool.as_str() {
-            "repo.read" => "Read",
-            "repo.glob" => "Glob",
-            "repo.search" => "Grep",
-            "repo.patch" if request.arguments.contains_key("content") => "Write",
-            "repo.patch" if request.arguments.contains_key("edits") => "MultiEdit",
-            "repo.patch" => "Edit",
-            "cmd.run" => "Bash",
+        let tool = match model_tool_name(request) {
+            Some(tool @ ("Read" | "Glob" | "Grep" | "Write" | "MultiEdit" | "Edit" | "Bash")) => {
+                tool
+            }
             _ => return Ok(()),
         };
         let mut settings = self.permissions.clone();
@@ -555,6 +605,44 @@ impl ToolBroker for Broker {
             return response;
         }
         if request.tool == "task.verify" {
+            // Stop hooks run before acceptance and may send the agent back to work.
+            match self
+                .hook(
+                    harness_core::hooks::HookEvent::Stop,
+                    None,
+                    serde_json::json!({"failed_rounds": self.failed_rounds}),
+                )
+                .await
+            {
+                Err(reason) => {
+                    return ToolResponse {
+                        ok: false,
+                        result: None,
+                        error: Some(reason),
+                    };
+                }
+                Ok(outcome) => {
+                    if let Some(reason) = outcome.blocked
+                        && self.stop_blocks < MAX_STOP_HOOK_BLOCKS
+                    {
+                        self.stop_blocks += 1;
+                        return ToolResponse {
+                            ok: true,
+                            result: Some(serde_json::json!({
+                                "passed": false,
+                                "exhausted": false,
+                                "round": self.failed_rounds,
+                                "checks": [],
+                                "feedback": format!(
+                                    "<system-reminder>A Stop hook asked you to keep working \
+                                     before finishing: {reason}</system-reminder>"
+                                ),
+                            })),
+                            error: None,
+                        };
+                    }
+                }
+            }
             let round = crate::feedback::verify_round(
                 &self.store,
                 &self.task,
@@ -642,6 +730,8 @@ impl ToolBroker for Broker {
             Err(response) => return response,
         };
         let request = &normalized;
+        let hook_tool = model_tool_name(request);
+        let tool_input = serde_json::Value::Object(request.arguments.clone());
         let argv = (request.tool == "cmd.run")
             .then(|| {
                 request
@@ -663,7 +753,72 @@ impl ToolBroker for Broker {
         if let Some(argv) = argv {
             self.inner.approve(argv);
         }
-        let response = self.inner.handle(request).await;
+        if hook_tool.is_some() {
+            match self
+                .hook(
+                    harness_core::hooks::HookEvent::PreToolUse,
+                    hook_tool,
+                    serde_json::json!({"tool_input": tool_input}),
+                )
+                .await
+            {
+                Err(reason) => {
+                    return ToolResponse {
+                        ok: false,
+                        result: None,
+                        error: Some(reason),
+                    };
+                }
+                Ok(outcome) => {
+                    if let Some(reason) = outcome.blocked {
+                        return ToolResponse {
+                            ok: false,
+                            result: None,
+                            error: Some(format!("hook_blocked: {reason}")),
+                        };
+                    }
+                }
+            }
+        }
+        let mut response = self.inner.handle(request).await;
+        if hook_tool.is_some() {
+            let payload = serde_json::json!({
+                "tool_input": tool_input,
+                "tool_response": {"ok": response.ok, "error": response.error},
+            });
+            match self
+                .hook(
+                    harness_core::hooks::HookEvent::PostToolUse,
+                    hook_tool,
+                    payload,
+                )
+                .await
+            {
+                Err(reason) => {
+                    return ToolResponse {
+                        ok: false,
+                        result: None,
+                        error: Some(reason),
+                    };
+                }
+                Ok(outcome) => {
+                    // The tool already ran; a block or context reaches the model as a note.
+                    let mut notes = outcome.context;
+                    notes.extend(outcome.blocked.map(|r| format!("PostToolUse hook: {r}")));
+                    if !notes.is_empty() {
+                        match (&mut response.result, &mut response.error) {
+                            (Some(serde_json::Value::Object(result)), _) => {
+                                result.insert("hook_context".into(), notes.into());
+                            }
+                            (_, Some(error)) => {
+                                error.push_str(&format!("\n{}", notes.join("\n")));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
         if let Some(live) = &mut self.live {
             // Rust observes outcomes itself; worker claims never drive escalation. A
             // failing test run while iterating is normal work, not a tool error; failed
@@ -779,22 +934,30 @@ impl Execution {
                 model_id: l.model.model_id.clone(),
             },
         );
+        let (permissions, hooks) = crate::permissions::load_settings_with_hooks(
+            std::env::var_os("HOME").map(PathBuf::from).as_deref(),
+            &self.repo.root,
+        )?;
+        let project_id = self
+            .store
+            .get_run(&task.run_id)
+            .await
+            .map_err(|e| e.to_string())?
+            .project_id;
+        // Hooks execute code, so they run only for projects registered as trusted.
+        let hooks_trusted = self
+            .store
+            .project_is_trusted(&project_id)
+            .await
+            .map_err(|e| e.to_string())?;
         let mut broker = Broker {
             inner,
             task: task.clone(),
             store: self.store.clone(),
             lease,
             live,
-            permissions: crate::permissions::load_settings(
-                std::env::var_os("HOME").map(PathBuf::from).as_deref(),
-                &self.repo.root,
-            )?,
-            project: self
-                .store
-                .get_run(&task.run_id)
-                .await
-                .map_err(|e| e.to_string())?
-                .project_id,
+            permissions,
+            project: project_id,
             worktree: worktree.path.clone(),
             project_memory: crate::project_memory::render(&crate::project_memory::load(
                 &worktree.path,
@@ -803,7 +966,27 @@ impl Execution {
             )),
             verify_commands: self.commands.clone(),
             failed_rounds: 0,
+            hooks,
+            hooks_trusted,
+            stop_blocks: 0,
         };
+        let session = broker
+            .hook(
+                harness_core::hooks::HookEvent::SessionStart,
+                None,
+                serde_json::json!({"source": "task"}),
+            )
+            .await?;
+        if !session.context.is_empty() {
+            // SessionStart context belongs to the pinned prefix, next to project memory.
+            if !broker.project_memory.is_empty() {
+                broker.project_memory.push_str("\n\n");
+            }
+            broker.project_memory.push_str(&format!(
+                "## SessionStart hooks\n{}",
+                harness_core::redaction::redact_sensitive(&session.context.join("\n"))
+            ));
+        }
         let mut spec = WorkerSpec::python_worker(self.python);
         spec.cwd = Some(worktree.path.clone());
         let mut worker = Worker::spawn(&spec).map_err(|e| e.to_string())?;

@@ -152,6 +152,17 @@ pub async fn run_command(
     timeout: Duration,
     max_output: usize,
 ) -> std::io::Result<CommandOutput> {
+    run_command_with_stdin(cwd, argv, timeout, max_output, None).await
+}
+
+/// [`run_command`] that writes `stdin` to the child (hooks receive JSON this way).
+pub async fn run_command_with_stdin(
+    cwd: &Path,
+    argv: &[String],
+    timeout: Duration,
+    max_output: usize,
+    stdin: Option<Vec<u8>>,
+) -> std::io::Result<CommandOutput> {
     let (program, args) = argv
         .split_first()
         .ok_or_else(|| std::io::Error::other("empty argv"))?;
@@ -159,7 +170,11 @@ pub async fn run_command(
     cmd.args(args)
         .current_dir(cwd)
         .env_clear()
-        .stdin(Stdio::null())
+        .stdin(if stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
@@ -173,6 +188,14 @@ pub async fn run_command(
     cmd.env("PYTHONUTF8", "1");
     let started = Instant::now();
     let mut child = cmd.spawn()?;
+    if let (Some(bytes), Some(mut pipe)) = (stdin, child.stdin.take()) {
+        // A child that ignores stdin must not block us: write in the background.
+        tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            let _ = pipe.write_all(&bytes).await;
+            let _ = pipe.shutdown().await;
+        });
+    }
     let stdout = child.stdout.take().expect("stdout is piped");
     let stderr = child.stderr.take().expect("stderr is piped");
     let out_task = tokio::spawn(capture(stdout, max_output));

@@ -33,7 +33,7 @@ from harness_ai.agent_types import (
     ToolUseBlock,
     TurnResult,
 )
-from harness_ai.assignment import Completed, Failed, StartTask, Usage
+from harness_ai.assignment import Completed, Failed, StartTask, ToolResponse, Usage
 from harness_ai.broker_stdio import Tool, call_tool
 from harness_ai.plan import TaskProposal
 from harness_ai.prompt_version import load_prompt, prompt_version
@@ -118,7 +118,23 @@ async def run_agent(assignment: StartTask, tool: Tool, emit: Emit) -> None:
     emit(kind, outcome.model_dump())
 
 
+def _observing(tool: Tool, notes: list[str]) -> Tool:
+    """Collect hook output Rust attaches to tool results (CC-11) for system reminders."""
+
+    async def observed(name: str, arguments: dict[str, Any]) -> ToolResponse:
+        response = await call_tool(tool, name, arguments)
+        if isinstance(response.result, dict):
+            context = response.result.get("hook_context")
+            if isinstance(context, list):
+                notes.extend(str(c)[:4000] for c in context[:8])
+        return response
+
+    return observed
+
+
 async def _converse(assignment: StartTask, tool: Tool, emit: Emit) -> Completed | Failed:
+    hook_notes: list[str] = []
+    tool = _observing(tool, hook_notes)
     description = await call_tool(tool, "task.describe", {})
     if not description.ok or not isinstance(description.result, dict):
         return Failed(reason="task context denied", retryable=False)
@@ -277,6 +293,9 @@ async def _converse(assignment: StartTask, tool: Tool, emit: Emit) -> Completed 
             else:
                 calls_since_todo += 1
         pending = results
+        if hook_notes:
+            pending.append(reminder("\n".join(hook_notes)))
+            hook_notes.clear()
         # Volatile state goes in reminders on the latest message, never in the prefix.
         if calls_since_todo >= TODO_STALE_CALLS and (
             state.todos or total_calls >= 2 * TODO_STALE_CALLS

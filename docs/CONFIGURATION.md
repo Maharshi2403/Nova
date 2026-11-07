@@ -73,3 +73,29 @@ trusted-local registration and still honors deny/ask rules; risky commands requi
 an explicit rule or exact approval. Scope and protected-path checks apply to every
 allow decision. The daemon can persist a revision-checked project mode override;
 see CONTROL_API.md.
+
+## Lifecycle hooks
+
+The same settings files may define `hooks`. Hooks from all three files run in
+order: user, then project, then local. Events are `PreToolUse`, `PostToolUse`,
+`Stop`, `SessionStart`, and the reserved `UserPromptSubmit`, `SubagentStop` and
+`PreCompact`. A hook is `{"matcher": "Edit|Write", "command": [argv...],
+"timeout_seconds": 60}`.
+- `matcher` is an anchored pattern on the model-facing tool name. Empty or `*`
+  matches every tool.
+- `command` runs as argv without a shell, in the task worktree, with the command
+  broker's environment allowlist and a timeout of at most 60 s. It receives JSON on
+  stdin: `hook_event_name`, `cwd`, `tool_name`, `tool_input`, and `tool_response`
+  for PostToolUse.
+- Exit 0 proceeds. Its stdout, or a JSON `additionalContext`, reaches the model as a
+  system reminder. JSON `{"decision":"block","reason":...}` blocks.
+- Exit 2 blocks, and stderr is given to the model. Other exit codes and timeouts are
+  recorded and do not block.
+- A blocking Stop hook sends the finished agent back to work, at most 3 times per
+  attempt. SessionStart output joins the pinned project-memory prefix.
+- Hooks run only for projects registered as trusted. Each invocation is recorded as
+  a `hook.run` task event.
+
+```json
+{"hooks":{"PostToolUse":[{"matcher":"Edit|Write|MultiEdit","command":["ruff","format","."]}]}}
+```

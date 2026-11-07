@@ -8,13 +8,22 @@ use std::{io::Read, path::Path};
 struct SettingsFile {
     #[serde(default)]
     permissions: PermissionSettings,
-    // Reserved for CC-11; kept as data until the trusted runtime hook loader consumes it.
+    /// Lifecycle hooks (CC-11); executed only for trusted projects.
     #[serde(default)]
-    hooks: Option<serde_json::Value>,
+    hooks: harness_core::hooks::HooksConfig,
 }
 
 pub fn load_settings(user: Option<&Path>, repo: &Path) -> Result<PermissionSettings, String> {
+    load_settings_with_hooks(user, repo).map(|(settings, _)| settings)
+}
+
+/// Permission settings plus merged hooks (user, then project, then local).
+pub fn load_settings_with_hooks(
+    user: Option<&Path>,
+    repo: &Path,
+) -> Result<(PermissionSettings, harness_core::hooks::HooksConfig), String> {
     let mut settings = PermissionSettings::default();
+    let mut hooks = harness_core::hooks::HooksConfig::new();
     let paths = user
         .into_iter()
         .map(|p| p.join(".nova/settings.json"))
@@ -37,16 +46,17 @@ pub fn load_settings(user: Option<&Path>, repo: &Path) -> Result<PermissionSetti
         }
         let parsed: SettingsFile =
             serde_json::from_slice(&bytes).map_err(|_| "invalid permission settings")?;
-        let _ = parsed.hooks;
+        harness_core::hooks::overlay(&mut hooks, parsed.hooks);
         settings.overlay(parsed.permissions);
     }
     // Validate every rule before starting a worker, including rules in unused modes.
     PermissionEngine::new(settings.clone(), true)?;
+    harness_core::hooks::validate(&hooks)?;
     // A worker may not raise its privileges by editing the files the authority loads.
     for tool in ["Edit", "Write"] {
         for path in [".nova/settings.json", ".nova/settings.local.json"] {
             settings.deny.push(format!("{tool}({path})"));
         }
     }
-    Ok(settings)
+    Ok((settings, hooks))
 }
