@@ -4,9 +4,13 @@ use std::sync::{Mutex, OnceLock};
 pub const MAX_LOG_BYTES: usize = 64 * 1024;
 static SECRETS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
 
+/// Shortest credential masked by exact match. Shorter values (test keys, typos) would
+/// rewrite ordinary words, tool names and JSON enums throughout every transcript.
+pub const MIN_SECRET_BYTES: usize = 8;
+
 /// Register runtime credentials for exact masking, in addition to pattern masking.
 pub fn register_secret(secret: &str) {
-    if secret.is_empty() || secret.len() > 4096 {
+    if secret.len() < MIN_SECRET_BYTES || secret.len() > 4096 {
         return;
     }
     let mut secrets = SECRETS
@@ -72,5 +76,22 @@ pub fn redact_json(value: &mut serde_json::Value) {
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod short_secret_tests {
+    #[test]
+    fn short_secrets_do_not_mask_ordinary_text() {
+        super::register_secret("k");
+        assert_eq!(
+            super::redact_sensitive("tool_use keeps working"),
+            "tool_use keeps working"
+        );
+        super::register_secret("long-enough-secret-123");
+        assert_eq!(
+            super::redact_sensitive("x long-enough-secret-123 y"),
+            "x [REDACTED] y"
+        );
     }
 }

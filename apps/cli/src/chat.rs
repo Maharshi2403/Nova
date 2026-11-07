@@ -57,6 +57,7 @@ fn options(data_dir: &Path, args: &SessionArgs, interactive: bool) -> Result<Cha
     })
 }
 
+#[derive(Clone, Copy)]
 struct Style {
     color: bool,
 }
@@ -70,32 +71,244 @@ impl Style {
     }
 }
 
-struct TerminalUi {
+const SPINNER: [&str; 6] = ["✻", "✶", "✷", "✸", "✹", "✺"];
+
+/// Terminal state shared by the UI callbacks, the streaming sink and the status line.
+struct Screen {
     style: Style,
+    /// Animate a status line (only on a terminal).
+    live: bool,
+    busy: bool,
+    label: String,
+    started: std::time::Instant,
+    status_drawn: bool,
+    /// Reply text is being written as it streams.
+    streaming: bool,
+    /// This model turn's text already streamed (do not print it again).
+    streamed_turn: bool,
+    frame: usize,
     todos: Value,
+    /// Tool calls of the current model turn not yet started: (header line, short label).
+    queued: std::collections::VecDeque<(String, String)>,
+    /// Header of the running call, printed but not yet followed by its result.
+    running: bool,
+}
+
+impl Screen {
+    fn clear_status(&mut self) {
+        if self.status_drawn {
+            print!("\r\x1b[2K");
+            self.status_drawn = false;
+        }
+    }
+    fn end_stream(&mut self) {
+        self.clear_status();
+        if self.streaming {
+            println!();
+            self.streaming = false;
+        }
+    }
+    /// Print whole lines, ending any streamed text first.
+    fn line(&mut self, text: &str) {
+        self.end_stream();
+        println!("{text}");
+        let _ = std::io::stdout().flush();
+    }
+    fn delta(&mut self, text: &str) {
+        self.clear_status();
+        if !self.streaming {
+            println!();
+            self.streaming = true;
+            self.streamed_turn = true;
+        }
+        print!("{text}");
+        let _ = std::io::stdout().flush();
+    }
+    /// What the agent is doing now: the in-progress todo when there is one.
+    fn task_label(&self, fallback: &str) -> String {
+        let items = self.todos["todos"].as_array();
+        let current = items.and_then(|items| {
+            items
+                .iter()
+                .find(|t| t["status"] == "in_progress")
+                .and_then(|t| t["activeForm"].as_str().or(t["content"].as_str()))
+        });
+        let progress = items
+            .filter(|items| items.len() > 1)
+            .map(|items| {
+                let done = items.iter().filter(|t| t["status"] == "completed").count();
+                format!(" · {done}/{} tasks", items.len())
+            })
+            .unwrap_or_default();
+        format!("{}{progress}", current.unwrap_or(fallback))
+    }
+    fn status_text(&mut self) -> String {
+        self.frame = (self.frame + 1) % SPINNER.len();
+        let secs = self.started.elapsed().as_secs();
+        format!(
+            "{} {}",
+            self.style
+                .paint("33", &format!("{} {}…", SPINNER[self.frame], self.label)),
+            self.style
+                .paint("2", &format!("({secs}s · ctrl-c to interrupt)"))
+        )
+    }
+    fn draw_status(&mut self) {
+        if !self.live || !self.busy || self.streaming {
+            return;
+        }
+        let text = self.status_text();
+        print!("\r\x1b[2K{text}");
+        let _ = std::io::stdout().flush();
+        self.status_drawn = true;
+    }
+}
+
+struct TerminalUi {
+    screen: Arc<Mutex<Screen>>,
+    style: Style,
+}
+
+impl TerminalUi {
+    fn new(style: Style, live: bool) -> Self {
+        let screen = Arc::new(Mutex::new(Screen {
+            style,
+            live,
+            busy: false,
+            label: String::new(),
+            started: std::time::Instant::now(),
+            status_drawn: false,
+            streaming: false,
+            streamed_turn: false,
+            frame: 0,
+            todos: Value::Null,
+            queued: Default::default(),
+            running: false,
+        }));
+        if live {
+            let weak = Arc::downgrade(&screen);
+            std::thread::spawn(move || {
+                while let Some(screen) = weak.upgrade() {
+                    screen
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .draw_status();
+                    drop(screen);
+                    std::thread::sleep(std::time::Duration::from_millis(120));
+                }
+            });
+        }
+        Self { screen, style }
+    }
+    fn screen(&self) -> std::sync::MutexGuard<'_, Screen> {
+        self.screen.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn begin(&self) {
+        let mut screen = self.screen();
+        screen.busy = true;
+        screen.started = std::time::Instant::now();
+        screen.label = screen.task_label("Thinking");
+    }
+    fn end(&self) {
+        let mut screen = self.screen();
+        screen.busy = false;
+        screen.end_stream();
+    }
+    fn todos(&self) -> Value {
+        self.screen().todos.clone()
+    }
 }
 
 impl ChatUi for TerminalUi {
+    fn delta_sink(&self) -> Option<harness_runtime::live::DeltaSink> {
+        let screen = self.screen.clone();
+        Some(Arc::new(move |text: &str| {
+            screen.lock().unwrap_or_else(|e| e.into_inner()).delta(text);
+        }))
+    }
+    fn model_turn(&mut self) {
+        let mut screen = self.screen();
+        screen.streamed_turn = false;
+        screen.queued.clear();
+        screen.running = false;
+        screen.label = screen.task_label("Thinking");
+    }
     fn assistant_text(&mut self, text: &str) {
-        println!("\n{}", text.trim_end());
+        let mut screen = self.screen();
+        if screen.streamed_turn {
+            // Already on screen as it streamed; just finish the line.
+            screen.end_stream();
+        } else {
+            screen.line(&format!("\n{}", text.trim_end()));
+        }
     }
     fn tool_call(&mut self, name: &str, summary: &str) {
-        println!(
+        if name == "TodoWrite" {
+            return; // Shown as the "Update Todos" checklist instead.
+        }
+        let line = format!(
             "{} {}",
             self.style.paint("32", "●"),
             self.style.paint("1", &format!("{name}({summary})"))
         );
+        let mut screen = self.screen();
+        // Each call is printed when it runs, with its result right below it.
+        screen.queued.push_back((line, format!("{name} {summary}")));
+        let waiting = screen.queued.len();
+        if waiting > 1 {
+            let fallback = format!("Preparing {waiting} tool calls");
+            screen.label = screen.task_label(&fallback);
+        }
+    }
+    fn tool_started(&mut self, name: &str, summary: &str) {
+        let mut screen = self.screen();
+        let verb = match name {
+            "Read" => "Reading",
+            "Glob" | "Grep" => "Searching",
+            "Edit" | "MultiEdit" | "Write" => "Editing",
+            "Bash" => "Running",
+            _ => "Working",
+        };
+        let short: String = summary.chars().take(60).collect();
+        if let Some((line, _)) = screen.queued.pop_front() {
+            screen.line(&line);
+            screen.running = true;
+        }
+        let more = match screen.queued.len() {
+            0 => String::new(),
+            n => format!(" (+{n} more)"),
+        };
+        let fallback = format!("{verb} {short}").trim_end().to_owned() + &more;
+        screen.label = screen.task_label(&fallback);
     }
     fn tool_result(&mut self, ok: bool, summary: &str) {
-        let line = format!("  ⎿  {summary}");
-        println!("{}", self.style.paint(if ok { "2" } else { "31" }, &line));
+        let line = self
+            .style
+            .paint(if ok { "2" } else { "31" }, &format!("  ⎿  {summary}"));
+        let mut screen = self.screen();
+        if !screen.running
+            && let Some((header, _)) = screen.queued.pop_front()
+        {
+            // Refused before it started (bad input or permission): still pair it up.
+            screen.line(&header);
+        }
+        screen.running = false;
+        screen.line(&line);
     }
     fn todos(&mut self, todos: &Value) {
-        self.todos = todos.clone();
-        print_todos(&self.style, todos);
+        let mut screen = self.screen();
+        screen.todos = todos.clone();
+        screen.label = screen.task_label("Thinking");
+        let text = render_todos(&self.style, todos);
+        screen.line(&text);
     }
     fn ask(&mut self, question: &str) -> Approval {
-        loop {
+        {
+            let mut screen = self.screen();
+            screen.busy = false;
+            screen.end_stream();
+        }
+        let answer = loop {
             print!(
                 "{} {question} [y]es / [n]o / [a]lways: ",
                 self.style.paint("33", "?")
@@ -103,37 +316,41 @@ impl ChatUi for TerminalUi {
             let _ = std::io::stdout().flush();
             let mut answer = String::new();
             if std::io::stdin().lock().read_line(&mut answer).unwrap_or(0) == 0 {
-                return Approval::No;
+                break Approval::No;
             }
             match answer.trim().to_ascii_lowercase().as_str() {
-                "y" | "yes" => return Approval::Yes,
-                "a" | "always" => return Approval::Always,
-                "n" | "no" | "" => return Approval::No,
+                "y" | "yes" => break Approval::Yes,
+                "a" | "always" => break Approval::Always,
+                "n" | "no" | "" => break Approval::No,
                 _ => continue,
             }
-        }
+        };
+        self.screen().busy = true;
+        answer
     }
 }
 
-fn print_todos(style: &Style, todos: &Value) {
-    let Some(items) = todos["todos"].as_array() else {
-        println!("No todos.");
-        return;
+/// Claude-style task list: ☒ done, ◼ in progress (highlighted), ☐ pending.
+fn render_todos(style: &Style, todos: &Value) -> String {
+    let Some(items) = todos["todos"].as_array().filter(|i| !i.is_empty()) else {
+        return "No todos.".into();
     };
-    for item in items {
-        let (mark, code) = match item["status"].as_str() {
-            Some("completed") => ("[x]", "2"),
-            Some("in_progress") => ("[~]", "1"),
-            _ => ("[ ]", "0"),
+    let mut lines = vec![format!(
+        "{} {}",
+        style.paint("32", "●"),
+        style.paint("1", "Update Todos")
+    )];
+    for (index, item) in items.iter().enumerate() {
+        let content = item["content"].as_str().unwrap_or("");
+        let gutter = if index == 0 { "  ⎿  " } else { "     " };
+        let line = match item["status"].as_str() {
+            Some("completed") => style.paint("2;9", &format!("☒ {content}")),
+            Some("in_progress") => style.paint("1;36", &format!("◼ {content}")),
+            _ => format!("☐ {content}"),
         };
-        println!(
-            "  {}",
-            style.paint(
-                code,
-                &format!("{mark} {}", item["content"].as_str().unwrap_or(""))
-            )
-        );
+        lines.push(format!("{gutter}{line}"));
     }
+    lines.join("\n")
 }
 
 /// Ctrl-C cancels the running turn; with no turn running it exits.
@@ -235,10 +452,7 @@ pub fn chat(
             )
         );
     }
-    let mut ui = TerminalUi {
-        style,
-        todos: Value::Null,
-    };
+    let mut ui = TerminalUi::new(style, std::io::stdout().is_terminal());
     let stdin = std::io::stdin();
     loop {
         print!("\n{} ", ui.style.paint("36", ">"));
@@ -267,7 +481,7 @@ pub fn chat(
                     let mode = session.mode;
                     session = ChatSession::open(options, None)?;
                     session.mode = mode;
-                    ui.todos = Value::Null;
+                    ui.screen().todos = Value::Null;
                     println!("Started a new conversation.");
                 }
                 "compact" => match runtime.block_on(session.compact()) {
@@ -288,13 +502,15 @@ pub fn chat(
                     Ok(None) => {}
                     Err(e) => println!("{e}"),
                 },
-                "todos" => print_todos(&ui.style, &ui.todos),
+                "todos" => println!("{}", render_todos(&ui.style, &ui.todos())),
                 _ => println!("Unknown command /{name}. Try /help."),
             }
             continue;
         }
         let cancel = interrupts.begin();
+        ui.begin();
         let result = runtime.block_on(session.send(message, &mut ui, cancel));
+        ui.end();
         interrupts.end();
         match result {
             Ok(summary) if summary.interrupted => {
@@ -407,4 +623,88 @@ pub fn print(
         OutputFormat::Json | OutputFormat::StreamJson => report.to_string(),
     };
     Ok((body, error.is_some()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn todos() -> Value {
+        json!({"todos":[
+            {"content":"Read the parser","activeForm":"Reading the parser","status":"completed"},
+            {"content":"Fix the bug","activeForm":"Fixing the bug","status":"in_progress"},
+            {"content":"Run the tests","activeForm":"Running the tests","status":"pending"}]})
+    }
+
+    #[test]
+    fn todo_list_renders_like_a_checklist() {
+        let text = render_todos(&Style { color: false }, &todos());
+        assert_eq!(
+            text,
+            "● Update Todos\n  ⎿  ☒ Read the parser\n     ◼ Fix the bug\n     ☐ Run the tests"
+        );
+        assert_eq!(
+            render_todos(&Style { color: false }, &Value::Null),
+            "No todos."
+        );
+    }
+
+    #[test]
+    fn status_line_shows_the_current_task_and_progress() {
+        let ui = TerminalUi::new(Style { color: false }, false);
+        assert_eq!(ui.screen().task_label("Thinking"), "Thinking");
+        ui.screen().todos = todos();
+        assert_eq!(
+            ui.screen().task_label("Thinking"),
+            "Fixing the bug · 1/3 tasks"
+        );
+        let mut ui = ui;
+        ui.tool_started("Bash", "cargo test");
+        assert_eq!(ui.screen().label, "Fixing the bug · 1/3 tasks");
+        ui.screen().todos = Value::Null;
+        ui.tool_started("Bash", "cargo test");
+        assert_eq!(ui.screen().label, "Running cargo test");
+        let status = ui.screen().status_text();
+        assert!(status.contains("Running cargo test…") && status.contains("ctrl-c to interrupt"));
+    }
+
+    #[test]
+    fn parallel_calls_are_announced_when_they_run() {
+        let mut ui = TerminalUi::new(Style { color: false }, false);
+        ui.model_turn();
+        ui.tool_call("Bash", "git status");
+        ui.tool_call("Read", "README.md");
+        ui.tool_call("TodoWrite", "2 items");
+        assert_eq!(
+            ui.screen().queued.len(),
+            2,
+            "TodoWrite renders as its checklist"
+        );
+        assert_eq!(ui.screen().label, "Preparing 2 tool calls");
+        ui.tool_started("Bash", "git status");
+        assert_eq!(ui.screen().label, "Running git status (+1 more)");
+        ui.tool_result(true, "exit code 0");
+        ui.tool_result(false, "permission_denied");
+        assert!(
+            ui.screen().queued.is_empty(),
+            "a refused call is still paired with its result"
+        );
+    }
+
+    #[test]
+    fn streamed_text_is_not_printed_twice() {
+        let mut ui = TerminalUi::new(Style { color: false }, false);
+        ui.model_turn();
+        let sink = ui.delta_sink().unwrap();
+        sink("Hello ");
+        sink("world");
+        assert!(ui.screen().streamed_turn && ui.screen().streaming);
+        ui.assistant_text("Hello world");
+        assert!(
+            !ui.screen().streaming,
+            "the streamed line is closed, not repeated"
+        );
+        ui.model_turn();
+        assert!(!ui.screen().streamed_turn, "the next turn starts fresh");
+    }
 }

@@ -49,6 +49,11 @@ edits without asking, `plan` makes the session read-only, and the deny/allow rul
 `.nova/settings.json` always apply. Headless runs never prompt: anything that would
 need approval is refused unless the mode or a rule allows it.
 
+Replies stream in as the model writes them (Anthropic and OpenAI). While the agent
+works, a status line shows what it is doing: the in-progress todo (with `2/5 tasks`)
+or the running tool, plus elapsed time. Todo lists render as a ☐/◼/☒ checklist, and each
+tool call is printed as it runs with its result below it.
+
 In a session: `/help`, `/clear`, `/compact`, `/cost`, `/model`, `/mode [MODE]`,
 `/todos`, `/exit`. Ctrl-C interrupts the running turn, and Ctrl-D exits.
 `--model <registry id>` picks a model; the default is the main tier.

@@ -85,7 +85,15 @@ async def _plan_goal(
     }
 
 
-async def _turn(kind: str, name: str, key: str, base: str, enabled: bool, request: Any) -> Any:
+async def _turn(
+    kind: str,
+    name: str,
+    key: str,
+    base: str,
+    enabled: bool,
+    request: Any,
+    stdout: BinaryIO | None = None,
+) -> Any:
     """One native tool-use turn. Rust has validated the transcript and granted the spend."""
     if not enabled or not key.strip() or kind not in ("openai", "anthropic", "compatible"):
         raise PermanentProviderError("provider disabled, unsupported or missing credentials")
@@ -99,6 +107,15 @@ async def _turn(kind: str, name: str, key: str, base: str, enabled: bool, reques
         else {"Authorization": f"Bearer {key}"}
     )
     turn = ProviderTurnRequest.model_validate(request.payload["arguments"])
+    on_text = None
+    if stdout is not None and os.environ.get("NOVA_STREAM_DELTAS") == "1":
+        # Live reply text for interactive sessions: progress frames before the response.
+        def on_text(delta: str) -> None:
+            write_frame(
+                stdout,
+                _envelope(request, "progress", {"message": delta[:4000]}, request.message_id),
+            )
+
     return await provider_turn(
         cast(Dialect, kind),
         turn,
@@ -106,6 +123,7 @@ async def _turn(kind: str, name: str, key: str, base: str, enabled: bool, reques
         headers=headers,
         provider=name,
         cache=os.environ.get("NOVA_PROVIDER_CACHE_ENABLED") == "1",
+        on_text=on_text,
     )
 
 
@@ -144,7 +162,7 @@ def serve_provider(stdin: BinaryIO, stdout: BinaryIO) -> int:
             )
             response = ToolResponse(ok=True, result=asyncio.run(catalog.discover()))
         elif request.payload["tool"] == "model.turn":
-            result = asyncio.run(_turn(kind, name, key, base, enabled, request))
+            result = asyncio.run(_turn(kind, name, key, base, enabled, request, stdout))
             response = ToolResponse(ok=True, result=result.model_dump(mode="json"))
         elif request.payload["tool"] == "plan.goal":
             response = ToolResponse(

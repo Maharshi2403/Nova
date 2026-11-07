@@ -486,3 +486,27 @@ def test_compatible_chat_is_not_streamed() -> None:
         },
     )
     assert seen[0]["body"].get("stream") is False
+
+
+def test_live_text_deltas_reach_the_callback() -> None:
+    seen: list[str] = []
+
+    async def body() -> Any:
+        yield ANTHROPIC_STREAM
+
+    def handler(http: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=body())
+
+    result = asyncio.run(
+        provider_turn(
+            "anthropic",
+            request(),
+            base_url="http://127.0.0.1:9/v1",
+            headers={},
+            provider="p",
+            transport=httpx.MockTransport(handler),
+            on_text=seen.append,
+        )
+    )
+    assert seen == ["Read", "ing."], "tool-input JSON is never shown as text"
+    assert result.content[0] == TextBlock(text="Reading.")

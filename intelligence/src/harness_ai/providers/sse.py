@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Callable
 from typing import Any
 
 import httpx
@@ -36,6 +37,7 @@ async def request_stream(
     limit: int,
     idle_timeout: float = IDLE_TIMEOUT_SECONDS,
     transport: httpx.AsyncBaseTransport | None = None,
+    on_event: Callable[[Event], None] | None = None,
 ) -> dict[str, Any] | list[Event]:
     """POST `body` and return either a plain JSON object or the decoded SSE events."""
     received = 0
@@ -77,6 +79,8 @@ async def request_stream(
                     event = _decode(frame)
                     if event is not None:
                         events.append(event)
+                        if on_event is not None:
+                            on_event(event)
     except (TimeoutError, httpx.TimeoutException, httpx.TransportError):
         raise TransientProviderError("provider transport failed or timed out") from None
     if not is_stream:
@@ -182,3 +186,17 @@ def assemble_responses(events: list[Event]) -> dict[str, Any]:
         if kind in ("response.failed", "error"):
             raise _stream_error(payload.get("response", {}).get("error") or payload)
     raise TransientProviderError("provider stream ended before the response completed")
+
+
+def text_delta(dialect: str, event: Event) -> str | None:
+    """Visible reply text carried by one stream event, for live display (CC-16)."""
+    name, payload = event
+    kind = payload.get("type", name)
+    if dialect == "anthropic" and kind == "content_block_delta":
+        delta = payload.get("delta") or {}
+        if delta.get("type") == "text_delta" and isinstance(delta.get("text"), str):
+            return str(delta["text"])
+    if dialect == "openai" and kind == "response.output_text.delta":
+        if isinstance(payload.get("delta"), str):
+            return str(payload["delta"])
+    return None

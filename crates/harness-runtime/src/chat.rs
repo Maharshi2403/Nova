@@ -55,6 +55,14 @@ pub trait ChatUi {
     fn todos(&mut self, _todos: &Value) {}
     /// Only called when the session is interactive.
     fn ask(&mut self, question: &str) -> Approval;
+    /// Where reply text goes while it streams; `None` shows it per turn instead.
+    fn delta_sink(&self) -> Option<crate::live::DeltaSink> {
+        None
+    }
+    /// A model turn is starting (the agent is thinking).
+    fn model_turn(&mut self) {}
+    /// A tool call is about to run.
+    fn tool_started(&mut self, _name: &str, _summary: &str) {}
 }
 
 pub struct ChatOptions {
@@ -316,6 +324,7 @@ impl ChatSession {
         spec.cwd = Some(self.root.clone());
         let mut worker = Worker::spawn(&spec).map_err(|e| e.to_string())?;
         let interrupted = std::mem::take(&mut self.interrupted);
+        self.live.set_delta_sink(ui.delta_sink());
         let mut broker = ChatBroker {
             session: self,
             ui,
@@ -348,6 +357,7 @@ impl ChatSession {
         .await;
         let turns = broker.turns;
         worker.shutdown(Duration::from_millis(500)).await;
+        self.live.set_delta_sink(None);
         let cancelled = *cancel.borrow();
         let outcome = match result {
             _ if cancelled => {
@@ -582,6 +592,7 @@ impl ToolBroker for ChatBroker<'_> {
             "model.turn" | "model.compact" => {
                 let (response, _) = if request.tool == "model.turn" {
                     self.turns += 1;
+                    self.ui.model_turn();
                     self.session.live.turn(request).await
                 } else {
                     self.session.live.compact(request).await
@@ -642,6 +653,23 @@ impl ToolBroker for ChatBroker<'_> {
                     self.ui.tool_result(false, &first_line(Some(&reason)));
                     return deny(reason);
                 }
+                let shown = match tool {
+                    "Bash" => input
+                        .get("argv")
+                        .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok())
+                        .map(|argv| match argv.as_slice() {
+                            [sh, c, script] if sh == "sh" && c == "-c" => script.clone(),
+                            _ => argv.join(" "),
+                        })
+                        .unwrap_or_default(),
+                    _ => input
+                        .get("path")
+                        .or_else(|| input.get("pattern"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned(),
+                };
+                self.ui.tool_started(tool, &shown);
                 if tool == "Bash"
                     && let Some(argv) = input
                         .get("argv")

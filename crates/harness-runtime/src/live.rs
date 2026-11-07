@@ -153,6 +153,8 @@ pub struct LiveBroker {
     identity: Option<(String, String, String)>,
     /// Conversation this agent continues from (CC-15b): the approved plan's transcript.
     seed: Option<Vec<AgentMessage>>,
+    /// Receives reply text as it streams (interactive sessions only).
+    delta_sink: Option<DeltaSink>,
 }
 impl LiveBroker {
     pub fn new(model: ModelDefinition, task: &Task, python: PathBuf, api_key: String) -> Self {
@@ -203,6 +205,7 @@ impl LiveBroker {
             route_events: Vec::new(),
             identity: None,
             seed: None,
+            delta_sink: None,
         }
     }
     pub fn with_profile(mut self, profile: crate::provider_config::ProviderProfile) -> Self {
@@ -638,7 +641,15 @@ impl LiveBroker {
             spec.env
                 .push(("NOVA_PROVIDER_CACHE_ENABLED".into(), "1".into()));
         }
+        if self.delta_sink.is_some() {
+            spec.env.push(("NOVA_STREAM_DELTAS".into(), "1".into()));
+        }
         spec
+    }
+
+    /// Stream reply text to `sink` during model turns (`None` turns it off).
+    pub fn set_delta_sink(&mut self, sink: Option<DeltaSink>) {
+        self.delta_sink = sink;
     }
 
     /// Continue an existing conversation (CC-15b). The seed must be a valid transcript
@@ -890,13 +901,14 @@ impl LiveBroker {
             tool: "model.turn".into(),
             arguments: arguments.as_object().cloned().unwrap_or_default(),
         };
-        let outcome = invoke(
+        let outcome = invoke_with_progress(
             self.adapter_spec(),
             &call,
             &self.run,
             &self.task,
             self.attempt,
             Duration::from_secs_f64(req.timeout_seconds + 5.0),
+            self.delta_sink.as_ref(),
         )
         .await;
         let unknown = self.unknown_usage();
@@ -1291,6 +1303,23 @@ pub(crate) async fn invoke(
     attempt: u32,
     timeout: Duration,
 ) -> Result<ToolResponse, String> {
+    invoke_with_progress(spec, request, run, task, attempt, timeout, None).await
+}
+
+/// Live reply text from a streaming adapter (CC-16), called once per delta.
+pub type DeltaSink = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
+
+/// [`invoke`] that relays the adapter's correlated `progress` frames (text deltas) to
+/// `on_progress` until the response arrives. The timeout bounds the whole call.
+pub(crate) async fn invoke_with_progress(
+    spec: WorkerSpec,
+    request: &ToolRequest,
+    run: &str,
+    task: &str,
+    attempt: u32,
+    timeout: Duration,
+    on_progress: Option<&DeltaSink>,
+) -> Result<ToolResponse, String> {
     let mut worker = Worker::spawn(&spec).map_err(|_| "provider spawn failed")?;
     let result = async {
         worker
@@ -1319,11 +1348,27 @@ pub(crate) async fn invoke(
             .send(&envelope)
             .await
             .map_err(|_| "provider send failed")?;
-        let frame = worker
-            .recv(timeout)
-            .await
-            .map_err(|_| "provider timeout")?
-            .ok_or("provider closed")?;
+        let deadline = tokio::time::Instant::now() + timeout;
+        let frame = loop {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let frame = worker
+                .recv(left)
+                .await
+                .map_err(|_| "provider timeout")?
+                .ok_or("provider closed")?;
+            if frame.kind != MessageKind::Progress {
+                break frame;
+            }
+            if frame.correlation_id != Some(id.to_string()) {
+                return Err("provider response correlation mismatch");
+            }
+            if let (Some(sink), Some(delta)) = (
+                on_progress,
+                frame.payload.get("message").and_then(|m| m.as_str()),
+            ) {
+                sink(&harness_core::redaction::redact(delta));
+            }
+        };
         if frame.kind != MessageKind::ToolResponse
             || frame.correlation_id != Some(id.to_string())
             || frame.run_id != envelope.run_id
@@ -1337,4 +1382,59 @@ pub(crate) async fn invoke(
     .await;
     worker.shutdown(Duration::from_millis(500)).await;
     result.map_err(str::to_owned)
+}
+
+#[cfg(test)]
+mod streaming_tests {
+    use super::*;
+
+    /// A scripted adapter: handshake, two text deltas as progress frames, then the response.
+    const ADAPTER: &str = "\
+import sys
+from harness_ai.framing import read_frame, write_frame
+from harness_ai.handshake import build_ack
+from harness_ai.assignment import ToolResponse, _envelope
+i, o = sys.stdin.buffer, sys.stdout.buffer
+write_frame(o, build_ack(read_frame(i)))
+r = read_frame(i)
+for d in ['Hel', 'lo sk-proj-abcdefghijklmnopqrstuvwx1234']:
+    write_frame(o, _envelope(r, 'progress', {'message': d}, r.message_id))
+write_frame(o, _envelope(r, 'tool_response', ToolResponse(ok=True, result={'done': True}).model_dump(), r.message_id))
+";
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn progress_frames_stream_to_the_sink_before_the_response() {
+        let python = std::path::absolute(crate::engine::default_python(
+            &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../intelligence/.venv"),
+        ))
+        .unwrap();
+        let mut spec = WorkerSpec::python_worker(python);
+        spec.args = vec!["-I".into(), "-c".into(), ADAPTER.into()];
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log = seen.clone();
+        let sink: DeltaSink =
+            std::sync::Arc::new(move |d: &str| log.lock().unwrap().push(d.into()));
+        let request = ToolRequest {
+            tool: "model.turn".into(),
+            arguments: serde_json::Map::new(),
+        };
+        let response = invoke_with_progress(
+            spec,
+            &request,
+            "r",
+            "t",
+            1,
+            Duration::from_secs(20),
+            Some(&sink),
+        )
+        .await
+        .unwrap();
+        assert!(response.ok);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen[0], "Hel");
+        assert!(
+            seen[1].starts_with("lo ") && !seen[1].contains("sk-proj-abc"),
+            "deltas are redacted: {seen:?}"
+        );
+    }
 }

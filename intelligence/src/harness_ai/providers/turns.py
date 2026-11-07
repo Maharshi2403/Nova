@@ -15,6 +15,7 @@ Shapes follow the providers' public docs:
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from typing import Any, Literal
 
 import httpx
@@ -34,9 +35,11 @@ from harness_ai.providers.base import PermanentProviderError
 from harness_ai.providers.http_json import request_json
 from harness_ai.providers.sse import (
     IDLE_TIMEOUT_SECONDS,
+    Event,
     assemble_anthropic,
     assemble_responses,
     request_stream,
+    text_delta,
 )
 
 Dialect = Literal["anthropic", "openai", "compatible"]
@@ -366,6 +369,7 @@ async def provider_turn(
     cache: bool = False,
     transport: httpx.AsyncBaseTransport | None = None,
     idle_timeout: float = IDLE_TIMEOUT_SECONDS,
+    on_text: Callable[[str], None] | None = None,
 ) -> ProviderTurnResult:
     if dialect == "anthropic":
         body, path, parse = anthropic_body(request, cache=cache), "/messages", parse_anthropic
@@ -385,6 +389,9 @@ async def provider_turn(
             limit=MAX_TURN_RESPONSE_BYTES,
             idle_timeout=idle_timeout,
             transport=transport,
+            on_event=(
+                None if on_text is None else lambda event: _forward_text(dialect, event, on_text)
+            ),
         )
         if isinstance(streamed, dict):
             data = streamed
@@ -410,3 +417,9 @@ async def provider_turn(
             raise
         raise InvalidTurnError(type(exc).__name__) from None
     return _finish(request, parsed, provider)
+
+
+def _forward_text(dialect: str, event: Event, on_text: Callable[[str], None]) -> None:
+    text = text_delta(dialect, event)
+    if text:
+        on_text(text)

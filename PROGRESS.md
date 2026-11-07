@@ -1779,3 +1779,51 @@ apps/cli/tests/headless.rs (headless_json_schema_stable for json/stream-json/tex
 REPL with slash commands and a saved session).
 Gate on macOS arm64: fmt, clippy -D warnings, 420 Rust tests, ruff, mypy, 223 Python
 tests, scripted evals pass_rate 1.0.
+
+## CC-16b — live reply streaming and task status in chat
+
+Reply text now appears as it is generated, and the chat shows what the agent is
+working on, as Claude Code does.
+Sources checked:
+- Anthropic `content_block_delta` / `text_delta`:
+  https://platform.claude.com/docs/build-with-claude/streaming
+- OpenAI `response.output_text.delta`:
+  https://developers.openai.com/api/reference/resources/responses/streaming-events
+
+Pipeline:
+- `sse.request_stream` gained an `on_event` callback, and `text_delta` extracts visible
+  text per dialect (tool-input JSON is never shown).
+- `provider_turn(on_text=…)` uses them. When Rust sets `NOVA_STREAM_DELTAS=1`, the
+  adapter writes each delta as a correlated `progress` frame before the
+  `tool_response`.
+- Rust `invoke_with_progress` relays those frames (redacted) to a
+  `LiveBroker::set_delta_sink` callback. The overall timeout still bounds the call.
+- Compatible endpoints are not streamed, so their text still appears per turn.
+
+Terminal UI (`apps/cli/src/chat.rs`):
+- A shared `Screen` owns the status line, streamed text and todos.
+- The animated status line is `✻ <in-progress todo activeForm> · done/total tasks…
+  (Ns · ctrl-c to interrupt)`, falling back to "Thinking", "Running <cmd> (+N
+  more)" or "Preparing N tool calls". It only runs on a TTY.
+- Streamed text is printed once: the per-turn text isn't repeated.
+- Todo updates render as a ☐/◼/☒ "Update Todos" checklist.
+- Parallel tool calls are queued and printed as each starts, with its `⎿` result
+  directly below. Refused calls are still paired with their result.
+- Approval prompts pause the status line.
+
+Fix found while driving the UI under a pseudo-terminal: a very short API key (e.g. a
+1-character test key) was registered for exact masking. That rewrote every occurrence
+of that text in transcripts and broke turns with "invalid redacted turn". Secrets under
+8 bytes are no longer exact-masked; pattern masking still applies.
+
+Not done: the user asked to drive the UI with Ego Lite (citrolabs' agent browser). It
+is not installed here; installing it means a third-party app that shares logged-in
+browser state, and it drives browser UIs rather than a terminal. Web sources were
+fetched with the built-in search, and the terminal UI was verified with `script(1)`
+under a pseudo-terminal against a scripted provider.
+Tests: Python live_text_deltas_reach_the_callback; Rust
+progress_frames_stream_to_the_sink_before_the_response (scripted adapter, redacted
+deltas) and short_secrets_do_not_mask_ordinary_text; CLI unit tests for checklist
+rendering, task status labels, call/result pairing and no duplicate streamed text.
+Gate: fmt, clippy -D warnings, 430 Rust tests, ruff, mypy, 224 Python tests, scripted
+evals pass_rate 1.0.
