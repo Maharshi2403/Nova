@@ -26,6 +26,47 @@ struct PatchArgs {
     /// Exact-match replacement; `old` must occur exactly once.
     old: Option<String>,
     new: Option<String>,
+    #[serde(default)]
+    replace_all: bool,
+    edits: Option<Vec<Replacement>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Replacement {
+    old: String,
+    new: String,
+    #[serde(default)]
+    replace_all: bool,
+}
+
+fn replace(current: &str, old: &str, new: &str, all: bool) -> Result<String, ToolResponse> {
+    if old.is_empty() || old == new {
+        return Err(fail(
+            "bad_arguments",
+            "old must be non-empty and different from new",
+        ));
+    }
+    let count = current.matches(old).count();
+    if count == 0 {
+        return Err(fail("no_match", "old text not found; Read the file again"));
+    }
+    if count > 1 && !all {
+        return Err(fail(
+            "ambiguous_match",
+            format!("old text occurs {count} times"),
+        ));
+    }
+    // Bound expansion before allocating, including adversarial replace_all input.
+    let length = current.len().checked_sub(count * old.len()).and_then(|n| {
+        count
+            .checked_mul(new.len())
+            .and_then(|added| n.checked_add(added))
+    });
+    if length.is_none_or(|n| n > MAX_WRITE_BYTES) {
+        return Err(fail("too_large", "replacement exceeds file byte limit"));
+    }
+    Ok(current.replace(old, new))
 }
 
 pub struct RepoWriteBroker {
@@ -100,8 +141,9 @@ impl RepoWriteBroker {
             Err(e) => return fail("error", e),
         };
 
-        let new_text = match (&args.content, &args.old, &args.new) {
-            (Some(content), None, None) => {
+        let previous = read_text(&full).ok();
+        let new_text = match (&args.content, &args.old, &args.new, &args.edits) {
+            (Some(content), None, None, None) if !args.replace_all => {
                 match std::fs::metadata(&full) {
                     Ok(_) => {
                         let current = match read_text(&full) {
@@ -124,7 +166,7 @@ impl RepoWriteBroker {
                 }
                 content.clone()
             }
-            (None, Some(old), Some(new)) => {
+            (None, Some(old), Some(new), None) => {
                 if old.is_empty() {
                     return fail("bad_arguments", "old must not be empty");
                 }
@@ -139,16 +181,38 @@ impl RepoWriteBroker {
                         error: Some(reason.into()),
                     };
                 }
-                match current.matches(old.as_str()).count() {
-                    0 => return fail("no_match", "old text not found"),
-                    1 => current.replacen(old.as_str(), new, 1),
-                    n => return fail("ambiguous_match", format!("old text occurs {n} times")),
+                match replace(&current, old, new, args.replace_all) {
+                    Ok(text) => text,
+                    Err(r) => return r,
                 }
+            }
+            (None, None, None, Some(edits)) if !args.replace_all => {
+                if edits.is_empty() || edits.len() > 100 {
+                    return fail("bad_arguments", "edits must contain 1..100 replacements");
+                }
+                let mut current = match read_text(&full) {
+                    Ok(t) => t,
+                    Err(r) => return r,
+                };
+                if let Err(reason) = self.read.ledger.check(&full, current.as_bytes(), false) {
+                    return ToolResponse {
+                        ok: false,
+                        result: None,
+                        error: Some(reason.into()),
+                    };
+                }
+                for edit in edits {
+                    current = match replace(&current, &edit.old, &edit.new, edit.replace_all) {
+                        Ok(t) => t,
+                        Err(r) => return r,
+                    };
+                }
+                current
             }
             _ => {
                 return fail(
                     "bad_arguments",
-                    "provide either `content`, or both `old` and `new`",
+                    "provide content, old/new with optional replace_all, or edits[]",
                 );
             }
         };
@@ -172,9 +236,29 @@ impl RepoWriteBroker {
         if let Err(e) = atomic_write(&full, new_text.as_bytes()) {
             return fail("io_error", e);
         }
+        let start = previous.as_ref().map_or(0, |old| {
+            old.lines()
+                .zip(new_text.lines())
+                .take_while(|(a, b)| a == b)
+                .count()
+        });
+        let snippet = new_text
+            .lines()
+            .enumerate()
+            .skip(start.saturating_sub(2))
+            .take(8)
+            .map(|(n, line)| {
+                format!(
+                    "{:>6}\t{}",
+                    n + 1,
+                    line.chars().take(2000).collect::<String>()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
         ToolResponse {
             ok: true,
-            result: Some(json!({"path": rel, "bytes_written": new_text.len()})),
+            result: Some(json!({"path": rel, "bytes_written": new_text.len(), "snippet": snippet})),
             error: None,
         }
     }

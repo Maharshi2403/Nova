@@ -119,6 +119,86 @@ async fn overwrite_requires_full_read() {
     assert!(patch(&mut f.broker, args).await.ok);
 }
 
+#[tokio::test]
+async fn edit_ambiguous_reports_count() {
+    let mut f = fx();
+    assert!(read(&mut f.broker, json!({"path":"src/app.py"})).await.ok);
+    let r = patch(
+        &mut f.broker,
+        json!({"path":"src/app.py", "old":"x = ", "new":"y = "}),
+    )
+    .await;
+    assert!(err(&r).contains("2 times"));
+}
+
+#[tokio::test]
+async fn replace_all_replaces_every_occurrence() {
+    let mut f = fx();
+    assert!(read(&mut f.broker, json!({"path":"src/app.py"})).await.ok);
+    let r = patch(
+        &mut f.broker,
+        json!({"path":"src/app.py", "old":"x = ", "new":"y = ", "replace_all":true}),
+    )
+    .await;
+    assert!(r.ok, "{r:?}");
+    assert_eq!(
+        std::fs::read_to_string(f.wt.join("src/app.py")).unwrap(),
+        "y = 1\ny = 1b\n"
+    );
+}
+
+#[tokio::test]
+async fn multiedit_is_atomic_on_failure() {
+    let mut f = fx();
+    assert!(read(&mut f.broker, json!({"path":"src/app.py"})).await.ok);
+    let r = patch(
+        &mut f.broker,
+        json!({"path":"src/app.py", "edits":[
+            {"old":"x = 1\n", "new":"first\n"}, {"old":"missing", "new":"fail"}
+        ]}),
+    )
+    .await;
+    assert!(err(&r).contains("no_match"));
+    assert_eq!(
+        std::fs::read_to_string(f.wt.join("src/app.py")).unwrap(),
+        "x = 1\nx = 1b\n"
+    );
+    let r = patch(
+        &mut f.broker,
+        json!({"path":"src/app.py", "edits":[
+            {"old":"x = 1\n", "new":"first\n"}, {"old":"first\n", "new":"second\n"}
+        ]}),
+    )
+    .await;
+    assert!(r.ok, "{r:?}");
+    assert_eq!(
+        std::fs::read_to_string(f.wt.join("src/app.py")).unwrap(),
+        "second\nx = 1b\n"
+    );
+}
+
+#[tokio::test]
+async fn exact_edit_tools_reject_traversal_and_symlinks() {
+    let mut f = fx();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(f.outer.path(), f.wt.join("src/link")).unwrap();
+    for path in [
+        "../escape",
+        "src/../app.py",
+        ".git/config",
+        "src/link/outside",
+    ] {
+        for edit in [
+            json!({"old":"x", "new":"y", "replace_all":true}),
+            json!({"edits":[{"old":"x", "new":"y"}]}),
+        ] {
+            let mut args = edit;
+            args["path"] = json!(path);
+            assert!(!patch(&mut f.broker, args).await.ok);
+        }
+    }
+}
+
 fn err(r: &ToolResponse) -> &str {
     assert!(!r.ok, "expected failure, got {r:?}");
     r.error.as_deref().unwrap()

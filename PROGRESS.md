@@ -1287,3 +1287,28 @@ uv run --locked --offline --project intelligence python scripts/offline_demo.py
 --tasks 3 (PASS); git diff --check (PASS). Path traversal, symlink and hardlink
 protections remain covered. No paid calls. The CC-17 eval harness does not exist
 yet, so pre-change eval metrics are unavailable; establish that baseline in CC-17.
+
+
+## CC-05b — replace-all and atomic MultiEdit
+
+repo.patch now optionally accepts replace_all or a bounded edits[] batch. Edits
+are evaluated sequentially in memory; all replacements must succeed before the
+single atomic write. Ambiguous errors include occurrence counts. Expansion is
+checked before allocation and every intermediate batch result respects 1 MiB.
+Successful edits return a numbered snippet. The native MultiEdit description and
+schema are offered only with the existing repo.patch grant; Python forwards the
+entire batch in one broker call. Existing path and read-ledger checks apply.
+
+replace_all_replaces_every_occurrence and multiedit_is_atomic_on_failure failed
+before implementation. New adversarial tests cover traversal/symlinks for both
+exact-edit forms. Python tests assert the atomic mapping and unchanged scope state.
+The tool-list assertion now includes MultiEdit.
+
+macOS arm64 validation:
+- cargo fmt --all --check; cargo clippy --locked --offline --workspace --all-targets -- -D warnings — PASS.
+- cargo test --locked --offline --workspace — PASS, 329 tests.
+- From intelligence/: uv run --locked --offline ruff check .; ruff format --check .; mypy; pytest -q — PASS, 199 tests.
+- uv run --locked --offline --project intelligence python scripts/offline_demo.py --tasks 3 — PASS.
+- git diff --check — PASS.
+No paid calls or new dependencies. CC-17 baseline metrics remain unavailable until
+its harness is implemented; this does not claim the handover-wide eval gate passed.

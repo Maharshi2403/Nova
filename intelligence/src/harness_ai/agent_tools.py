@@ -40,11 +40,19 @@ class WriteInput(_Input):
     content: str
 
 
-class EditInput(_Input):
-    file_path: str = Field(min_length=1)
+class ReplacementInput(_Input):
     old_string: str = Field(min_length=1)
     new_string: str
     replace_all: bool = False
+
+
+class EditInput(ReplacementInput):
+    file_path: str = Field(min_length=1)
+
+
+class MultiEditInput(_Input):
+    file_path: str = Field(min_length=1)
+    edits: list[ReplacementInput] = Field(min_length=1, max_length=100)
 
 
 class GlobInput(_Input):
@@ -101,7 +109,17 @@ SPECS: dict[str, tuple[str, type[_Input], str]] = {
         "surrounding lines to make it unique. Never include the line-number prefix from Read "
         "output. Read the file first. Prefer Edit for changes to existing files; make "
         "several small Edits rather than rewriting a file. Only files in the task scope can "
-        "be changed.",
+        "be changed. Set replace_all=true only when every occurrence should change. "
+        "If the file changed since Read, Read it again before retrying.",
+    ),
+    "MultiEdit": (
+        "repo.patch",
+        MultiEditInput,
+        "Apply 1-100 exact edits to one file sequentially and atomically. Each edit uses "
+        "old_string, new_string and optional replace_all. Later edits see earlier edits. "
+        "If any edit fails the whole file stays unchanged. Read first; use Edit for a "
+        "single replacement and Write for a new file. The same scope and stale-file "
+        "checks apply as Edit.",
     ),
     "Write": (
         "repo.patch",
@@ -242,18 +260,22 @@ async def _dispatch(name: str, args: Any, tool: Tool, state: ToolState) -> ToolO
             end = response.result.get("end_line")
             text += f"\n[output truncated at line {end}; Read again with offset to continue]"
         return ToolOutcome(text)
-    if isinstance(args, (EditInput, WriteInput)):
+    if isinstance(args, (EditInput, WriteInput, MultiEditInput)):
         path = _relative(state, args.file_path)
         if isinstance(args, EditInput):
-            if args.replace_all:
-                return ToolOutcome(
-                    "replace_all is not supported yet; make one Edit per occurrence with "
-                    "enough context to be unique.",
-                    True,
-                )
             if args.old_string == args.new_string:
                 return ToolOutcome("old_string and new_string are identical; nothing to do.", True)
             request = {"path": path, "old": args.old_string, "new": args.new_string}
+            if args.replace_all:
+                request["replace_all"] = True
+        elif isinstance(args, MultiEditInput):
+            request = {
+                "path": path,
+                "edits": [
+                    {"old": e.old_string, "new": e.new_string, "replace_all": e.replace_all}
+                    for e in args.edits
+                ],
+            }
         else:
             request = {"path": path, "content": args.content}
         response = await call_tool(tool, "repo.patch", request)
@@ -268,8 +290,8 @@ async def _dispatch(name: str, args: Any, tool: Tool, state: ToolState) -> ToolO
             state.changed.append(path)
         state.passed_checks.clear()
         state.edits_since_check = True
-        verb = "updated" if isinstance(args, EditInput) else "written"
-        return ToolOutcome(f"{path} {verb}.")
+        snippet = response.result.get("snippet", "") if isinstance(response.result, dict) else ""
+        return ToolOutcome(f"{path} updated.\n{snippet}".rstrip())
     if isinstance(args, GlobInput):
         response = await call_tool(tool, "repo.glob", {"pattern": args.pattern})
         if not response.ok or not isinstance(response.result, dict):

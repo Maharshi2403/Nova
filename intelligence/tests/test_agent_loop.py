@@ -186,7 +186,7 @@ def test_prefix_sent_only_on_first_turn() -> None:
     run(broker)
     assert "system" in broker.turn_requests[0] and "tools" in broker.turn_requests[0]
     names = [t["name"] for t in broker.turn_requests[0]["tools"]]
-    assert names == ["Read", "Edit", "Write", "Glob", "Grep", "Bash", "TodoWrite"]
+    assert names == ["Read", "Edit", "MultiEdit", "Write", "Glob", "Grep", "Bash", "TodoWrite"]
     assert all("system" not in r and "tools" not in r for r in broker.turn_requests[1:])
     assert [r["expect_seq"] for r in broker.turn_requests] == [0, 2, 4, 6]
 
@@ -326,3 +326,59 @@ def test_quoted_operators_are_ordinary_arguments() -> None:
         broker = FakeBroker([[call("a", "Bash", command=bare)], [text("ok")]])
         run(broker)
         assert not [c for c in broker.broker_calls if c[0] == "cmd.run"], bare
+
+
+def test_exact_edit_tools_delegate_atomically_to_rust() -> None:
+    from harness_ai.agent_tools import ToolState, execute
+
+    seen: list[tuple[str, dict[str, Any]]] = []
+
+    def broker(name: str, args: dict[str, Any]) -> ToolResponse:
+        seen.append((name, args))
+        return ToolResponse(ok=True, result={"snippet": "     1\tchanged"})
+
+    state = ToolState(root="/fixture", acceptance=[])
+    result = asyncio.run(
+        execute(
+            "Edit",
+            {
+                "file_path": "a.py",
+                "old_string": "x",
+                "new_string": "y",
+                "replace_all": True,
+            },
+            broker,
+            state,
+        )
+    )
+    assert not result.is_error
+    assert seen[-1] == ("repo.patch", {"path": "a.py", "old": "x", "new": "y", "replace_all": True})
+    result = asyncio.run(
+        execute(
+            "MultiEdit",
+            {
+                "file_path": "a.py",
+                "edits": [
+                    {"old_string": "y", "new_string": "z"},
+                    {"old_string": "z", "new_string": "done", "replace_all": True},
+                ],
+            },
+            broker,
+            state,
+        )
+    )
+    assert not result.is_error
+    assert len(seen) == 2  # One broker call for the entire atomic batch.
+    assert seen[-1] == (
+        "repo.patch",
+        {
+            "path": "a.py",
+            "edits": [
+                {"old": "y", "new": "z", "replace_all": False},
+                {"old": "z", "new": "done", "replace_all": True},
+            ],
+        },
+    )
+    assert "     1\tchanged" in result.content
+    assert state.changed == ["a.py"]
+    assert state.edits_since_check
