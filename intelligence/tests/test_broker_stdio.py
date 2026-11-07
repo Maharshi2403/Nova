@@ -2,6 +2,7 @@
 
 import asyncio
 import io
+import json
 import os
 from typing import Any, BinaryIO, cast
 
@@ -202,3 +203,75 @@ def test_provider_process_reports_truncation_usage(monkeypatch: pytest.MonkeyPat
     assert response.payload["result"]["usage"]["output_tokens"] == 10
     assert response.payload["result"]["provider"] == "anthropic"
     assert response.payload["result"]["model_id"] == "m"
+
+
+def _serve_turn(monkeypatch: pytest.MonkeyPatch, arguments: dict[str, Any]) -> Any:
+    from harness_ai import provider_stdio
+
+    start = _start()
+    stdin = io.BytesIO()
+    write_frame(stdin, _envelope(start, "hello", {"supported_versions": ["1.0"]}))
+    write_frame(
+        stdin, _envelope(start, "tool_request", {"tool": "model.turn", "arguments": arguments})
+    )
+    stdin.seek(0)
+    stdout = io.BytesIO()
+    provider_stdio.serve_provider(cast(BinaryIO, stdin), cast(BinaryIO, stdout))
+    stdout.seek(0)
+    read_frame(stdout)  # handshake ack
+    response = read_frame(stdout)
+    assert response is not None
+    return response.payload
+
+
+TURN = {
+    "model_id": "m",
+    "system": "You are Nova.",
+    "tools": [{"name": "Read", "description": "Read", "input_schema": {"type": "object"}}],
+    "messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}],
+    "max_output_tokens": 100,
+    "timeout_seconds": 5,
+}
+
+
+def test_provider_process_serves_native_turn(monkeypatch: pytest.MonkeyPatch) -> None:
+    from harness_ai import provider_stdio
+    from harness_ai.agent_types import ProviderTurnResult, TextBlock, TurnUsage
+
+    seen: dict[str, Any] = {}
+
+    async def fake_turn(dialect: str, request: Any, **kwargs: Any) -> ProviderTurnResult:
+        seen.update(dialect=dialect, base=kwargs["base_url"], headers=kwargs["headers"])
+        return ProviderTurnResult(
+            content=[TextBlock(text="hello")],
+            stop_reason="end_turn",
+            usage=TurnUsage(input_tokens=3, output_tokens=1),
+            provider=kwargs["provider"],
+            model_id=request.model_id,
+        )
+
+    monkeypatch.setattr(provider_stdio, "provider_turn", fake_turn)
+    monkeypatch.setenv("NOVA_PROVIDER_KIND", "anthropic")
+    monkeypatch.setenv("NOVA_PROVIDER_NAME", "claude")
+    monkeypatch.setenv("NOVA_PROVIDER_API_KEY", "secret-key")
+    monkeypatch.setenv("HARNESS_ENABLE_LIVE", "1")
+    payload = _serve_turn(monkeypatch, TURN)
+    assert payload["ok"] is True, payload
+    assert payload["result"]["content"] == [{"type": "text", "text": "hello"}]
+    assert payload["result"]["provider"] == "claude"
+    assert seen["dialect"] == "anthropic"
+    assert seen["base"] == "https://api.anthropic.com/v1"
+    assert seen["headers"]["x-api-key"] == "secret-key"
+    assert "secret-key" not in json.dumps(payload)
+
+
+def test_provider_process_rejects_native_turn_to_foreign_endpoint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("NOVA_PROVIDER_KIND", "openai")
+    monkeypatch.setenv("NOVA_PROVIDER_BASE_URL", "https://evil.example/v1")
+    monkeypatch.setenv("NOVA_PROVIDER_API_KEY", "k")
+    monkeypatch.setenv("HARNESS_ENABLE_LIVE", "1")
+    payload = _serve_turn(monkeypatch, TURN)
+    assert payload["ok"] is False
+    assert payload["error"].startswith("permanent_provider: ")

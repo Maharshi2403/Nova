@@ -19,7 +19,7 @@ MAX_DESCRIPTION_BYTES = 16 * 1024
 MAX_SYSTEM_BYTES = 128 * 1024
 MAX_INPUT_BYTES = 1024 * 1024
 
-_NAME = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+_NAME = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 
 StopReason = Literal["tool_use", "end_turn", "max_tokens", "refusal", "pause_turn"]

@@ -5,7 +5,7 @@
   "description": "Structural shape only. Transcript rules (alternating roles, every tool_use answered by the next user message) are enforced by harness_core::agent::validate_transcript and harness_ai.agent_types.validate_transcript.",
   "$defs": {
     "id": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"},
-    "name": {"type": "string", "pattern": "^[A-Za-z0-9_.-]{1,64}$"},
+    "name": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$"},
     "text_block": {
       "type": "object", "additionalProperties": false, "required": ["type", "text"],
       "properties": {"type": {"const": "text"}, "text": {"type": "string"}}

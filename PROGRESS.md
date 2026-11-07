@@ -1174,3 +1174,29 @@ fixture is rejected by Rust and Python themselves, not only by the schema.
 Tests: crates/harness-core/tests/agent_contract.rs (6), intelligence/tests/test_agent_types.py (14).
 Gate on macOS arm64, 2026-11-07: fmt, clippy -D warnings, cargo test workspace
 (313 passed), ruff, mypy, pytest (169 passed). No paid calls or dependencies.
+
+## CC-03 — Native tool-use turns in provider adapters
+
+New `harness_ai.providers.turns`: pure request builders and response parsers for
+Anthropic Messages (tools, tool_use/tool_result, `cache_control` on the system
+prefix plus a rolling breakpoint on the last block when cache pricing is enabled),
+OpenAI Responses (function tools, function_call/function_call_output, store=false)
+and OpenAI-compatible chat completions (tools/tool_calls, role "tool" results).
+Stop reasons are normalized. A max_tokens stop drops incomplete tool calls so the
+transcript never holds an unanswerable call. Malformed tool arguments reach the
+agent loop as data (`__invalid_arguments__`) instead of failing the call. Calls to
+tools that were not offered are invalid turns. The adapter subprocess serves
+`model.turn` with official-endpoint enforcement for native providers. The key
+stays in the adapter env and never appears in responses.
+
+Contract tightened: tool names follow the provider rule `^[A-Za-z0-9_-]{1,64}$`
+(no dots) in Rust, Python and the schema. New invalid fixture
+turn_request_dotted_tool_name.
+
+Split: SSE streaming with an idle timeout moves to CC-03b. Non-streaming calls
+keep the 600 s per-call ceiling for now. Reasoning items from OpenAI reasoning
+models are not replayed between turns (store=false); revisit in CC-03b.
+
+Tests: intelligence/tests/test_turns.py (10), two serve_provider tests in
+test_broker_stdio.py. Gate: ruff, mypy, pytest 182 passed; harness-core contract
+tests pass. No network or paid calls.

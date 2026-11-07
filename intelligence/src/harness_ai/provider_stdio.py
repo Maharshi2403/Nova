@@ -7,6 +7,7 @@ import os
 import sys
 from typing import Any, BinaryIO, cast
 
+from harness_ai.agent_types import ProviderTurnRequest
 from harness_ai.assignment import ToolResponse, _envelope
 from harness_ai.broker_stdio import call_tool
 from harness_ai.framing import read_frame, write_frame
@@ -20,8 +21,10 @@ from harness_ai.providers.base import (
     TransientProviderError,
     Usage,
 )
-from harness_ai.providers.multi import JSONProvider, Kind
+from harness_ai.providers.http_json import validate_base
+from harness_ai.providers.multi import ANTHROPIC_API_VERSION, JSONProvider, Kind
 from harness_ai.providers.openai import OpenAIProvider
+from harness_ai.providers.turns import Dialect, provider_turn
 
 
 class BrokerProvider:
@@ -82,6 +85,30 @@ async def _plan_goal(
     }
 
 
+async def _turn(kind: str, name: str, key: str, base: str, enabled: bool, request: Any) -> Any:
+    """One native tool-use turn. Rust has validated the transcript and granted the spend."""
+    if not enabled or not key.strip() or kind not in ("openai", "anthropic", "compatible"):
+        raise PermanentProviderError("provider disabled, unsupported or missing credentials")
+    base = validate_base(base)
+    official = {"openai": "https://api.openai.com/v1", "anthropic": "https://api.anthropic.com/v1"}
+    if kind in official and base != official[kind]:
+        raise PermanentProviderError("native providers use their official endpoint")
+    headers = (
+        {"x-api-key": key, "anthropic-version": ANTHROPIC_API_VERSION}
+        if kind == "anthropic"
+        else {"Authorization": f"Bearer {key}"}
+    )
+    turn = ProviderTurnRequest.model_validate(request.payload["arguments"])
+    return await provider_turn(
+        cast(Dialect, kind),
+        turn,
+        base_url=base,
+        headers=headers,
+        provider=name,
+        cache=os.environ.get("NOVA_PROVIDER_CACHE_ENABLED") == "1",
+    )
+
+
 def _detail(exc: BaseException) -> str:
     # Provider errors carry fixed messages plus at most a sanitized provider error code.
     if isinstance(exc, TimeoutError):
@@ -98,7 +125,8 @@ def serve_provider(stdin: BinaryIO, stdout: BinaryIO) -> int:
     if (
         request is None
         or request.kind != "tool_request"
-        or request.payload.get("tool") not in ("model.complete", "models.list", "plan.goal")
+        or request.payload.get("tool")
+        not in ("model.complete", "model.turn", "models.list", "plan.goal")
     ):
         return 2
     try:
@@ -115,6 +143,9 @@ def serve_provider(stdin: BinaryIO, stdout: BinaryIO) -> int:
                 kind=cast(Kind, kind), enabled=enabled, api_key=key, base_url=base
             )
             response = ToolResponse(ok=True, result=asyncio.run(catalog.discover()))
+        elif request.payload["tool"] == "model.turn":
+            result = asyncio.run(_turn(kind, name, key, base, enabled, request))
+            response = ToolResponse(ok=True, result=result.model_dump(mode="json"))
         elif request.payload["tool"] == "plan.goal":
             response = ToolResponse(
                 ok=True, result=asyncio.run(_plan_goal(kind, name, key, base, enabled, request))

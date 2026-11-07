@@ -1,0 +1,4 @@
+{"kind": "turn_request", "value": {
+  "model_id": "m", "expect_seq": 0, "append": [], "max_output_tokens": 10,
+  "timeout_seconds": 5, "retry_attempt": 1,
+  "tools": [{"name": "repo.read", "description": "x", "input_schema": {"type": "object"}}]}}
