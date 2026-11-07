@@ -1248,3 +1248,42 @@ Tests:
 Gate on macOS arm64, 2026-11-07: fmt, clippy -D warnings, cargo test workspace
 (319 passed), ruff, mypy, pytest (198 passed). Offline demos: 3 tasks, 100 tasks,
 fault, cancel all PASS. No paid calls, push or dependencies.
+
+## Handover v3 continuation — 2026-11-07
+
+User requested completion of Handover v3. Existing agent/cc was reviewed and
+fast-forwarded into main at 36a91a3. Review gate on macOS arm64: 319 Rust tests,
+198 Python tests, fmt, clippy, ruff lint/format, mypy, desktop build and offline
+demos (3, 100, fault, cancel) passed. No paid provider calls were authorized.
+
+Implementation order starts with CC-05 then CC-10, followed by the dependency
+graph in HANDOVER_V3_AGENT_LOOP.md. Larger tickets will use reviewable sub-tickets.
+CC-05 is split before implementation: a = read ledger/enforcement; b = exact-edit
+extensions and model-facing MultiEdit. Existing CC-01..04 are partial relative to
+the full handover: protocol negotiation, durable transcripts, streaming and
+parallel reads still need completion. They are not considered fully done.
+
+## CC-05a — read-before-edit ledger
+
+Per-agent-attempt evidence now records SHA-256, mtime and visible read ranges.
+Existing-file edits require a prior Read and unchanged bytes/mtime. All overwrites
+require complete read coverage, including small files. New files remain writable
+without Read. Numbered native Read output caps individual lines at 2000 characters;
+clipped lines never authorize a full overwrite. Unchanged native reads use a stub.
+Legacy content remains available for v1 consumers. Native Read no longer clips the
+broker's already-bounded result a second time after recording read coverage.
+
+Dependency: sha2 0.10.9 was already locked transitively; adding a direct dependency
+replaces the old non-cryptographic fingerprint with the handover's SHA-256 contract.
+Tests edit_requires_prior_read and edit_rejects_stale_file both failed before the
+implementation. Additional tests cover partial/full overwrite, per-agent isolation,
+unchanged reads and Unicode long-line truncation. The existing hardlink test now
+reads before overwriting; its external-inode protection assertion is unchanged.
+Validation on macOS arm64: cargo fmt --all; cargo clippy --locked --offline
+--workspace --all-targets -- -D warnings; cargo test --locked --offline --workspace
+(325 passed); from intelligence/: uv run --locked --offline ruff check .,
+ruff format --check ., mypy, pytest -q (198 passed);
+uv run --locked --offline --project intelligence python scripts/offline_demo.py
+--tasks 3 (PASS); git diff --check (PASS). Path traversal, symlink and hardlink
+protections remain covered. No paid calls. The CC-17 eval harness does not exist
+yet, so pre-change eval metrics are unavailable; establish that baseline in CC-17.

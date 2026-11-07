@@ -3,10 +3,9 @@
 //! Every result is bounded. Paths are resolved by [`PathPolicy`], and protected files
 //! (Git internals, key material, dotenv files) never appear in results.
 
-use std::collections::{BTreeSet, HashMap, hash_map::RandomState};
-use std::hash::BuildHasher;
+use std::collections::BTreeSet;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use globset::GlobBuilder;
 use harness_core::messages::{ToolRequest, ToolResponse};
@@ -15,6 +14,7 @@ use regex::RegexBuilder;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use super::ledger::ReadLedger;
 use super::paths::{PathPolicy, is_denied_relative};
 use crate::supervisor::ToolBroker;
 
@@ -53,14 +53,7 @@ struct SearchArgs {
 pub struct RepoReadBroker {
     policy: PathPolicy,
     allowed: BTreeSet<String>,
-    reads: HashMap<PathBuf, ReadCoverage>,
-    hashes: RandomState,
-}
-
-struct ReadCoverage {
-    fingerprint: u64,
-    lines: usize,
-    ranges: Vec<(usize, usize)>,
+    pub(super) ledger: ReadLedger,
 }
 
 fn fail(code: &str, detail: impl std::fmt::Display) -> ToolResponse {
@@ -115,15 +108,7 @@ impl RepoReadBroker {
         Ok(Self {
             policy: PathPolicy::new(worktree)?,
             allowed: allowed_tools.iter().cloned().collect(),
-            reads: HashMap::new(),
-            hashes: RandomState::new(),
-        })
-    }
-
-    pub(super) fn fully_read(&self, path: &Path, bytes: &[u8]) -> bool {
-        self.reads.get(path).is_some_and(|coverage| {
-            coverage.fingerprint == self.hashes.hash_one(bytes)
-                && coverage.ranges.first() == Some(&(0, coverage.lines))
+            ledger: ReadLedger::default(),
         })
     }
 
@@ -152,46 +137,51 @@ impl RepoReadBroker {
         let lines: Vec<&str> = text.lines().collect();
         let from = (start as usize - 1).min(lines.len());
         let to = (from + max_lines as usize).min(lines.len());
-        let mut content = lines[from..to].join("\n");
-        let byte_capped = clip(&mut content, MAX_OUTPUT_BYTES);
-        let truncated = file_truncated || to < lines.len() || byte_capped;
-        if !file_truncated
-            && !byte_capped
-            && std::str::from_utf8(&bytes).is_ok()
-            && (self.reads.len() < MAX_GLOB_RESULTS || self.reads.contains_key(&full))
-        {
-            let fingerprint = self.hashes.hash_one(&bytes);
-            let coverage = self.reads.entry(full).or_insert_with(|| ReadCoverage {
-                fingerprint,
-                lines: lines.len(),
-                ranges: Vec::new(),
-            });
-            if coverage.fingerprint != fingerprint {
-                *coverage = ReadCoverage {
-                    fingerprint,
-                    lines: lines.len(),
-                    ranges: Vec::new(),
-                };
+        let mut content = String::new();
+        let mut numbered = String::new();
+        let mut visible_to = from;
+        let mut output_to = from;
+        let mut line_clipped = false;
+        for (index, line) in lines.iter().enumerate().take(to).skip(from) {
+            let mut shown = line.chars().take(2000).collect::<String>();
+            let clipped = shown.len() < line.len();
+            if clipped {
+                shown.push_str("… [line truncated]");
             }
-            coverage.ranges.push((from, to));
-            coverage.ranges.sort_unstable();
-            let mut merged: Vec<(usize, usize)> = Vec::new();
-            for &(from, to) in &coverage.ranges {
-                if let Some(last) = merged.last_mut()
-                    && from <= last.1
-                {
-                    last.1 = last.1.max(to);
-                } else {
-                    merged.push((from, to));
-                }
+            let numbered_line = format!("{:>6}\t{shown}", index + 1);
+            if numbered.len() + numbered_line.len() + 1 > MAX_OUTPUT_BYTES {
+                break;
             }
-            coverage.ranges = merged;
+            if index > from {
+                content.push('\n');
+                numbered.push('\n');
+            }
+            content.push_str(&shown);
+            numbered.push_str(&numbered_line);
+            output_to = index + 1;
+            if !clipped && !line_clipped {
+                visible_to = index + 1;
+            }
+            line_clipped |= clipped;
+        }
+        let truncated = file_truncated || visible_to < lines.len() || line_clipped;
+        let unchanged = if !file_truncated && std::str::from_utf8(&bytes).is_ok() {
+            self.ledger
+                .record(&full, &bytes, lines.len(), (from, visible_to))
+        } else {
+            false
+        };
+        // Keep content for v1 consumers; native Read uses numbered_content.
+        if unchanged && !line_clipped {
+            numbered = "Unchanged since last read (same range).".into();
         }
 
         success(json!({
             "content": content,
+            "numbered_content": numbered,
+            "unchanged": unchanged,
             "start_line": start,
-            "end_line": if to > from { to } else { from },
+            "end_line": output_to,
             "truncated": truncated,
         }))
     }

@@ -51,6 +51,51 @@ fn err(r: &ToolResponse) -> &str {
 }
 
 #[tokio::test]
+async fn reread_unchanged_returns_stub() {
+    let mut f = fx();
+    let args = json!({"path":"src/main.py"});
+    assert!(call(&mut f.broker, "repo.read", args.clone()).await.ok);
+    let r = call(&mut f.broker, "repo.read", args.clone())
+        .await
+        .result
+        .unwrap();
+    assert_eq!(r["unchanged"], true);
+    assert!(
+        r["numbered_content"]
+            .as_str()
+            .unwrap()
+            .contains("Unchanged")
+    );
+    std::fs::write(f.wt.join("src/main.py"), "updated\n").unwrap();
+    let r = call(&mut f.broker, "repo.read", args).await.result.unwrap();
+    assert_eq!(r["unchanged"], false);
+    assert_eq!(r["numbered_content"], "     1\tupdated");
+}
+
+#[tokio::test]
+async fn read_output_has_line_numbers_and_long_line_truncation() {
+    let mut f = fx();
+    std::fs::write(
+        f.wt.join("src/main.py"),
+        format!("one\n{}\nthree\n", "界".repeat(2100)),
+    )
+    .unwrap();
+    let r = call(
+        &mut f.broker,
+        "repo.read",
+        json!({"path":"src/main.py", "start_line":2, "max_lines":1}),
+    )
+    .await
+    .result
+    .unwrap();
+    let text = r["numbered_content"].as_str().unwrap();
+    assert!(text.starts_with("     2\t"));
+    assert_eq!(text.matches('界').count(), 2000);
+    assert!(text.contains("[line truncated]"));
+    assert_eq!(r["truncated"], true);
+}
+
+#[tokio::test]
 async fn read_within_worktree() {
     let mut f = fx();
     let r = call(&mut f.broker, "repo.read", json!({"path": "src/main.py"})).await;

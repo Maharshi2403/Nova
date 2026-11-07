@@ -12,7 +12,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::paths::{PathError, PathPolicy};
-use super::read::{MAX_OUTPUT_BYTES, MAX_SCAN_BYTES, RepoReadBroker};
+use super::read::{MAX_SCAN_BYTES, RepoReadBroker};
 use crate::supervisor::ToolBroker;
 
 pub const MAX_WRITE_BYTES: usize = 1024 * 1024;
@@ -103,21 +103,18 @@ impl RepoWriteBroker {
         let new_text = match (&args.content, &args.old, &args.new) {
             (Some(content), None, None) => {
                 match std::fs::metadata(&full) {
-                    Ok(meta) if meta.len() > MAX_OUTPUT_BYTES as u64 => {
+                    Ok(_) => {
                         let current = match read_text(&full) {
                             Ok(text) => text,
-                            Err(_) => {
-                                return fail(
-                                    "rewrite_denied",
-                                    "use old/new edits or read whole file first",
-                                );
-                            }
+                            Err(r) => return r,
                         };
-                        if !self.read.fully_read(&full, current.as_bytes()) {
-                            return fail(
-                                "rewrite_denied",
-                                "use old/new edits or read whole file first",
-                            );
+                        if let Err(reason) = self.read.ledger.check(&full, current.as_bytes(), true)
+                        {
+                            return ToolResponse {
+                                ok: false,
+                                result: None,
+                                error: Some(reason.into()),
+                            };
                         }
                     }
                     Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
@@ -135,6 +132,13 @@ impl RepoWriteBroker {
                     Ok(t) => t,
                     Err(r) => return r,
                 };
+                if let Err(reason) = self.read.ledger.check(&full, current.as_bytes(), false) {
+                    return ToolResponse {
+                        ok: false,
+                        result: None,
+                        error: Some(reason.into()),
+                    };
+                }
                 match current.matches(old.as_str()).count() {
                     0 => return fail("no_match", "old text not found"),
                     1 => current.replacen(old.as_str(), new, 1),

@@ -51,8 +51,24 @@ async fn atomic_write_does_not_modify_external_hardlink() {
     let external = outer.path().join("outside.txt");
     std::fs::write(&external, "original").unwrap();
     std::fs::hard_link(&external, root.join("allowed.txt")).unwrap();
-    let mut broker =
-        RepoWriteBroker::new(&root, &["repo.patch".into()], &["allowed.txt".into()]).unwrap();
+    let mut broker = RepoWriteBroker::new(
+        &root,
+        &["repo.patch".into(), "repo.read".into()],
+        &["allowed.txt".into()],
+    )
+    .unwrap();
+    assert!(
+        broker
+            .handle(&ToolRequest {
+                tool: "repo.read".into(),
+                arguments: serde_json::json!({"path":"allowed.txt"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            })
+            .await
+            .ok
+    );
     assert!(
         broker
             .handle(&ToolRequest {

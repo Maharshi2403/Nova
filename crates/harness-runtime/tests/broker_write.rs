@@ -32,6 +32,93 @@ async fn patch(b: &mut RepoWriteBroker, args: Value) -> ToolResponse {
     .await
 }
 
+async fn read(b: &mut RepoWriteBroker, args: Value) -> ToolResponse {
+    b.handle(&ToolRequest {
+        tool: "repo.read".into(),
+        arguments: args.as_object().unwrap().clone(),
+    })
+    .await
+}
+
+#[tokio::test]
+async fn edit_requires_prior_read() {
+    let mut f = fx();
+    let r = patch(
+        &mut f.broker,
+        json!({"path":"src/app.py", "old":"x = 1\n", "new":"y\n"}),
+    )
+    .await;
+    assert!(err(&r).starts_with("not_read"));
+    assert!(read(&mut f.broker, json!({"path":"src/app.py"})).await.ok);
+    assert!(
+        patch(
+            &mut f.broker,
+            json!({"path":"src/app.py", "old":"x = 1\n", "new":"y\n"})
+        )
+        .await
+        .ok
+    );
+}
+
+#[tokio::test]
+async fn edit_rejects_stale_file() {
+    let mut f = fx();
+    let timestamp = std::fs::metadata(f.wt.join("src/app.py"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    assert!(read(&mut f.broker, json!({"path":"src/app.py"})).await.ok);
+    std::fs::write(f.wt.join("src/app.py"), "changed\n").unwrap();
+    // Hash comparison must catch a change even if mtime is restored.
+    std::fs::File::open(f.wt.join("src/app.py"))
+        .unwrap()
+        .set_modified(timestamp)
+        .unwrap();
+    let r = patch(
+        &mut f.broker,
+        json!({"path":"src/app.py", "old":"changed", "new":"lost"}),
+    )
+    .await;
+    assert!(err(&r).starts_with("stale"));
+    assert_eq!(
+        std::fs::read_to_string(f.wt.join("src/app.py")).unwrap(),
+        "changed\n"
+    );
+}
+
+#[tokio::test]
+async fn read_evidence_is_not_shared_between_agents() {
+    let mut f = fx();
+    assert!(read(&mut f.broker, json!({"path":"src/app.py"})).await.ok);
+    let mut other =
+        RepoWriteBroker::new(&f.wt, &["repo.patch".into()], &["src/**".into()]).unwrap();
+    let r = patch(
+        &mut other,
+        json!({"path":"src/app.py", "old":"x = 1\n", "new":"y\n"}),
+    )
+    .await;
+    assert!(err(&r).starts_with("not_read"));
+}
+
+#[tokio::test]
+async fn overwrite_requires_full_read() {
+    let mut f = fx();
+    let args = json!({"path":"src/app.py", "content":"replacement"});
+    assert!(err(&patch(&mut f.broker, args.clone()).await).starts_with("not_read"));
+    assert!(
+        read(&mut f.broker, json!({"path":"src/app.py", "max_lines":1}))
+            .await
+            .ok
+    );
+    assert!(err(&patch(&mut f.broker, args.clone()).await).starts_with("not_fully_read"));
+    assert!(
+        read(&mut f.broker, json!({"path":"src/app.py", "start_line":2}))
+            .await
+            .ok
+    );
+    assert!(patch(&mut f.broker, args).await.ok);
+}
+
 fn err(r: &ToolResponse) -> &str {
     assert!(!r.ok, "expected failure, got {r:?}");
     r.error.as_deref().unwrap()
@@ -40,6 +127,7 @@ fn err(r: &ToolResponse) -> &str {
 #[tokio::test]
 async fn write_allowed_path() {
     let mut f = fx();
+    assert!(read(&mut f.broker, json!({"path":"src/app.py"})).await.ok);
     let r = patch(
         &mut f.broker,
         json!({"path": "src/new/mod.py", "content": "y = 2\n"}),
@@ -170,6 +258,7 @@ async fn symlink_write_rejected() {
 #[tokio::test]
 async fn replacement_edge_cases_and_limits() {
     let mut f = fx();
+    assert!(read(&mut f.broker, json!({"path":"src/app.py"})).await.ok);
     let r = patch(
         &mut f.broker,
         json!({"path": "src/app.py", "old": "x = ", "new": "z = "}),
@@ -230,7 +319,7 @@ async fn large_file_blind_rewrite_denied() {
         json!({"path":"src/large.py", "content":"truncated"}),
     )
     .await;
-    assert!(err(&r).contains("use old/new edits or read whole file first"));
+    assert!(err(&r).starts_with("not_read"));
     assert_eq!(
         std::fs::read_to_string(f.wt.join("src/large.py")).unwrap(),
         content

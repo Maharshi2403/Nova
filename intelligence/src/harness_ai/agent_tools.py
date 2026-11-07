@@ -107,7 +107,7 @@ SPECS: dict[str, tuple[str, type[_Input], str]] = {
         "repo.patch",
         WriteInput,
         "Create a new file, or replace an existing file's entire content. For existing "
-        "files prefer Edit. Overwriting a large existing file is refused unless you read it "
+        "files prefer Edit. Overwriting any existing file is refused unless you read it "
         "completely first. Only files in the task scope can be written. Do not create "
         "documentation files unless the task asks for them.",
     ),
@@ -234,11 +234,14 @@ async def _dispatch(name: str, args: Any, tool: Tool, state: ToolState) -> ToolO
         content = str(response.result.get("content", ""))
         if not content:
             return ToolOutcome(f"{path} is empty (or the offset is past the end of the file).")
-        text = _numbered(content, int(response.result.get("start_line", 1)))
+        text = str(
+            response.result.get("numbered_content")
+            or _numbered(content, int(response.result.get("start_line", 1)))
+        )
         if response.result.get("truncated"):
             end = response.result.get("end_line")
             text += f"\n[output truncated at line {end}; Read again with offset to continue]"
-        return ToolOutcome(_clip(text))
+        return ToolOutcome(text)
     if isinstance(args, (EditInput, WriteInput)):
         path = _relative(state, args.file_path)
         if isinstance(args, EditInput):
