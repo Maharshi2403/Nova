@@ -159,3 +159,25 @@ def test_cancellation_closes_inflight_request() -> None:
             await asyncio.wait_for(closed.wait(), 2)
 
     asyncio.run(scenario())
+
+
+def test_max_output_tokens_incomplete_is_truncation_with_usage() -> None:
+    from harness_ai.providers.base import OutputTruncatedError
+
+    async def check(provider: OpenAIProvider, _requests: list[dict[str, Any]]) -> None:
+        with pytest.raises(OutputTruncatedError) as error:
+            await call(provider)
+        assert error.value.usage.output_tokens == 100
+
+    asyncio.run(
+        fixture(
+            200,
+            {
+                "status": "incomplete",
+                "incomplete_details": {"reason": "max_output_tokens"},
+                "output": [],
+                "usage": {"input_tokens": 9, "output_tokens": 100},
+            },
+            check,
+        )
+    )

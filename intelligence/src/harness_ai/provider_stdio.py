@@ -15,8 +15,10 @@ from harness_ai.orchestrator import PlanningError, plan_goal
 from harness_ai.providers.base import (
     Message,
     ModelResult,
+    OutputTruncatedError,
     PermanentProviderError,
     TransientProviderError,
+    Usage,
 )
 from harness_ai.providers.multi import JSONProvider, Kind
 from harness_ai.providers.openai import OpenAIProvider
@@ -54,6 +56,10 @@ class BrokerProvider:
             reason = (detail or category)[:200]
             if category == "transient_provider":
                 raise TransientProviderError(reason)
+            if category == "truncated_provider":
+                # Rust has already validated and charged the call; its exact usage is not
+                # forwarded, so the caller must assume the full output cap was spent.
+                raise OutputTruncatedError(Usage())
             raise PermanentProviderError(reason)
         return ModelResult.model_validate(response.result)
 
@@ -129,6 +135,17 @@ def serve_provider(stdin: BinaryIO, stdout: BinaryIO) -> int:
             response = ToolResponse(
                 ok=True, result=result.model_copy(update={"provider": name}).model_dump()
             )
+    except OutputTruncatedError as exc:
+        # Report the discarded call's spend so Rust can account it and the coder can recover.
+        response = ToolResponse(
+            ok=False,
+            result={
+                "usage": exc.usage.model_dump(mode="json"),
+                "provider": name,
+                "model_id": request.payload["arguments"].get("model_id"),
+            },
+            error=f"truncated_provider: {_detail(exc)}",
+        )
     except PlanningError as exc:
         response = ToolResponse(ok=False, error=f"permanent_provider: {str(exc)[:200]}")
     except (TransientProviderError, TimeoutError) as exc:

@@ -180,9 +180,10 @@ def to_proposal(
                     candidate_paths=[f.strip().removeprefix("./") for f in task.files],
                     acceptance=[Acceptance(kind="test", command=task.test_command)],
                     limits=TaskLimits(
-                        max_tool_calls=100,
-                        max_output_tokens=16_000,
-                        timeout_seconds=900,
+                        max_tool_calls=1000,
+                        # Spend is bounded by cost_cap_usd; do not starve long outputs.
+                        max_output_tokens=1_000_000,
+                        timeout_seconds=3600,
                         cost_cap_usd=task_cost_cap_usd,
                     ),
                 )

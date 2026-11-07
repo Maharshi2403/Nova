@@ -127,6 +127,16 @@ fn python() -> PathBuf {
 /// Disposable repo + store + approved plan where task `i` must create `files[i]` and pass
 /// `checks[i]`; each task depends on the previous one.
 async fn launch(port: u16, key_var: &str, files: &[&str], checks: &[&str]) -> Fixture {
+    launch_with(port, key_var, files, checks, |_| {}).await
+}
+
+async fn launch_with(
+    port: u16,
+    key_var: &str,
+    files: &[&str],
+    checks: &[&str],
+    adjust: impl Fn(&mut harness_core::domain::TaskLimits),
+) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path().join("repo");
     std::fs::create_dir(&repo).unwrap();
@@ -185,7 +195,8 @@ async fn launch(port: u16, key_var: &str, files: &[&str], checks: &[&str]) -> Fi
         "../../../tests/fixtures/plans/valid_plan.json"
     ))
     .unwrap();
-    let template = plan.tasks.remove(0);
+    let mut template = plan.tasks.remove(0);
+    adjust(&mut template.limits);
     plan.tasks = files
         .iter()
         .enumerate()
@@ -336,6 +347,65 @@ async fn invalid_model_output_is_reported_by_kind() {
         reason.contains("provider returned invalid or incomplete structured output"),
         "reason: {reason}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn truncated_model_output_is_charged_and_the_coder_recovers() {
+    // A whole large file in one response hits the output cap; the coder must keep going.
+    let truncated = (
+        200,
+        json!({
+            "choices":[{"finish_reason":"length","message":{"role":"assistant","content":"{\"action\":\"tool\""}}],
+            "usage":{"prompt_tokens":100,"completion_tokens":1234}
+        }),
+    );
+    let (port, requests) =
+        fake_provider(vec![truncated, patch("a.py", "VALUE = 1\n"), done()]).await;
+    let f = launch(
+        port,
+        "NOVA_FAKE_E2E_KEY_TRUNCATED",
+        &["a.py"],
+        &["import a"],
+    )
+    .await;
+    if let Err(t) = settle(&f).await {
+        panic!("blocked: {}", failure(&f, &t).await);
+    }
+    assert_eq!(*requests.lock().unwrap(), 3);
+    let usage = f.store.list_usage(&f.run, None).await.unwrap();
+    assert!(
+        usage.iter().any(|u| u.usage.output_tokens == Some(1234)),
+        "truncated call must be charged: {:?}",
+        usage
+            .iter()
+            .map(|u| u.usage.output_tokens)
+            .collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn grants_settle_to_measured_cost_so_large_reservations_do_not_starve_a_task() {
+    // Each grant reserves worst-case cost (about $0.02 here); two would exceed the cap.
+    // Measured calls cost $0.0002, so settled reservations leave room for every turn.
+    let (port, requests) = fake_provider(vec![
+        patch("a.py", "VALUE = 0\n"),
+        patch("a.py", "VALUE = 1\n"),
+        patch("a.py", "VALUE = 2\n"),
+        done(),
+    ])
+    .await;
+    let f = launch_with(
+        port,
+        "NOVA_FAKE_E2E_KEY_SETTLE",
+        &["a.py"],
+        &["import a"],
+        |limits| limits.cost_cap_usd = 0.03,
+    )
+    .await;
+    if let Err(t) = settle(&f).await {
+        panic!("blocked: {}", failure(&f, &t).await);
+    }
+    assert_eq!(*requests.lock().unwrap(), 4);
 }
 
 /// The whole loop the user sees: one goal -> main agent decomposes it -> human approves
@@ -544,4 +614,51 @@ async fn engine_seeds_exact_acceptance_commands_for_live_coder() {
     assert_eq!(response["ok"], true);
     assert_eq!(response["result"]["exit_code"], 0);
     assert_eq!(response["result"]["stdout"], "checked\n");
+}
+
+/// CC-00: task limits now allow 1000 tool calls and 1M output tokens, so the per-task
+/// cost cap must be what stops a coder that never finishes.
+#[tokio::test(flavor = "multi_thread")]
+async fn task_cost_cap_binds_before_token_limits() {
+    let expensive = |content: &str| {
+        (
+            200,
+            json!({
+                "choices":[{"finish_reason":"stop","message":{"role":"assistant","content":
+                    json!({"action":"tool","tool":"repo.patch","summary":"rewrite",
+                        "arguments_json":json!({"path":"a.py","content":content}).to_string()})
+                        .to_string()}}],
+                // 1k input + 1.5k output at $1/$2 per million = $0.004 per call.
+                "usage":{"prompt_tokens":1000,"completion_tokens":1500}
+            }),
+        )
+    };
+    let script: Vec<Reply> = (0..200).map(|i| expensive(&format!("V = {i}\n"))).collect();
+    let (port, requests) = fake_provider(script).await;
+    let f = launch_with(
+        port,
+        "NOVA_FAKE_E2E_KEY_COST_CAP",
+        &["a.py"],
+        &["import a"],
+        |limits| {
+            limits.max_tool_calls = 1000;
+            limits.max_output_tokens = 1_000_000;
+            limits.timeout_seconds = 3600;
+            limits.cost_cap_usd = 0.03;
+        },
+    )
+    .await;
+    let task = settle(&f)
+        .await
+        .expect_err("a coder that never finishes must block");
+    let calls = *requests.lock().unwrap();
+    assert!(
+        (1..=6).contains(&calls),
+        "cost cap should stop the coder after a few calls, saw {calls}"
+    );
+    let reason = failure(&f, &task).await;
+    assert!(
+        reason.contains("budget"),
+        "unexpected failure reason: {reason}"
+    );
 }

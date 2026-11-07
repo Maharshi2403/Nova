@@ -1,4 +1,10 @@
 //! Rust owns routing, per-call grants and credentials. Coder processes never get API keys.
+/// Largest prompt a coder may send per model call (~64k tokens). Bounded by the 1 MiB
+/// protocol frame, which carries the prompt JSON-escaped.
+pub const MAX_CONTEXT_BYTES: usize = 256 * 1024;
+/// Per model call, matching Claude Code's 10-minute API timeout; long responses need it.
+pub const MODEL_CALL_TIMEOUT_SECONDS: f64 = 600.0;
+
 use crate::worker::{Worker, WorkerSpec};
 use harness_core::{
     domain::{Task, UseCase},
@@ -56,7 +62,9 @@ pub struct LiveBroker {
     authorized_cost: f64,
     remaining_output: u64,
     calls: u32,
-    grant: Option<(u32, usize)>,
+    max_calls: u32,
+    /// Output cap, input byte bound and the worst-case cost reserved for the call.
+    grant: Option<(u32, usize, f64)>,
     python: PathBuf,
     api_key: String,
     profile: crate::provider_config::ProviderProfile,
@@ -85,6 +93,8 @@ impl LiveBroker {
             task_cap: task.spec.limits.cost_cap_usd,
             authorized_cost: 0.0,
             remaining_output: u64::from(task.spec.limits.max_output_tokens),
+            // Up to three retried attempts per model turn; the supervisor bounds turns.
+            max_calls: task.spec.limits.max_tool_calls.saturating_mul(3),
             calls: 0,
             grant: None,
             python,
@@ -112,7 +122,7 @@ impl LiveBroker {
             .context_window
             .saturating_sub(self.model.max_output_tokens)
             .saturating_sub(4096) as usize)
-            .clamp(1024, 32768)
+            .clamp(1024, MAX_CONTEXT_BYTES)
     }
     pub fn runtime_context(&self) -> serde_json::Value {
         serde_json::json!({"max_output_tokens": self.model.max_output_tokens, "context_byte_cap":self.context_cap(), "input_usd_per_million_tokens":self.model.input_usd_per_million_tokens, "cached_input_usd_per_million_tokens": self.model.cached_input_usd_per_million_tokens, "cache_write_usd_per_million_tokens": self.model.cache_write_usd_per_million_tokens, "output_usd_per_million_tokens":self.model.output_usd_per_million_tokens})
@@ -132,7 +142,7 @@ impl LiveBroker {
             return denied("invalid model grant");
         };
         if self.grant.is_some()
-            || self.calls >= 48
+            || self.calls >= self.max_calls
             || args.model_id != self.model.model_id
             || !(1..=3).contains(&args.retry_attempt)
             || args.max_output_tokens == 0
@@ -152,7 +162,7 @@ impl LiveBroker {
         }
         self.authorized_cost += cost;
         self.calls += 1;
-        self.grant = Some((args.max_output_tokens, args.input_byte_bound));
+        self.grant = Some((args.max_output_tokens, args.input_byte_bound, cost));
         ToolResponse {
             ok: true,
             result: Some(serde_json::json!({"authorized":true})),
@@ -160,7 +170,7 @@ impl LiveBroker {
         }
     }
     pub async fn complete(&mut self, request: &ToolRequest) -> (ToolResponse, Option<Usage>) {
-        let Some((output_cap, input_bound)) = self.grant.take() else {
+        let Some((output_cap, input_bound, reserved)) = self.grant.take() else {
             return (denied("no authorized model grant"), None);
         };
         let args = &request.arguments;
@@ -172,13 +182,15 @@ impl LiveBroker {
             || args.get("max_output_tokens").and_then(|v| v.as_u64()) != Some(u64::from(output_cap))
             || input_size > input_bound
         {
+            self.authorized_cost -= reserved;
             return (denied("model request differs from its grant"), None);
         }
         let timeout = args
             .get("timeout_seconds")
             .and_then(|v| v.as_f64())
             .unwrap_or(0.0);
-        if !timeout.is_finite() || timeout <= 0.0 || timeout > 120.0 {
+        if !timeout.is_finite() || timeout <= 0.0 || timeout > MODEL_CALL_TIMEOUT_SECONDS {
+            self.authorized_cost -= reserved;
             return (denied("invalid provider timeout"), None);
         }
         let mut spec = WorkerSpec::python_worker(&self.python);
@@ -225,7 +237,14 @@ impl LiveBroker {
                 );
             }
         };
-        if !response.ok {
+        // A truncated call still spent tokens: validate and charge its measurements like a
+        // success, then forward the failure so the coder can retry with a smaller response.
+        let truncated = !response.ok
+            && response
+                .error
+                .as_deref()
+                .is_some_and(|e| e.starts_with("truncated_provider:"));
+        if !response.ok && !truncated {
             return (response, Some(unknown));
         }
         let Some(result) = response.result.as_ref() else {
@@ -262,6 +281,20 @@ impl LiveBroker {
             self.model
                 .estimate_cost(input, output, cached.unwrap_or(0), created.unwrap_or(0))
         });
+        // Settle the worst-case reservation to the measured cost so a few large grants do not
+        // exhaust the task; unknown cost keeps the full reservation.
+        if let Some(actual) = cost.filter(|c| c.is_finite() && *c >= 0.0) {
+            self.authorized_cost = (self.authorized_cost - reserved + actual).max(0.0);
+        }
+        let response = if truncated {
+            // Worker protocol: a failed response carries only its error.
+            ToolResponse {
+                result: None,
+                ..response
+            }
+        } else {
+            response
+        };
         (
             response,
             Some(Usage {

@@ -11,7 +11,7 @@
 | init | `--trust-local` | Explicit unsandboxed trusted-local authorization |
 | config | `nova config set python PATH` | Persist and audit the daemon's absolute worker interpreter |
 | budget | `nova budget set --run USD --daily USD` | Persist and audit positive live spend ceilings |
-| execute | `--test-commands FILE` | JSON array of exact accepted test argv arrays |
+| execute | `--test-commands JSON\|FILE` | JSON array of exact accepted test argv arrays, inline or in a file |
 | execute | `--concurrency 1..2` | Default two; daemon-wide execution capacity two |
 | execute | `--live [--run-cap USD] [--daily-cap USD]` | `--live` uses saved providers and prices; request caps may only lower saved ceilings |
 | daemon env | `OPENAI_API_KEY` | Only for explicitly opted-in provider calls |
@@ -36,10 +36,18 @@ No production model ID or price is assumed.
 ## Bounds
 
 Frames: 1 MiB; writes: 1 MiB; diagnostics: 64 KiB; default prompt cap: 64 KiB. Live
-coder prompts use up to 32 KiB plus bounded schema/framing, fitting the configured
-window. Acceptance is never silently truncated. Coder loops have at most 16 turns,
-at most three transient retries per turn and an assignment deadline. Rust also
-limits aggregate tool calls, output tokens and estimated cost. Provider responses:
-2 MiB. Event polling: 1000 rows, 25 seconds, 64 concurrent waiters.
+coder prompts use up to 256 KiB (about 64k tokens) plus bounded schema/framing, fitting
+the configured window, with up to 64 KiB of working memory. Acceptance is never
+silently truncated.
+
+Coder limits follow Claude Code's defaults: up to 32,000 output tokens per response
+(lower if the model's maximum is lower), a 600-second timeout per model call, and
+`repo.read` returning up to 2000 lines or 100 KiB (about 25k tokens) per call.
+Planned subtasks allow 1000 tool calls, 1,000,000 output tokens and one hour of wall
+clock, with at most three transient retries per turn. Spend is bounded by the subtask,
+run and daily caps; each subtask may use half the run cap so two can
+run at once, and every model-call reservation is settled to its measured cost.
+Provider responses: 2 MiB. Event polling: 1000 rows, 25 seconds, 64 concurrent
+waiters.
 
 Saved provider profiles and use-case routes are documented in [PROVIDERS.md](PROVIDERS.md).

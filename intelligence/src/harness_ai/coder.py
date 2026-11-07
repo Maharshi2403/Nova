@@ -20,9 +20,13 @@ from harness_ai.memory import WorkingMemory
 from harness_ai.plan import TaskProposal
 from harness_ai.providers.base import (
     ModelProvider,
+    OutputTruncatedError,
     PermanentProviderError,
     ProviderError,
     estimate_cost,
+)
+from harness_ai.providers.base import (
+    Usage as ProviderUsage,
 )
 from harness_ai.providers.retry import RetryingProvider
 
@@ -57,6 +61,22 @@ async def code_task(assignment: StartTask, provider: ModelProvider, tool: Tool, 
             await asyncio.sleep(2)
             emit("heartbeat", {})
 
+    def report_usage(usage: ProviderUsage, provider_name: str, model_id: str) -> None:
+        cost = estimate_cost(usage, runtime)
+        emit(
+            "usage",
+            Usage(
+                provider=provider_name,
+                model_id=model_id,
+                input_tokens=usage.input_tokens,
+                output_tokens=usage.output_tokens,
+                cached_input_tokens=usage.cached_input_tokens,
+                cost_usd=cost,
+                price_source="registry_estimate" if cost is not None else "unknown",
+            ).model_dump(),
+        )
+
+    runtime: dict[str, Any] = {}
     try:
         description = await call_tool(tool, "task.describe", {})
         if not description.ok or not isinstance(description.result, dict):
@@ -85,16 +105,24 @@ async def code_task(assignment: StartTask, provider: ModelProvider, tool: Tool, 
             "Rust independently re-verifies every acceptance command. "
             "Choose a tool action with tool name and JSON-encoded arguments, or completed/failed. "
             "Inspect relevant files before editing. Preserve exact acceptance and assigned scope. "
-            "Never request extra privilege. If approval is pending, return failed with its ID."
+            "Never request extra privilege. If approval is pending, return failed with its ID. "
+            "Write complete, high-quality content. If a response is ever cut off, split the "
+            "file: write a skeleton, then add sections with old/new replacements."
         )
-        remaining = min(assignment.max_output_tokens, int(runtime["max_output_tokens"]))
-        context_cap = min(32768, int(runtime["context_byte_cap"]))
+        truncations = 0
+        # Whole-task output budget. The model's per-response maximum limits each turn
+        # (below), not the task: capping the task by it would stop long tasks early.
+        remaining = assignment.max_output_tokens
+        # Keep budget for a smaller retry after a cut-off response, but never limit one
+        # response below what a large file needs (matches Rust MAX_RESPONSE_TOKENS).
+        turn_cap = min(32_000, max(2048, remaining // 4))
+        context_cap = int(runtime["context_byte_cap"])
         required_bytes = build_prompt("coder", required, byte_cap=context_cap).byte_size
         # History is serialized inside two JSON strings; reserve worst-case escaping.
         available = (context_cap - required_bytes - 1024) // 4
         if available < 1024:
             raise ValueError("context cannot fit bounded working memory")
-        memory = WorkingMemory(byte_cap=min(24 * 1024, available))
+        memory = WorkingMemory(byte_cap=min(64 * 1024, available))
         changed: list[str] = []
         schema = Action.model_json_schema()
         max_model_turns = assignment.max_model_turns or assignment.max_tool_calls
@@ -111,9 +139,9 @@ async def code_task(assignment: StartTask, provider: ModelProvider, tool: Tool, 
                     required,
                     previous_summary=memory.render(),
                     previous_summary_byte_cap=memory.byte_cap,
-                    byte_cap=min(32768, int(runtime["context_byte_cap"])),
+                    byte_cap=context_cap,
                 )
-                limit = min(remaining, int(runtime["max_output_tokens"]))
+                limit = min(remaining, int(runtime["max_output_tokens"]), turn_cap)
                 if limit <= 0:
                     raise PermanentProviderError("output budget exhausted")
 
@@ -135,27 +163,39 @@ async def code_task(assignment: StartTask, provider: ModelProvider, tool: Tool, 
                     return response.ok
 
                 retried = RetryingProvider(provider, authorize=authorize)
-                result = await retried.complete(
-                    messages=prompt.messages,
-                    schema=schema,
-                    model_id=assignment.model.model_id,
-                    max_output_tokens=limit,
-                    timeout_seconds=min(120, assignment.timeout_seconds),
-                )
+                try:
+                    result = await retried.complete(
+                        messages=prompt.messages,
+                        schema=schema,
+                        model_id=assignment.model.model_id,
+                        max_output_tokens=limit,
+                        timeout_seconds=min(600, assignment.timeout_seconds),
+                    )
+                except OutputTruncatedError as exc:
+                    # The response hit the output cap (typically a whole large file in one
+                    # repo.patch). Charge it, tell the model, and let it try smaller steps.
+                    # Truncation means the cap was reached, so unknown usage counts as `limit`.
+                    spent = exc.usage.model_copy(
+                        update={"output_tokens": exc.usage.output_tokens or limit}
+                    )
+                    report_usage(spent, assignment.model.provider, assignment.model.model_id)
+                    truncations += 1
+                    if truncations >= 2:
+                        raise
+                    remaining -= spent.output_tokens or limit
+                    memory.append(
+                        "truncated",
+                        "",
+                        {},
+                        {"ok": False, "error": "response exceeded output-token cap; discarded"},
+                        f"Previous response was cut off at {limit} output tokens and discarded. "
+                        "Use a much smaller action: write a short skeleton file, then add "
+                        "one section per repo.patch with old/new replacement.",
+                    )
+                    continue
+                truncations = 0
                 usage = result.usage
-                cost = estimate_cost(usage, runtime)
-                emit(
-                    "usage",
-                    Usage(
-                        provider=result.provider,
-                        model_id=result.model_id,
-                        input_tokens=usage.input_tokens,
-                        output_tokens=usage.output_tokens,
-                        cached_input_tokens=usage.cached_input_tokens,
-                        cost_usd=cost,
-                        price_source="registry_estimate" if cost is not None else "unknown",
-                    ).model_dump(),
-                )
+                report_usage(usage, result.provider, result.model_id)
                 action = Action.model_validate(result.structured_output)
                 if action.action == "completed":
                     emit(

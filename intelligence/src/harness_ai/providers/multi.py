@@ -14,7 +14,13 @@ from typing import Any, Literal
 import httpx
 from jsonschema import Draft202012Validator, ValidationError
 
-from harness_ai.providers.base import Message, ModelResult, PermanentProviderError, Usage
+from harness_ai.providers.base import (
+    Message,
+    ModelResult,
+    OutputTruncatedError,
+    PermanentProviderError,
+    Usage,
+)
 from harness_ai.providers.http_json import request_json, validate_base
 from harness_ai.providers.openai import strict_schema
 
@@ -183,9 +189,6 @@ class JSONProvider:
         try:
             raw = response.get("usage") or {}
             if self.kind == "anthropic":
-                if response.get("stop_reason") != "end_turn":
-                    raise ValueError
-                text = "".join(c["text"] for c in response["content"] if c.get("type") == "text")
                 original = raw.get("input_tokens")
                 cached = raw.get("cache_read_input_tokens") or 0
                 input_tokens = (
@@ -200,11 +203,13 @@ class JSONProvider:
                     cache_creation_input_tokens=raw.get("cache_creation_input_tokens") or 0,
                     source="provider",
                 )
-            else:
-                choice = response["choices"][0]
-                if choice.get("finish_reason") != "stop" or choice["message"].get("refusal"):
+                stop = response.get("stop_reason")
+                if stop == "max_tokens":
+                    raise OutputTruncatedError(usage)
+                if stop != "end_turn":
                     raise ValueError
-                text = choice["message"]["content"]
+                text = "".join(c["text"] for c in response["content"] if c.get("type") == "text")
+            else:
                 usage = Usage(
                     input_tokens=raw.get("prompt_tokens"),
                     output_tokens=raw.get("completion_tokens"),
@@ -213,6 +218,12 @@ class JSONProvider:
                     ),
                     source="provider",
                 )
+                choice = response["choices"][0]
+                if choice.get("finish_reason") == "length":
+                    raise OutputTruncatedError(usage)
+                if choice.get("finish_reason") != "stop" or choice["message"].get("refusal"):
+                    raise ValueError
+                text = choice["message"]["content"]
             output = json.loads(text)
             if not isinstance(output, dict) or (
                 usage.output_tokens is not None and usage.output_tokens > max_output_tokens

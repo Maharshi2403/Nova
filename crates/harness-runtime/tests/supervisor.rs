@@ -167,7 +167,7 @@ async fn heartbeat_flood_rejected() {
     let (_tx, rx) = watch::channel(false);
     let body = "for _ in range(1000):\n    write_frame(out, frame('heartbeat', {}))";
     let (r, w) = run(body, limits(), rx).await;
-    assert!(matches!(r, Err(SuperviseError::MessageFlood(50))), "{r:?}");
+    assert!(matches!(r, Err(SuperviseError::ProgressFlood)), "{r:?}");
     assert!(w.shutdown(T).await.killed_by_supervisor);
 }
 
@@ -237,7 +237,7 @@ async fn message_flood_bounded() {
     let (_tx, rx) = watch::channel(false);
     let body = "for _ in range(100000):\n    write_frame(out, frame('progress', {'message': 'x'}))";
     let (r, w) = run(body, limits(), rx).await;
-    assert!(matches!(r, Err(SuperviseError::MessageFlood(50))), "{r:?}");
+    assert!(matches!(r, Err(SuperviseError::ProgressFlood)), "{r:?}");
     assert!(w.shutdown(T).await.killed_by_supervisor);
 }
 
@@ -351,4 +351,42 @@ async fn output_budget_accumulates_across_usage_messages() {
         "{r:?}"
     );
     assert!(w.shutdown(T).await.killed_by_supervisor);
+}
+
+/// Heartbeats keep flowing while Rust waits on a slow model call; the pipe delivers them
+/// back to back afterwards. That is not a flood.
+#[tokio::test]
+async fn heartbeats_queued_during_a_slow_broker_call_are_not_a_flood() {
+    struct Slow;
+    impl ToolBroker for Slow {
+        async fn handle(&mut self, _: &ToolRequest) -> ToolResponse {
+            tokio::time::sleep(Duration::from_millis(2500)).await;
+            ToolResponse {
+                ok: true,
+                result: Some(json!({"content": ""})),
+                error: None,
+            }
+        }
+    }
+    let body = "write_frame(out, frame('tool_request', {'tool':'repo.read','arguments':{'path':'a'}}))\n\
+for _ in range(3):\n    time.sleep(0.6)\n    write_frame(out, frame('heartbeat', {}))\n\
+read_frame(sys.stdin.buffer)\n\
+write_frame(out, frame('completed', {'summary': 'ok', 'changed_paths': [], 'claimed_tests': []}))";
+    let mut worker = Worker::spawn(&scripted(body)).unwrap();
+    worker.handshake(T).await.unwrap();
+    let mut session = AssignmentSession::new("run-1", "task-1", 1, 3);
+    let (_tx, rx) = watch::channel(false);
+    let mut long_idle = limits();
+    long_idle.idle_timeout = Duration::from_secs(5);
+    let r = supervise(
+        &mut worker,
+        &mut session,
+        &start(),
+        long_idle,
+        &mut Slow,
+        rx,
+    )
+    .await;
+    assert!(matches!(r, Ok(Outcome::Completed(_))), "{r:?}");
+    worker.shutdown(Duration::from_millis(200)).await;
 }

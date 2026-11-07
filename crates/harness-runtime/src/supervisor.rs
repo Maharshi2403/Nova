@@ -34,6 +34,9 @@ pub enum Outcome {
     Failed(Failed),
 }
 
+/// Progress/heartbeat frames tolerated at once on top of the 2-per-second average.
+const PROGRESS_BURST: u64 = 8;
+
 #[derive(Debug, thiserror::Error)]
 pub enum SuperviseError {
     #[error("worker sent nothing for {0:?}")]
@@ -42,6 +45,8 @@ pub enum SuperviseError {
     DeadlineExceeded(Duration),
     #[error("worker sent more than {0} messages")]
     MessageFlood(u32),
+    #[error("worker sent progress or heartbeats faster than 2 per second")]
+    ProgressFlood,
     #[error("assignment budget exceeded: {0}")]
     BudgetExceeded(&'static str),
     #[error("assignment cancelled")]
@@ -132,7 +137,8 @@ async fn drive<B: ToolBroker>(
     let mut tool_calls = 0u32;
     let mut model_turns = 0u32;
     let max_model_turns = start.max_model_turns.unwrap_or(start.max_tool_calls);
-    let mut last_progress: Option<Instant> = None;
+    let started = Instant::now();
+    let mut beats = 0u64;
     let mut output_tokens = 0u64;
     let mut cost = 0.0f64;
     let assignment = session.start_task(start, now());
@@ -176,13 +182,13 @@ async fn drive<B: ToolBroker>(
         }
         match message {
             WorkerMessage::Progress(_) | WorkerMessage::Heartbeat => {
-                let current = Instant::now();
-                if last_progress
-                    .is_some_and(|last| current.duration_since(last) < Duration::from_millis(500))
-                {
-                    return Err(SuperviseError::MessageFlood(limits.max_messages));
+                // Heartbeats sent while a slow broker call runs queue in the pipe and arrive
+                // back to back, so bound the average rate rather than the gap between frames.
+                beats += 1;
+                let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                if beats > PROGRESS_BURST.saturating_add(elapsed / 500) {
+                    return Err(SuperviseError::ProgressFlood);
                 }
-                last_progress = Some(current);
                 continue;
             }
             WorkerMessage::Usage(usage) => {

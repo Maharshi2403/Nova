@@ -223,7 +223,7 @@ async fn patch_requires_tool_grant_and_reads_still_work() {
 #[tokio::test]
 async fn large_file_blind_rewrite_denied() {
     let mut f = fx();
-    let content = "0123456789abcdef\n".repeat(5000);
+    let content = "0123456789abcdef\n".repeat(10000);
     std::fs::write(f.wt.join("src/large.py"), &content).unwrap();
     let r = patch(
         &mut f.broker,
@@ -281,7 +281,7 @@ async fn new_file_content_allowed() {
 async fn partial_or_stale_reads_do_not_authorize_rewrite() {
     let mut f = fx();
     let path = f.wt.join("src/large.py");
-    std::fs::write(&path, "0123456789abcdef\n".repeat(5000)).unwrap();
+    std::fs::write(&path, "0123456789abcdef\n".repeat(10000)).unwrap();
     for start in [1, 4001] {
         assert!(
             f.broker
@@ -316,7 +316,7 @@ async fn partial_or_stale_reads_do_not_authorize_rewrite() {
             .await
             .ok
     );
-    std::fs::write(&path, "fedcba9876543210\n".repeat(5000)).unwrap();
+    std::fs::write(&path, "fedcba9876543210\n".repeat(10000)).unwrap();
     assert!(
         !patch(
             &mut f.broker,
@@ -330,7 +330,7 @@ async fn partial_or_stale_reads_do_not_authorize_rewrite() {
 #[tokio::test]
 async fn byte_clipped_read_does_not_authorize_rewrite() {
     let mut f = fx();
-    std::fs::write(f.wt.join("src/large.py"), "x".repeat(100000)).unwrap();
+    std::fs::write(f.wt.join("src/large.py"), "x".repeat(200000)).unwrap();
     let r = f
         .broker
         .handle(&ToolRequest {

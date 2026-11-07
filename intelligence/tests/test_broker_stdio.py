@@ -128,3 +128,77 @@ def test_cancel_frame_during_tool_exits_cleanly() -> None:
         if process.poll() is None:
             process.kill()
         process.communicate(timeout=3)
+
+
+def test_truncated_category_becomes_truncation_error() -> None:
+    from harness_ai.assignment import ToolResponse
+    from harness_ai.providers.base import OutputTruncatedError, PermanentProviderError
+
+    def tool(error: str) -> Any:
+        return lambda _name, _args: ToolResponse(ok=False, error=error)
+
+    request: dict[str, Any] = {
+        "messages": [],
+        "schema": {},
+        "model_id": "m",
+        "max_output_tokens": 10,
+        "timeout_seconds": 5,
+    }
+    with pytest.raises(OutputTruncatedError) as error:
+        asyncio.run(
+            BrokerProvider(tool("truncated_provider: provider output truncated")).complete(
+                **request
+            )
+        )
+    # Rust charged the call; the coder sees unknown usage and assumes the full cap.
+    assert error.value.usage.output_tokens is None
+    with pytest.raises(PermanentProviderError) as plain:
+        asyncio.run(BrokerProvider(tool("permanent_provider: other")).complete(**request))
+    assert not isinstance(plain.value, OutputTruncatedError)
+
+
+def test_provider_process_reports_truncation_usage(monkeypatch: pytest.MonkeyPatch) -> None:
+    from harness_ai import provider_stdio
+    from harness_ai.providers.base import OutputTruncatedError, Usage
+
+    class Truncating:
+        def __init__(self, **_: Any) -> None: ...
+
+        async def complete(self, **_: Any) -> Any:
+            raise OutputTruncatedError(Usage(input_tokens=4, output_tokens=10, source="provider"))
+
+    monkeypatch.setattr(provider_stdio, "JSONProvider", Truncating)
+    monkeypatch.setenv("NOVA_PROVIDER_KIND", "anthropic")
+    monkeypatch.setenv("NOVA_PROVIDER_NAME", "anthropic")
+    start = _start()
+    stdin = io.BytesIO()
+    write_frame(stdin, _envelope(start, "hello", {"supported_versions": ["1.0"]}))
+    write_frame(
+        stdin,
+        _envelope(
+            start,
+            "tool_request",
+            {
+                "tool": "model.complete",
+                "arguments": {
+                    "messages": [],
+                    "schema": {},
+                    "model_id": "m",
+                    "max_output_tokens": 10,
+                    "timeout_seconds": 5,
+                },
+            },
+        ),
+    )
+    stdin.seek(0)
+    stdout = io.BytesIO()
+    provider_stdio.serve_provider(cast(BinaryIO, stdin), cast(BinaryIO, stdout))
+    stdout.seek(0)
+    read_frame(stdout)  # handshake ack
+    response = read_frame(stdout)
+    assert response is not None
+    assert response.payload["ok"] is False
+    assert response.payload["error"].startswith("truncated_provider: ")
+    assert response.payload["result"]["usage"]["output_tokens"] == 10
+    assert response.payload["result"]["provider"] == "anthropic"
+    assert response.payload["result"]["model_id"] == "m"

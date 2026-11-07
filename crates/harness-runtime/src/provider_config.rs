@@ -483,7 +483,10 @@ impl ProviderSettings {
                         supported_tools: vec!["repo.patch".into(), "repo.read".into()],
                         structured_output: true,
                         context_window: m.context_window.unwrap(),
-                        max_output_tokens: m.max_output_tokens.unwrap().min(8192),
+                        max_output_tokens: m
+                            .max_output_tokens
+                            .unwrap()
+                            .min(crate::orchestrator::MAX_RESPONSE_TOKENS),
                         input_usd_per_million_tokens: m.input_usd_per_million_tokens.unwrap(),
                         output_usd_per_million_tokens: m.output_usd_per_million_tokens.unwrap(),
                         cached_input_usd_per_million_tokens: m.cached_input_usd_per_million_tokens,

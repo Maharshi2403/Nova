@@ -19,8 +19,9 @@ use super::paths::{PathPolicy, is_denied_relative};
 use crate::supervisor::ToolBroker;
 
 pub const MAX_SCAN_BYTES: u64 = 1024 * 1024;
-pub const MAX_OUTPUT_BYTES: usize = 64 * 1024;
-pub const DEFAULT_MAX_LINES: u32 = 200;
+/// About 25k tokens per read, matching Claude Code.
+pub const MAX_OUTPUT_BYTES: usize = 100 * 1024;
+pub const DEFAULT_MAX_LINES: u32 = 2000;
 pub const MAX_LINES: u32 = 2000;
 pub const MAX_GLOB_RESULTS: usize = 500;
 pub const MAX_SEARCH_RESULTS: u32 = 200;

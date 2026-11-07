@@ -20,6 +20,7 @@ from jsonschema import Draft202012Validator, ValidationError
 from harness_ai.providers.base import (
     Message,
     ModelResult,
+    OutputTruncatedError,
     PermanentProviderError,
     TransientProviderError,
     Usage,
@@ -141,8 +142,18 @@ class OpenAIProvider:
             raise TransientProviderError("provider transport failed or timed out") from None
         try:
             result = json.loads(data)
+            counts = result.get("usage") or {}
+            details = counts.get("input_tokens_details") or {}
+            usage = Usage(
+                input_tokens=counts.get("input_tokens"),
+                output_tokens=counts.get("output_tokens"),
+                cached_input_tokens=details.get("cached_tokens"),
+                source="provider",
+            )
             if result.get("status") != "completed":
                 reason = (result.get("incomplete_details") or {}).get("reason")
+                if reason == "max_output_tokens":
+                    raise OutputTruncatedError(usage)
                 raise PermanentProviderError(
                     "provider response incomplete"
                     + (f" {reason}" if isinstance(reason, str) and reason.isidentifier() else "")
@@ -158,14 +169,6 @@ class OpenAIProvider:
             if not isinstance(output, dict):
                 raise ValueError("expected object")
             Draft202012Validator(schema).validate(output)
-            counts = result.get("usage") or {}
-            details = counts.get("input_tokens_details") or {}
-            usage = Usage(
-                input_tokens=counts.get("input_tokens"),
-                output_tokens=counts.get("output_tokens"),
-                cached_input_tokens=details.get("cached_tokens"),
-                source="provider",
-            )
             if usage.output_tokens is not None and usage.output_tokens > max_output_tokens:
                 raise ValueError("output exceeded cap")
             return ModelResult(

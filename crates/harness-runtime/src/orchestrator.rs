@@ -23,10 +23,11 @@ pub const MAX_SUBTASKS: usize = 8;
 const MAX_LISTED_FILES: usize = 300;
 const MAX_FILE_LIST_BYTES: usize = 8 * 1024;
 const MAX_README_BYTES: usize = 6 * 1024;
-const PLANNER_TIMEOUT_SECONDS: u64 = 120;
+const PLANNER_TIMEOUT_SECONDS: u64 = 600;
 /// Planning prompt bound: role text, goal, rules, context snippets and schema.
 const PLANNER_INPUT_BYTES: u64 = 64 * 1024;
-const DEFAULT_TASK_CAP_USD: f64 = 0.5;
+/// Largest single model response; about 120 KB of text, enough for any one file write.
+pub const MAX_RESPONSE_TOKENS: u32 = 32_000;
 const RUNNER_NAMES: &[&str] = &[
     "python3",
     "python",
@@ -135,7 +136,7 @@ pub async fn plan_goal(
         .map_err(|e| e.to_string())?
         .clone();
     let run_cap = live.run_cap_microdollars as f64 / 1_000_000.0;
-    let max_output = model.max_output_tokens.min(8192);
+    let max_output = model.max_output_tokens.min(MAX_RESPONSE_TOKENS);
     let estimate = (PLANNER_INPUT_BYTES as f64 * model.input_usd_per_million_tokens
         + f64::from(max_output) * model.output_usd_per_million_tokens)
         / 1_000_000.0;
@@ -150,9 +151,9 @@ pub async fn plan_goal(
     let connection = connections
         .get(&model.provider)
         .ok_or("planning model provider is not connected")?;
-    let task_cap = DEFAULT_TASK_CAP_USD
-        .min(run_cap / MAX_SUBTASKS as f64)
-        .max(0.01);
+    // Two subtasks may run at once; each may use its share of the run cap. Live grants
+    // settle to measured cost, so this bounds spend without shrinking responses.
+    let task_cap = (run_cap / 2.0).max(0.01);
     let request = ToolRequest {
         tool: "plan.goal".into(),
         arguments: serde_json::json!({

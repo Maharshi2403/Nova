@@ -5,7 +5,11 @@ from typing import Any
 import httpx
 import pytest
 
-from harness_ai.providers.base import PermanentProviderError, TransientProviderError
+from harness_ai.providers.base import (
+    OutputTruncatedError,
+    PermanentProviderError,
+    TransientProviderError,
+)
 from harness_ai.providers.http_json import validate_base
 from harness_ai.providers.multi import JSONProvider, Kind
 
@@ -293,3 +297,32 @@ def test_anthropic_cache_creation_count_preserved() -> None:
     assert result.usage.input_tokens == 23
     assert result.usage.cache_creation_input_tokens == 11
     assert result.usage.cached_input_tokens == 5
+
+
+def test_anthropic_max_tokens_is_truncation_with_usage() -> None:
+    with pytest.raises(OutputTruncatedError) as error:
+        anthropic_result({"input_tokens": 7, "output_tokens": 100}, "max_tokens")
+    assert error.value.usage.output_tokens == 100
+    assert error.value.usage.input_tokens == 7
+
+
+@pytest.mark.parametrize("stop", ["tool_use", "refusal", "pause_turn"])
+def test_anthropic_other_stop_reasons_are_not_truncation(stop: str) -> None:
+    with pytest.raises(PermanentProviderError) as error:
+        anthropic_result({"input_tokens": 1, "output_tokens": 1}, stop)
+    assert not isinstance(error.value, OutputTruncatedError)
+
+
+def test_compatible_length_finish_is_truncation_with_usage() -> None:
+    def handle(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"finish_reason": "length", "message": {"content": '{"ok":'}}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 100},
+            },
+        )
+
+    with pytest.raises(OutputTruncatedError) as error:
+        complete(provider("compatible", handle))
+    assert error.value.usage.output_tokens == 100

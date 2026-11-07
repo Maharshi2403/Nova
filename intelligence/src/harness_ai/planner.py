@@ -9,7 +9,7 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from harness_ai.context import MAX_CONTEXT_BYTES, build_prompt
+from harness_ai.context import DEFAULT_CONTEXT_BYTES, build_prompt
 from harness_ai.plan import PlanProposal
 from harness_ai.providers.base import ModelProvider, ModelResult
 
@@ -30,7 +30,7 @@ async def propose_plan(
     model_id: str,
     max_output_tokens: int = 16_000,
     timeout_seconds: float = 120,
-    context_byte_cap: int = MAX_CONTEXT_BYTES,
+    context_byte_cap: int = DEFAULT_CONTEXT_BYTES,
 ) -> tuple[PlanProposal, ModelResult]:
     prompt = build_prompt(
         "planner", {"project_id": project_id, "idea": idea}, byte_cap=context_byte_cap

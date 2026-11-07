@@ -44,6 +44,18 @@ class PermanentProviderError(ProviderError):
     retryable = False
 
 
+class OutputTruncatedError(PermanentProviderError):
+    """The model hit max_output_tokens; the partial output is discarded.
+
+    Not retried as-is (the same request would truncate again), but callers can recover
+    by asking for a smaller response. `usage` records what the discarded call spent.
+    """
+
+    def __init__(self, usage: Usage) -> None:
+        super().__init__("provider output truncated at max_output_tokens")
+        self.usage = usage
+
+
 class ModelProvider(Protocol):
     async def complete(
         self,

@@ -14,7 +14,10 @@ from typing import Any, Literal
 from harness_ai.plan import TaskProposal
 from harness_ai.providers.base import Message
 
-MAX_CONTEXT_BYTES = 64 * 1024
+# Default prompt size; live coders may use up to the Rust-granted ceiling below.
+DEFAULT_CONTEXT_BYTES = 64 * 1024
+# Matches Rust live::MAX_CONTEXT_BYTES.
+MAX_CONTEXT_BYTES = 256 * 1024
 ROLE_PREFIXES = {
     "planner": (
         "You are the planning supervisor of a coding harness. Return only JSON matching "
@@ -73,7 +76,7 @@ def build_prompt(
     *,
     snippets: list[dict[str, Any]] | None = None,
     previous_summary: str = "",
-    byte_cap: int = MAX_CONTEXT_BYTES,
+    byte_cap: int = DEFAULT_CONTEXT_BYTES,
     previous_summary_byte_cap: int = 2048,
 ) -> Prompt:
     """Keep mandatory fields intact; greedily fit bounded snippets and a short handoff.

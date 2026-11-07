@@ -1126,3 +1126,28 @@ Final validation on macOS arm64, 2026-11-07:
 - Python gate: ruff lint/format, mypy, pytest — PASS, 139 tests, 39 typed files.
 - Build and isolated offline demos: tasks 3 and 100, fault and cancel — all PASS.
 - `git diff --check` — PASS. No paid calls, push, tags or dependencies added.
+
+## CC-00 — Land pending truncation-recovery and operations work
+
+Landed the uncommitted working tree as two commits. Runtime/intelligence:
+output-truncation recovery (truncated calls are charged and the coder retries with
+smaller edits), 256 KiB coder context, 600 s model-call timeout, 2000-line reads,
+larger planned-subtask limits with grants settled to measured cost, and an
+average-rate heartbeat bound. Operations: carried approvals across resumed attempts,
+settlement of stranded reservations at startup, project archive/removal (migration
+0012), stale-service restart and inline `--test-commands` JSON.
+
+Bug found and fixed while adding the CC-00 regression: the coder capped the whole
+task's output budget at the model's per-response maximum, so long tasks stopped
+after about two large turns regardless of task limits. Each turn is now limited by
+the per-response maximum and the task by its own budget.
+
+Tests added: task_cost_cap_binds_before_token_limits (Rust live e2e, scripted
+loopback provider; the cost cap stops a never-finishing coder within six calls
+despite 1000-call/1M-token limits) and
+test_task_output_budget_is_not_capped_by_per_response_maximum (Python; failed on
+the old line, 1 failed/15 passed, then 16 passed).
+
+Validation on macOS arm64, 2026-11-07: cargo fmt --check, clippy -D warnings and the
+full cargo test workspace PASS; ruff lint/format, mypy and pytest PASS (155 tests).
+No paid calls, push, tags or dependencies.

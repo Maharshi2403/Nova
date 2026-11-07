@@ -60,7 +60,7 @@ def test_no_truncation_when_context_fits() -> None:
     assert json.loads(a.data)["previous_summary"] == "done"
 
 
-@pytest.mark.parametrize("cap", [0, -1, 65_537])
+@pytest.mark.parametrize("cap", [0, -1, 262_145])
 def test_invalid_cap_rejected(cap: int) -> None:
     with pytest.raises(ContextLimitError):
         build_prompt("coder", {}, byte_cap=cap)
