@@ -974,7 +974,13 @@ async fn submit_goal(
                     )
                     .await
                 {
-                    Ok(_) => Ok(planned),
+                    Ok(_) => {
+                        // CC-15b: keep the planning conversation for continuation/synthesis.
+                        let _ =
+                            harness_runtime::planner::persist_planning(&store, &run_id, &planned)
+                                .await;
+                        Ok(planned)
+                    }
                     Err(error) => Err(format!("main agent plan rejected: {error}")),
                 },
                 Err(reason) => Err(reason),

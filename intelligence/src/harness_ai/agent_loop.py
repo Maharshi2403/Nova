@@ -238,8 +238,15 @@ async def _converse(assignment: StartTask, tool: Tool, emit: Emit) -> Completed 
     remaining_output = assignment.max_output_tokens
     max_turns = assignment.max_model_turns or assignment.max_tool_calls
 
+    if runtime.get("continued_from_plan") is True:
+        # CC-15b: this conversation already holds the approved plan.
+        first_message = (
+            "The user approved your plan. You are now implementing it in an isolated task "
+            f"worktree at {root} with write tools; earlier paths map to the same "
+            "repository-relative paths here. Re-read files before editing them.\n\n" + first_message
+        )
     pending: list[ContentBlock] = [TextBlock(text=first_message)]
-    seq = 0
+    seq = int(runtime.get("transcript_seq") or 0)
     truncations = 0
     verify_nudges = 0
     last_failure: tuple[str, str] | None = None
@@ -259,7 +266,7 @@ async def _converse(assignment: StartTask, tool: Tool, emit: Emit) -> Completed 
         limit = min(per_response, remaining_output)
         if limit <= 0:
             return Failed(reason="output token budget exhausted", retryable=True)
-        if needs_compaction and seq > 0:
+        if needs_compaction and turn_index > 0:
             seq = await _compact(tool, seq, emit)
             needs_compaction = False
         try:
@@ -268,13 +275,13 @@ async def _converse(assignment: StartTask, tool: Tool, emit: Emit) -> Completed 
                 assignment,
                 seq=seq,
                 append=[AgentMessage(role="user", content=pending)],
-                first=seq == 0,
+                first=turn_index == 0,
                 system=system,
                 tools=tools,
                 max_output_tokens=limit,
             )
         except TurnError as exc:
-            if not (can_compact and seq > 0 and "compact the conversation" in exc.reason):
+            if not (can_compact and turn_index > 0 and "compact the conversation" in exc.reason):
                 raise
             # Rust refused an oversized transcript: compact once, then retry the turn.
             seq = await _compact(tool, seq, emit)

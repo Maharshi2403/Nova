@@ -187,11 +187,13 @@ pub fn facts(history: &[AgentMessage]) -> String {
     out
 }
 
-/// The single user message that replaces the compacted history.
-pub fn summary_message(task: &AgentMessage, summary: &str, facts: &str) -> AgentMessage {
-    let mut content: Vec<ContentBlock> = task
-        .content
+/// The single user message that replaces the compacted history. `anchors` are user
+/// messages kept verbatim (text only): the task message, and for a conversation
+/// continued from a plan, the coder's task message as well.
+pub fn summary_message(anchors: &[&AgentMessage], summary: &str, facts: &str) -> AgentMessage {
+    let mut content: Vec<ContentBlock> = anchors
         .iter()
+        .flat_map(|m| m.content.iter())
         .filter(|b| matches!(b, ContentBlock::Text { .. }))
         .cloned()
         .collect();

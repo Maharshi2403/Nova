@@ -110,6 +110,10 @@ impl Integrator {
     pub fn branch(&self) -> &str {
         &self.branch
     }
+    /// Integration worktree, where integrated work can be re-verified.
+    pub fn worktree(&self) -> &std::path::Path {
+        &self.worktree_path
+    }
     pub fn with_checks(&self, final_checks: Vec<Vec<String>>) -> Self {
         Self {
             repo_root: self.repo_root.clone(),

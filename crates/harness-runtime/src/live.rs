@@ -151,6 +151,8 @@ pub struct LiveBroker {
     route_events: Vec<RoutingDecision>,
     /// Subagent identity (CC-13): id suffix, type and parent agent id.
     identity: Option<(String, String, String)>,
+    /// Conversation this agent continues from (CC-15b): the approved plan's transcript.
+    seed: Option<Vec<AgentMessage>>,
 }
 impl LiveBroker {
     pub fn new(model: ModelDefinition, task: &Task, python: PathBuf, api_key: String) -> Self {
@@ -200,6 +202,7 @@ impl LiveBroker {
             routing: None,
             route_events: Vec::new(),
             identity: None,
+            seed: None,
         }
     }
     pub fn with_profile(mut self, profile: crate::provider_config::ProviderProfile) -> Self {
@@ -408,6 +411,16 @@ impl LiveBroker {
             self.calls = snapshot.calls;
             self.authorized_cost = snapshot.reserved_usd;
             self.remaining_output = self.total_output_cap.saturating_sub(snapshot.output_tokens);
+            if self.transcript.is_empty()
+                && let Some(seed) = &self.seed
+            {
+                store.append_blocks(&id, 0, seed).await?;
+                self.transcript = seed.clone();
+            }
+        } else if self.transcript.is_empty()
+            && let Some(seed) = &self.seed
+        {
+            self.transcript = seed.clone();
         }
         self.transcript_loaded = true;
         Ok(())
@@ -437,7 +450,7 @@ impl LiveBroker {
             .clamp(1024, MAX_CONTEXT_BYTES)
     }
     pub fn runtime_context(&self) -> serde_json::Value {
-        serde_json::json!({"max_output_tokens": self.model.max_output_tokens, "context_window": self.model.context_window, "context_byte_cap":self.context_cap(), "input_usd_per_million_tokens":self.model.input_usd_per_million_tokens, "cached_input_usd_per_million_tokens": self.model.cached_input_usd_per_million_tokens, "cache_write_usd_per_million_tokens": self.model.cache_write_usd_per_million_tokens, "output_usd_per_million_tokens":self.model.output_usd_per_million_tokens})
+        serde_json::json!({"transcript_seq": self.seed.as_ref().map_or(0, Vec::len), "continued_from_plan": self.seed.is_some(), "max_output_tokens": self.model.max_output_tokens, "context_window": self.model.context_window, "context_byte_cap":self.context_cap(), "input_usd_per_million_tokens":self.model.input_usd_per_million_tokens, "cached_input_usd_per_million_tokens": self.model.cached_input_usd_per_million_tokens, "cache_write_usd_per_million_tokens": self.model.cache_write_usd_per_million_tokens, "output_usd_per_million_tokens":self.model.output_usd_per_million_tokens})
     }
     pub fn authorize(&mut self, request: &ToolRequest) -> ToolResponse {
         #[derive(Deserialize)]
@@ -626,6 +639,23 @@ impl LiveBroker {
                 .push(("NOVA_PROVIDER_CACHE_ENABLED".into(), "1".into()));
         }
         spec
+    }
+
+    /// Continue an existing conversation (CC-15b). The seed must be a valid transcript
+    /// ending with an assistant message; the worker starts at `seq = seed.len()`.
+    pub fn with_seed(mut self, seed: Vec<AgentMessage>) -> Self {
+        if !seed.is_empty()
+            && seed.last().map(|m| m.role) == Some(Role::Assistant)
+            && validate_transcript(&seed).is_ok()
+        {
+            self.seed = Some(seed);
+        }
+        self
+    }
+
+    /// The offered tool list, once the first turn pinned it.
+    pub fn tool_specs(&self) -> Option<Vec<ToolSpec>> {
+        self.tools.clone()
     }
 
     /// The pinned system prompt, once the first turn set it.
@@ -1159,7 +1189,16 @@ impl LiveBroker {
         if summary.trim().is_empty() {
             return (denied("compaction produced an empty summary"), Some(usage));
         }
-        let replacement = compaction::summary_message(&self.transcript[0], &summary, &facts);
+        let mut anchors = vec![&self.transcript[0]];
+        // A conversation continued from a plan keeps the coder's task message too.
+        if let Some(seed) = &self.seed
+            && seed.len() < split
+            && self.transcript.get(..seed.len()) == Some(seed.as_slice())
+            && self.transcript[seed.len()].role == Role::User
+        {
+            anchors.push(&self.transcript[seed.len()]);
+        }
+        let replacement = compaction::summary_message(&anchors, &summary, &facts);
         let keep_last = self.transcript.len() - split;
         let mut compacted = vec![replacement.clone()];
         compacted.extend_from_slice(&self.transcript[split..]);

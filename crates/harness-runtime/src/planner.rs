@@ -55,8 +55,9 @@ pub fn planner_tools() -> Vec<String> {
 pub struct PlanSubmission {
     pub plan: PlanProposal,
     pub markdown: String,
-    /// The planner's system prompt and transcript (for single-stream continuation).
+    /// The planner's prefix and transcript (for single-stream continuation and synthesis).
     pub system: String,
+    pub tools: Vec<harness_core::agent::ToolSpec>,
     pub transcript: Vec<AgentMessage>,
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
@@ -247,7 +248,7 @@ impl ToolBroker for PlannerBroker {
 }
 
 /// A synthetic task giving the planner's LiveBroker its identity and limits.
-fn planning_task(run: &str, goal: &str, cap: f64) -> Result<Task, String> {
+pub(crate) fn planning_task(run: &str, goal: &str, cap: f64) -> Result<Task, String> {
     let spec = TaskSpec {
         use_case: UseCase::Planning,
         id: TaskId::new("main-agent").map_err(|e| e.to_string())?,
@@ -356,9 +357,254 @@ pub async fn run_planner(
         plan,
         markdown,
         system: broker.live.system_prompt().unwrap_or_default(),
+        tools: broker.live.tool_specs().unwrap_or_default(),
         transcript: broker.live.transcript().to_vec(),
         input_tokens: broker.usage.0,
         output_tokens: broker.usage.1,
         cost_usd: broker.usage.2,
     })
+}
+
+/// Run event holding the planning conversation (CC-15b).
+pub const PLANNING_TRANSCRIPT_EVENT: &str = "planning.transcript";
+
+/// Persist the planning conversation so execution can continue it (single-stream) and
+/// the main agent can synthesise fan-out results. Content was redacted on entry.
+pub async fn persist_planning(
+    store: &harness_store::Store,
+    run: &RunId,
+    planned: &crate::orchestrator::PlannedGoal,
+) -> Result<(), String> {
+    store
+        .record_run_event(
+            run,
+            PLANNING_TRANSCRIPT_EVENT,
+            &json!({
+                "system": planned.system,
+                "tools": planned.tools,
+                "messages": planned.transcript,
+                "model": planned.model,
+            }),
+        )
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// The stored planning conversation, if any: (system, tools, messages, model id).
+pub async fn load_planning(
+    store: &harness_store::Store,
+    run: &RunId,
+) -> Option<(
+    String,
+    Vec<harness_core::agent::ToolSpec>,
+    Vec<AgentMessage>,
+    String,
+)> {
+    let (kind, payload) = store
+        .latest_run_event(run, PLANNING_TRANSCRIPT_EVENT)
+        .await
+        .ok()??;
+    if kind != PLANNING_TRANSCRIPT_EVENT {
+        return None;
+    }
+    Some((
+        payload["system"].as_str()?.to_owned(),
+        serde_json::from_value(payload["tools"].clone()).ok()?,
+        serde_json::from_value(payload["messages"].clone()).ok()?,
+        payload["model"].as_str().unwrap_or("").to_owned(),
+    ))
+}
+
+/// The planning transcript as a continuation seed: the final assistant turn's tool calls
+/// (ExitPlanMode and anything beside it) become text, so the seed ends cleanly and
+/// needs no tool results.
+pub fn continuation_seed(messages: &[AgentMessage]) -> Option<Vec<AgentMessage>> {
+    use harness_core::agent::{ContentBlock, Role};
+    let mut seed = messages.to_vec();
+    let last = seed.last_mut()?;
+    if last.role != Role::Assistant {
+        return None;
+    }
+    last.content = last
+        .content
+        .iter()
+        .map(|block| match block {
+            ContentBlock::ToolUse { name, input, .. } if name == "ExitPlanMode" => {
+                ContentBlock::Text {
+                    text: format!(
+                        "I submitted this plan for approval with ExitPlanMode:\n\n{}",
+                        input.get("plan").and_then(Value::as_str).unwrap_or("")
+                    ),
+                }
+            }
+            ContentBlock::ToolUse { name, .. } => ContentBlock::Text {
+                text: format!("[{name} call not run: planning ended]"),
+            },
+            other => other.clone(),
+        })
+        .collect();
+    harness_core::agent::validate_transcript(&seed).ok()?;
+    Some(seed)
+}
+
+/// After a fan-out run completes (CC-15b): re-run every task's checks on the
+/// integration branch, then give the main agent one tool-free turn, continuing its
+/// planning conversation, with a summary per task. Records `run.final_checks` and
+/// `run.synthesis`. Best effort: failures are recorded, never fatal to the run.
+pub async fn synthesize(
+    store: &harness_store::Store,
+    run: &RunId,
+    integration: &std::path::Path,
+    live: &crate::live::LiveConfig,
+    connections: &crate::provider_config::Connections,
+    python: PathBuf,
+) -> Result<(), String> {
+    use harness_core::agent::{AgentMessage, ContentBlock, Role};
+    use harness_store::{
+        git_artifacts::GitArtifactRepository, repository::Repository,
+        verification::VerificationRepository,
+    };
+    let tasks = store.list_tasks(run).await.map_err(|e| e.to_string())?;
+    if tasks.len() < 2 {
+        return Ok(()); // Single-stream work already finished in the main transcript.
+    }
+    let Some((system, tools, messages, model_id)) = load_planning(store, run).await else {
+        return Ok(());
+    };
+    let mut checks = Vec::new();
+    let mut summary = String::from(
+        "All subtasks of your approved plan have finished and were integrated. Results:\n",
+    );
+    for task in &tasks {
+        let commit = store.get_task_commit(run, task.id()).await.ok().flatten();
+        let results = store
+            .list_test_results(run, task.id())
+            .await
+            .unwrap_or_default();
+        let last = results.last().map(|r| r.exit_code);
+        summary.push_str(&format!(
+            "\n## {} ({:?})\n- {}\n- changed: {}\n- last verified check exit code: {}\n",
+            task.id(),
+            task.state,
+            task.spec.title,
+            commit
+                .as_ref()
+                .map(|c| c.diff_paths.join(", "))
+                .unwrap_or_else(|| "(no commit)".into()),
+            last.flatten().map_or("none".into(), |c| c.to_string()),
+        ));
+        for acceptance in &task.spec.acceptance {
+            if let Acceptance::Test { command } = acceptance {
+                let output =
+                    run_command(integration, command, Duration::from_secs(600), 8192).await;
+                let (code, tail) = match output {
+                    Ok(o) => (o.exit_code, format!("{}{}", o.stdout, o.stderr)),
+                    Err(e) => (None, e.to_string()),
+                };
+                checks.push(json!({
+                    "task": task.id().as_str(),
+                    "argv": command,
+                    "exit_code": code,
+                    "output_tail": crate::feedback::tail(&tail, 2048),
+                }));
+            }
+        }
+    }
+    let passed = checks.iter().all(|c| c["exit_code"] == 0);
+    summary.push_str(&format!(
+        "\nFinal verification on the integrated branch: {}.\n{}",
+        if passed {
+            "every check passed"
+        } else {
+            "SOME CHECKS FAILED"
+        },
+        checks
+            .iter()
+            .map(|c| format!("- {} {} -> exit {}", c["task"], c["argv"], c["exit_code"]))
+            .collect::<Vec<_>>()
+            .join("\n")
+    ));
+    summary.push_str(
+        "\n\nWrite the final report for the user: what was built, how it was verified, and \
+         anything left to do. Reply with text only; do not call tools.",
+    );
+    store
+        .record_run_event(
+            run,
+            "run.final_checks",
+            &json!({"passed": passed, "checks": checks}),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    let Some(seed) = continuation_seed(&messages) else {
+        return Ok(());
+    };
+    let model = live
+        .registry
+        .model(&model_id)
+        .map_err(|e| e.to_string())?
+        .clone();
+    let connection = connections
+        .get(&model.provider)
+        .ok_or("planning model provider is not connected")?;
+    let cap = (live.run_cap_microdollars as f64 / 1_000_000.0) / 10.0;
+    let task = planning_task(
+        run.as_str(),
+        "Summarise the completed plan for the user",
+        cap,
+    )?;
+    let mut broker = LiveBroker::new(model.clone(), &task, python, connection.key.clone())
+        .with_profile(connection.profile.clone())
+        .with_seed(seed.clone());
+    let append = vec![AgentMessage {
+        role: Role::User,
+        content: vec![ContentBlock::Text { text: summary }],
+    }];
+    let request = ToolRequest {
+        tool: "model.turn".into(),
+        arguments: json!({
+            "model_id": model.model_id,
+            "expect_seq": seed.len(),
+            "append": append,
+            "system": system,
+            "tools": tools,
+            "max_output_tokens": model.max_output_tokens.min(4000),
+            "timeout_seconds": 300.0,
+            "retry_attempt": 1,
+        })
+        .as_object()
+        .cloned()
+        .unwrap_or_default(),
+    };
+    let (response, usage) = broker.turn(&request).await;
+    let text = response
+        .result
+        .as_ref()
+        .and_then(|r| serde_json::from_value::<harness_core::agent::TurnResult>(r.clone()).ok())
+        .map(|t| {
+            t.content
+                .iter()
+                .filter_map(|b| match b {
+                    ContentBlock::Text { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default();
+    store
+        .record_run_event(
+            run,
+            "run.synthesis",
+            &json!({
+                "ok": response.ok && !text.trim().is_empty(),
+                "text": harness_core::redaction::redact_sensitive(&text),
+                "error": response.error,
+                "model": model.id,
+                "cost_usd": usage.and_then(|u| u.cost_usd),
+                "final_checks_passed": passed,
+            }),
+        )
+        .await
+        .map_err(|e| e.to_string())
 }

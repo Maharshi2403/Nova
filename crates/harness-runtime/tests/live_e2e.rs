@@ -645,6 +645,7 @@ async fn user_goal_is_decomposed_by_main_agent_and_completed_by_subagents() {
         ),
         bash(&argv(1)),
         done(),
+        claim("REPORT: greet() and shout() are built and verified."),
     ])
     .await;
 
@@ -674,6 +675,9 @@ async fn user_goal_is_decomposed_by_main_agent_and_completed_by_subagents() {
         "subagents routed by complexity"
     );
 
+    harness_runtime::planner::persist_planning(&store, &run.id, &planned)
+        .await
+        .unwrap();
     store.propose_plan(&run.id, &planned.plan).await.unwrap();
     store.approve_plan(&run.id, 1).await.unwrap();
     let commands: Vec<Vec<String>> = planned
@@ -709,10 +713,28 @@ async fn user_goal_is_decomposed_by_main_agent_and_completed_by_subagents() {
     if let Err(task) = settle(&f).await {
         panic!("{task} blocked: {}", failure(&f, &task).await);
     }
+    // CC-15b: after the fan-out, the main agent re-verifies and synthesises.
+    let synthesis = wait_for_run_event(&f, "run.synthesis").await;
+    assert_eq!(synthesis["ok"], true, "{synthesis}");
+    assert_eq!(
+        synthesis["text"],
+        "REPORT: greet() and shout() are built and verified."
+    );
+    assert_eq!(synthesis["final_checks_passed"], true);
+    let last = captured.lock().unwrap().last().unwrap().clone();
+    let view = last["messages"].to_string();
+    assert!(
+        view.contains("All subtasks of your approved plan") && view.contains("task-2-shout"),
+        "{view}"
+    );
+    assert!(
+        view.contains("I submitted this plan for approval"),
+        "continues the planning transcript"
+    );
     assert_eq!(
         *requests.lock().unwrap(),
-        8,
-        "2 planning turns + 2x3 subagent turns"
+        9,
+        "2 planning turns + 2x3 subagent turns + 1 synthesis"
     );
     let usage = f.store.list_usage(&f.run, None).await.unwrap();
     let models: std::collections::BTreeSet<_> =
@@ -1615,5 +1637,112 @@ async fn goal_starts_in_plan_mode_read_only_and_exit_plan_mode_creates_approval(
     assert_eq!(
         store.get_run(&run.id).await.unwrap().state,
         RunState::AwaitingApproval
+    );
+}
+
+async fn wait_for_run_event(f: &Fixture, kind: &str) -> Value {
+    for _ in 0..200 {
+        if let Some((found, payload)) = f.store.latest_run_event(&f.run, kind).await.unwrap()
+            && found == kind
+        {
+            return payload;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("no {kind} event");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn single_stream_plan_continues_same_transcript() {
+    let runner = harness_runtime::orchestrator::test_runners()
+        .into_iter()
+        .find(|r| r.ends_with("/python3"))
+        .expect("python3 test runner");
+    let test = vec![
+        runner.clone(),
+        "-c".into(),
+        "from greeting import greet; assert greet('Ada') == 'Hello, Ada!'".into(),
+    ];
+    let plan_task = json!({"key":"greet","title":"Greeting","instructions":"Create greeting.py with greet(name) returning 'Hello, {name}!'.",
+        "complexity":"low","risk":"low","files":["greeting.py"],"test_command":test});
+    let (port, _, captured) = fake_provider_captured(vec![
+        tool_call("Grep", json!({"pattern":"greet"})),
+        tool_call("ExitPlanMode", json!({"plan":"PLAN_MARKER: add greeting.py","summary":"One module.","tasks":[plan_task]})),
+        patch("greeting.py", "def greet(name):\n    return f'Hello, {name}!'\n"),
+        done(),
+    ])
+    .await;
+    let (dir, repo, store, project, run) = goal_fixture(port, "NOVA_FAKE_E2E_KEY_SINGLE").await;
+    let planned = harness_runtime::orchestrator::plan_goal(
+        dir.path(),
+        &project,
+        "Add a greeting helper",
+        run.id.as_str(),
+    )
+    .await
+    .unwrap();
+    harness_runtime::planner::persist_planning(&store, &run.id, &planned)
+        .await
+        .unwrap();
+    store.propose_plan(&run.id, &planned.plan).await.unwrap();
+    store.approve_plan(&run.id, 1).await.unwrap();
+    let live = harness_runtime::provider_config::ProviderStore::new(dir.path())
+        .load()
+        .unwrap()
+        .live_config()
+        .unwrap();
+    Engine::new(dir.path().join("execution"))
+        .launch_configured(
+            store.clone(),
+            run.id.clone(),
+            python(),
+            vec![test],
+            1,
+            LaunchMode {
+                live: Some(live),
+                committed_snapshot: false,
+            },
+        )
+        .await
+        .unwrap();
+    let f = Fixture {
+        _dir: dir,
+        store,
+        run: run.id,
+        repo,
+    };
+    if let Err(task) = settle(&f).await {
+        panic!("{task} blocked: {}", failure(&f, &task).await);
+    }
+    let requests = captured.lock().unwrap().clone();
+    assert_eq!(requests.len(), 4, "no synthesis for single-stream work");
+    let execution = requests[2]["messages"].as_array().unwrap();
+    let text = requests[2]["messages"].to_string();
+    // The coder's first request carries the whole planning conversation...
+    assert!(
+        text.contains("Add a greeting helper"),
+        "the planner's goal message"
+    );
+    assert!(
+        text.contains("\"name\":\"Grep\""),
+        "the planner's exploration"
+    );
+    assert!(
+        text.contains("I submitted this plan for approval with ExitPlanMode:\\n\\nPLAN_MARKER")
+    );
+    // ...then continues it with write tools and the approved task.
+    let last = execution.last().unwrap().to_string();
+    assert!(
+        last.contains("The user approved your plan") && last.contains("# Task: Greeting"),
+        "{last}"
+    );
+    let tools = tool_names(&requests[2]);
+    assert!(tools.contains(&"Write".to_owned()) && !tools.contains(&"ExitPlanMode".to_owned()));
+    assert!(
+        execution[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("You are Nova, an autonomous"),
+        "execution prefix"
     );
 }

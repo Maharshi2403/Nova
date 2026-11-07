@@ -1664,3 +1664,40 @@ mode: explore, then ExitPlanMode, then a two-task fan-out); test_agent_loop.py
 (ExitPlanMode conversion/submission/stop, nudge then failure).
 Gate on macOS arm64: fmt, clippy -D warnings, 412 Rust tests, ruff, mypy, 218 Python
 tests, scripted evals pass_rate 1.0 (mean turns 4.05).
+
+## CC-15b — single-stream continuation and fan-out synthesis (completes CC-15)
+
+`planner::persist_planning` records the planner's system prompt, tools, transcript and
+model as a `planning.transcript` run event. The daemon writes it when a goal plan is
+proposed.
+
+Single-stream (a one-task plan, first attempt): the task's `LiveBroker` is seeded with
+`continuation_seed(planning transcript)`.
+- The final assistant turn's tool calls become text ("I submitted this plan for
+  approval with ExitPlanMode: …"), so the seed ends cleanly and needs no tool results.
+- The seed is persisted as the agent's first blocks. The worker starts at
+  `runtime.transcript_seq`, and the prefix is sent on the first turn rather than at
+  seq 0.
+- The coder's task message is prefixed with "The user approved your plan… you are
+  now in the task worktree".
+- The execution prefix and tools (including write tools) are pinned as usual.
+- Compaction keeps both the planner's goal message and the coder's task message, with
+  acceptance, verbatim.
+
+Fan-out (≥2 tasks): when the run reaches Completed, `planner::synthesize` re-runs every
+task's acceptance argv in the integration worktree and records `run.final_checks`.
+It then gives the planning model one turn continuing the planning conversation, with
+a per-task summary (state, changed paths, last check, final-check results). The text
+is recorded as `run.synthesis`. Synthesis is best effort and never fails a completed
+run. Its spend is capped at a tenth of the run cap (an in-memory broker, settled to
+measured cost).
+
+Tests: live_e2e single_stream_plan_continues_same_transcript (the coder's first request
+carries the planner's goal, its Grep exploration and the submitted plan, then the
+approved task, with write tools; no synthesis call), and
+user_goal_is_decomposed_by_main_agent_and_completed_by_subagents extended for
+disjoint_plan_fans_out + main_agent_receives_subtask_summaries_and_synthesizes (2
+tasks, final checks pass, synthesis continues the planning transcript); tests/planner.rs
+seed conversion.
+Gate on macOS arm64: fmt, clippy -D warnings, 414 Rust tests, ruff, mypy, 218 Python
+tests, scripted evals pass_rate 1.0 (mean turns 4.05), offline demo --tasks 3 PASS.

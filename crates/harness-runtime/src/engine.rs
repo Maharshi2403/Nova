@@ -326,6 +326,28 @@ impl Engine {
                 explain_idle_run(store, run, pool.dispatch_denial)
                     .await
                     .map_err(|e| e.to_string())?;
+                // CC-15b: the main agent verifies and summarises a completed fan-out.
+                if let Some((config, connections)) = &options.live
+                    && store.get_run(run).await.map_err(|e| e.to_string())?.state
+                        == RunState::Completed
+                    && let Err(reason) = crate::planner::synthesize(
+                        store,
+                        run,
+                        integrator.worktree(),
+                        config,
+                        connections,
+                        options.python.clone(),
+                    )
+                    .await
+                {
+                    let _ = store
+                        .record_run_event(
+                            run,
+                            "run.synthesis",
+                            &serde_json::json!({"ok": false, "error": harness_core::redaction::redact(&reason)}),
+                        )
+                        .await;
+                }
                 // Paused runs are restarted explicitly via execute after resume.
                 return Ok(());
             }
@@ -1571,11 +1593,31 @@ impl Execution {
             task.id().clone(),
             task.attempt,
         );
+        // CC-15b: a single-stream plan continues the approved planning conversation.
+        let seed = if self.live.is_some() && task.attempt == 1 {
+            let single = self
+                .store
+                .list_tasks(&task.run_id)
+                .await
+                .map_err(|e| e.to_string())?
+                .len()
+                == 1;
+            if single {
+                crate::planner::load_planning(&self.store, &task.run_id)
+                    .await
+                    .and_then(|(_, _, messages, _)| crate::planner::continuation_seed(&messages))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let live = self
             .live
             .as_ref()
             .map(|(config, connections)| {
                 let measured = crate::routing::measure(&task, &worktree.path);
+                let seed = seed.clone();
                 config
                     .route_task(&task, Some(&measured))
                     .and_then(|(model, decision)| {
@@ -1594,6 +1636,7 @@ impl Execution {
                             config.registry.clone(),
                             &decision,
                         )
+                        .with_seed(seed.unwrap_or_default())
                         .with_transcript_store(self.store.clone()))
                     })
             })

@@ -56,6 +56,8 @@ pub struct PlannedGoal {
     #[serde(skip)]
     pub system: String,
     #[serde(skip)]
+    pub tools: Vec<harness_core::agent::ToolSpec>,
+    #[serde(skip)]
     pub transcript: Vec<harness_core::agent::AgentMessage>,
     /// Registry id (`provider/model`) of the planning model.
     pub model: String,
@@ -197,6 +199,7 @@ pub async fn plan_goal(
         plan: submission.plan,
         plan_markdown: submission.markdown,
         system: submission.system,
+        tools: submission.tools,
         transcript: submission.transcript,
         model: model.id,
         input_tokens: submission.input_tokens,
