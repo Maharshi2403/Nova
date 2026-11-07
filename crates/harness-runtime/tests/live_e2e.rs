@@ -817,3 +817,114 @@ async fn todo_events_streamed_and_project_memory_in_prefix() {
     // The cached prefix is byte-identical on every turn; reminders never enter it.
     assert!(requests.iter().all(|r| system(r) == system(&requests[0])));
 }
+
+fn claim(text: &str) -> Reply {
+    (
+        200,
+        json!({
+            "choices":[{"finish_reason":"stop","message":{"role":"assistant","content":text}}],
+            "usage":{"prompt_tokens":100,"completion_tokens":50}
+        }),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failing_check_feeds_back_and_agent_fixes() {
+    let checks =
+        ["from greeting import greet; assert greet('Ada') == 'Hello, Ada!', 'GREET_MISMATCH'"];
+    let (port, _, requests) = fake_provider_captured(vec![
+        patch("greeting.py", "def greet(name):\n    return 'hi'\n"),
+        claim("Done."),
+        tool_call("Read", json!({"file_path":"greeting.py"})),
+        patch(
+            "greeting.py",
+            "def greet(name):\n    return f'Hello, {name}!'\n",
+        ),
+        done(),
+    ])
+    .await;
+    let f = launch(port, "NOVA_FAKE_E2E_KEY_FIX", &["greeting.py"], &checks).await;
+    if let Err(task) = settle(&f).await {
+        panic!("{task} blocked: {}", failure(&f, &task).await);
+    }
+    let rounds = f
+        .store
+        .task_events(&f.run, &TaskId::new("task-0").unwrap(), "verify.round")
+        .await
+        .unwrap();
+    assert_eq!(rounds.len(), 1, "{rounds:?}");
+    assert_eq!(rounds[0]["round"], 1);
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 5);
+    // Round 2 continues the same transcript with Rust's feedback as the user turn.
+    let messages = requests[2]["messages"].as_array().unwrap();
+    let feedback = messages.last().unwrap()["content"].to_string();
+    assert!(
+        feedback.contains("GREET_MISMATCH") && feedback.contains("Exit code: 1"),
+        "{feedback}"
+    );
+    assert!(messages.len() > requests[1]["messages"].as_array().unwrap().len());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fix_rounds_bounded_then_blocked_with_evidence() {
+    let checks = ["import sys; sys.exit(3)"];
+    let (port, count) = fake_provider(vec![
+        patch("greeting.py", "x = 1\n"),
+        bash(&check(checks[0])),
+        claim("Done."),
+        claim("Fixed."),
+        claim("Really fixed."),
+        claim("unreachable"),
+    ])
+    .await;
+    let f = launch(port, "NOVA_FAKE_E2E_KEY_BOUND", &["greeting.py"], &checks).await;
+    let task = settle(&f)
+        .await
+        .expect_err("never-passing checks must block");
+    let reason = failure(&f, &task).await;
+    assert!(
+        reason.contains("still failing after 3 fix rounds"),
+        "{reason}"
+    );
+    let rounds = f
+        .store
+        .task_events(&f.run, &task, "verify.round")
+        .await
+        .unwrap();
+    assert_eq!(rounds.len(), 3);
+    assert_eq!(rounds[2]["exhausted"], true);
+    assert_eq!(rounds[2]["checks"][0]["exit_code"], 3);
+    assert_eq!(*count.lock().unwrap(), 5, "no turn after the last round");
+    assert!(
+        f.store
+            .get_task_commit(&f.run, &task)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn model_claim_never_counts_as_pass() {
+    let checks = ["from greeting import greet; assert greet('Ada') == 'Hello, Ada!'"];
+    let (port, _) = fake_provider(vec![
+        patch("greeting.py", "def greet(name):\n    return 'nope'\n"),
+        claim("All acceptance checks pass."),
+        claim("I ran the tests; they pass."),
+        claim("Verified: tests pass."),
+    ])
+    .await;
+    let f = launch(port, "NOVA_FAKE_E2E_KEY_CLAIM", &["greeting.py"], &checks).await;
+    let task = settle(&f).await.expect_err("claims are not evidence");
+    assert!(
+        f.store
+            .get_task_commit(&f.run, &task)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    use harness_store::verification::VerificationRepository;
+    let results = f.store.list_test_results(&f.run, &task).await.unwrap();
+    assert!(!results.is_empty() && results.iter().all(|r| r.exit_code != Some(0)));
+}

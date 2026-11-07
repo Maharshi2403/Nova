@@ -141,6 +141,7 @@ async def _converse(assignment: StartTask, tool: Tool, emit: Emit) -> Completed 
     )
     tools = tool_specs(assignment.allowed_tools)
     system = system_prompt(root, tools, project_memory)
+    rust_verifies = "task.verify" in assignment.allowed_tools
     per_response = min(int(runtime.get("max_output_tokens", 8192)), MAX_RESPONSE_TOKENS)
     remaining_output = assignment.max_output_tokens
     max_turns = assignment.max_model_turns or assignment.max_tool_calls
@@ -204,6 +205,33 @@ async def _converse(assignment: StartTask, tool: Tool, emit: Emit) -> Completed 
             continue
         truncations = 0
 
+        if not calls and rust_verifies:
+            # CC-14: Rust runs the acceptance checks; failures re-enter this transcript.
+            verdict = await call_tool(tool, "task.verify", {})
+            if not verdict.ok or not isinstance(verdict.result, dict):
+                return Failed(
+                    reason=f"verification failed: {(verdict.error or 'no verdict')[:300]}",
+                    retryable=False,
+                )
+            if verdict.result.get("passed") is True:
+                return Completed(
+                    summary=(final_text or "Finished.")[:2000],
+                    changed_paths=list(state.changed),
+                    claimed_tests=[json.dumps(argv, ensure_ascii=False) for argv in acceptance],
+                )
+            checks = verdict.result.get("checks") or [{}]
+            failing = checks[-1] if isinstance(checks[-1], dict) else {}
+            if verdict.result.get("exhausted") or turn_index == max_turns - 1:
+                return Failed(
+                    reason=(
+                        f"acceptance checks still failing after {verdict.result.get('round')} "
+                        f"fix rounds: {json.dumps(failing.get('argv'))[:300]} exited "
+                        f"{failing.get('exit_code')}"
+                    ),
+                    retryable=False,
+                )
+            pending = [TextBlock(text=str(verdict.result.get("feedback", "Checks failed.")))]
+            continue
         if not calls:
             if turn_index < max_turns - 1 and verify_nudges < MAX_VERIFY_NUDGES:
                 unverified = [a for a in acceptance if a not in state.passed_checks]

@@ -1461,3 +1461,28 @@ across every provider request), test_agent_loop.py
 (project memory + reminders_do_not_change_prefix_hash, Rust todo rejection as error).
 Gate on macOS arm64: fmt, clippy -D warnings, 381 Rust tests, ruff, mypy, 211 Python
 tests, scripted evals pass_rate 1.0 (mean turns 4.05, prompt version unchanged).
+
+## CC-14 — verification feedback in the same transcript (supersedes H-090)
+
+When the agent ends its turn without tool calls, it calls the brokered `task.verify`.
+Rust (`harness_runtime::feedback::verify_round`) runs the task's acceptance checks
+with the same allowlisted verifier and artifact cleanup as the committer. On failure
+it returns the failing argv, exit code and a redacted 8 KB output tail. The loop
+appends this feedback as the next user turn of the same transcript.
+- Rounds are bounded at `MAX_FIX_ROUNDS` = 3 and counted by Rust per attempt. Each
+  failed round is recorded as a `verify.round` task event, alongside the
+  `test_results` evidence.
+- After the third failure the agent fails with "acceptance checks still failing after
+  3 fix rounds" and the task Blocks with that evidence.
+- Each failed round feeds the CC-12 escalation ladder. Model-run Bash checks and
+  non-zero exits no longer count as fix rounds or tool errors; only broker errors
+  count as tool errors.
+- The committer still re-runs every check, so a model claim never counts as a pass.
+- Stop hooks (CC-11) are not implemented yet; they will run before `task.verify`.
+- Workers without the `task.verify` grant keep the previous verification nudge.
+Tests: live_e2e failing_check_feeds_back_and_agent_fixes (fixes on round 2, feedback
+contains the assertion text and exit code), fix_rounds_bounded_then_blocked_with_evidence
+(3 recorded rounds, no fourth turn, no commit), model_claim_never_counts_as_pass;
+test_agent_loop.py feedback re-entry and exhausted-round failure.
+Gate on macOS arm64: fmt, clippy -D warnings, 384 Rust tests, ruff, mypy, 213 Python
+tests, scripted evals pass_rate 1.0 (mean turns 4.05).

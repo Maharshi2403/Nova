@@ -357,6 +357,9 @@ struct Broker {
     worktree: PathBuf,
     /// Rendered NOVA.md/CLAUDE.md/AGENTS.md for the pinned prefix (CC-09).
     project_memory: String,
+    /// Verifier allowlist and failed closed-loop rounds this attempt (CC-14).
+    verify_commands: Vec<Vec<String>>,
+    failed_rounds: u32,
 }
 
 impl Broker {
@@ -551,6 +554,40 @@ impl ToolBroker for Broker {
             }
             return response;
         }
+        if request.tool == "task.verify" {
+            let round = crate::feedback::verify_round(
+                &self.store,
+                &self.task,
+                &self.worktree,
+                self.verify_commands.clone(),
+                self.failed_rounds,
+            )
+            .await;
+            return match round {
+                Ok(round) => {
+                    if round.failed_rounds > self.failed_rounds
+                        && let Some(live) = &mut self.live
+                    {
+                        // Only Rust-run rounds count as failed fix rounds (CC-12 ladder).
+                        live.observe_tool(true, true);
+                    }
+                    self.failed_rounds = round.failed_rounds;
+                    ToolResponse {
+                        ok: true,
+                        result: Some(round.result),
+                        error: None,
+                    }
+                }
+                Err(reason) => ToolResponse {
+                    ok: false,
+                    result: None,
+                    error: Some(format!(
+                        "verification_error: {}",
+                        harness_core::redaction::redact(&reason)
+                    )),
+                },
+            };
+        }
         if request.tool == "todo.write" {
             let todos = match crate::todos::validate(&request.arguments) {
                 Ok(todos) => todos,
@@ -613,11 +650,6 @@ impl ToolBroker for Broker {
                     .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok())
             })
             .flatten();
-        let acceptance = argv.as_ref().is_some_and(|argv| {
-            self.task.spec.acceptance.iter().any(|a| {
-                matches!(a, harness_core::domain::Acceptance::Test { command } if command == argv)
-            })
-        });
         if let Err(reason) = self.permission(request).await {
             if let Some(live) = &mut self.live {
                 live.observe_tool(true, false);
@@ -633,14 +665,10 @@ impl ToolBroker for Broker {
         }
         let response = self.inner.handle(request).await;
         if let Some(live) = &mut self.live {
-            // Rust observes outcomes itself; worker claims never drive escalation.
-            let failed = !response.ok
-                || response
-                    .result
-                    .as_ref()
-                    .and_then(|r| r.get("exit_code"))
-                    .is_some_and(|code| code.as_i64() != Some(0));
-            live.observe_tool(failed, acceptance);
+            // Rust observes outcomes itself; worker claims never drive escalation. A
+            // failing test run while iterating is normal work, not a tool error; failed
+            // fix rounds come only from `task.verify`.
+            live.observe_tool(!response.ok, false);
         }
         response
     }
@@ -694,6 +722,7 @@ impl Execution {
             "model.complete".into(),
             "model.turn".into(),
             "todo.write".into(),
+            "task.verify".into(),
         ];
         let inner = RepoWriteBroker::new(&worktree.path, &tools, &task.spec.candidate_paths)
             .map_err(|e| e.to_string())?;
@@ -772,6 +801,8 @@ impl Execution {
                 &worktree.path,
                 std::env::var_os("HOME").map(PathBuf::from).as_deref(),
             )),
+            verify_commands: self.commands.clone(),
+            failed_rounds: 0,
         };
         let mut spec = WorkerSpec::python_worker(self.python);
         spec.cwd = Some(worktree.path.clone());

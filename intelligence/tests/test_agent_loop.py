@@ -37,6 +37,7 @@ class FakeBroker:
         self.test_exit = options.get("test_exit", 0)
         self.shells: dict[str, list[str]] = {}
         self.project_memory: str | None = options.get("project_memory")
+        self.verdicts: list[dict[str, Any]] = list(options.get("verdicts", []))
 
     def __call__(self, name: str, args: dict[str, Any]) -> ToolResponse:
         if name == "task.describe":
@@ -103,6 +104,8 @@ class FakeBroker:
                     "stderr": "",
                 },
             )
+        if name == "task.verify":
+            return ToolResponse(ok=True, result=self.verdicts.pop(0))
         if name == "todo.write":
             if sum(t["status"] == "in_progress" for t in args["todos"]) > 1:
                 return ToolResponse(ok=False, error="invalid_todos: at most one in_progress")
@@ -481,3 +484,34 @@ def test_todo_write_rejected_by_rust_is_a_tool_error() -> None:
     run(broker, extra_tools=("todo.write",))
     result = results_of(broker.user_messages()[1])[0]
     assert result.is_error and "in_progress" in result.content
+
+
+def test_rust_verification_feedback_reenters_transcript() -> None:
+    failed = {
+        "passed": False,
+        "round": 1,
+        "exhausted": False,
+        "checks": [{"argv": CHECK, "exit_code": 1}],
+        "feedback": "Rust ran the acceptance checks: assert 1 == 2 failed.",
+    }
+    script = [[text("Done.")], [text("Fixed for real.")]]
+    broker = FakeBroker(script, verdicts=[failed, {"passed": True, "checks": []}])
+    events = run(broker, extra_tools=("task.verify",))
+    assert events[-1][0] == "completed", events[-1]
+    assert events[-1][1]["summary"] == "Fixed for real."
+    feedback = broker.user_messages()[1].content[0]
+    assert feedback.type == "text" and "assert 1 == 2" in feedback.text
+
+
+def test_exhausted_fix_rounds_fail_without_claiming() -> None:
+    exhausted = {
+        "passed": False,
+        "round": 3,
+        "exhausted": True,
+        "checks": [{"argv": CHECK, "exit_code": 2}],
+        "feedback": "No fix rounds remain.",
+    }
+    broker = FakeBroker([[text("Done.")]], verdicts=[exhausted])
+    events = run(broker, extra_tools=("task.verify",))
+    kind, payload = events[-1]
+    assert kind == "failed" and "after 3 fix rounds" in payload["reason"], payload
