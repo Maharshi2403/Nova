@@ -450,7 +450,7 @@ impl LiveBroker {
             .clamp(1024, MAX_CONTEXT_BYTES)
     }
     pub fn runtime_context(&self) -> serde_json::Value {
-        serde_json::json!({"transcript_seq": self.seed.as_ref().map_or(0, Vec::len), "continued_from_plan": self.seed.is_some(), "max_output_tokens": self.model.max_output_tokens, "context_window": self.model.context_window, "context_byte_cap":self.context_cap(), "input_usd_per_million_tokens":self.model.input_usd_per_million_tokens, "cached_input_usd_per_million_tokens": self.model.cached_input_usd_per_million_tokens, "cache_write_usd_per_million_tokens": self.model.cache_write_usd_per_million_tokens, "output_usd_per_million_tokens":self.model.output_usd_per_million_tokens})
+        serde_json::json!({"transcript_seq": self.transcript.len().max(self.seed.as_ref().map_or(0, Vec::len)), "continued_from_plan": self.seed.is_some(), "max_output_tokens": self.model.max_output_tokens, "context_window": self.model.context_window, "context_byte_cap":self.context_cap(), "input_usd_per_million_tokens":self.model.input_usd_per_million_tokens, "cached_input_usd_per_million_tokens": self.model.cached_input_usd_per_million_tokens, "cache_write_usd_per_million_tokens": self.model.cache_write_usd_per_million_tokens, "output_usd_per_million_tokens":self.model.output_usd_per_million_tokens})
     }
     pub fn authorize(&mut self, request: &ToolRequest) -> ToolResponse {
         #[derive(Deserialize)]
@@ -651,6 +651,46 @@ impl LiveBroker {
             self.seed = Some(seed);
         }
         self
+    }
+
+    /// After an interrupted turn (CC-16), close the transcript so the next user message
+    /// keeps roles alternating: unanswered tool calls get "not run" results, and a short
+    /// assistant note ends the turn.
+    pub fn repair_interrupted(&mut self) {
+        use harness_core::agent::ContentBlock;
+        let Some(last) = self.transcript.last() else {
+            return;
+        };
+        if last.role == Role::Assistant {
+            let calls: Vec<String> = last
+                .content
+                .iter()
+                .filter_map(|b| match b {
+                    ContentBlock::ToolUse { id, .. } => Some(id.clone()),
+                    _ => None,
+                })
+                .collect();
+            if calls.is_empty() {
+                return;
+            }
+            self.transcript.push(AgentMessage {
+                role: Role::User,
+                content: calls
+                    .into_iter()
+                    .map(|id| ContentBlock::ToolResult {
+                        tool_use_id: id,
+                        content: "[interrupted by the user: not run]".into(),
+                        is_error: true,
+                    })
+                    .collect(),
+            });
+        }
+        self.transcript.push(AgentMessage {
+            role: Role::Assistant,
+            content: vec![ContentBlock::Text {
+                text: "[interrupted by the user]".into(),
+            }],
+        });
     }
 
     /// The offered tool list, once the first turn pinned it.

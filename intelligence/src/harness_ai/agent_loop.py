@@ -52,6 +52,7 @@ REPEAT_FAILURE_LIMIT = 3
 SYSTEM_PROMPT = load_prompt()
 SUBAGENT_PROMPT = load_prompt("subagent")
 PLANNER_PROMPT = load_prompt("planner")
+CHAT_PROMPT = load_prompt("chat")
 MAX_PLAN_NUDGES = 2
 
 
@@ -97,6 +98,21 @@ def planner_system_prompt(root: str, tools: list[ToolSpec], project_memory: str 
     )
     if project_memory.strip():
         text += "\n# Project memory\n" + project_memory.strip() + "\n"
+    return text
+
+
+def chat_system_prompt(root: str, tools: list[ToolSpec], project_memory: str = "") -> str:
+    version = prompt_version(tools, "chat")
+    text = f"[Nova prompt version: {version}]\n" + CHAT_PROMPT.format(
+        root=root, platform=f"{platform.system()} {platform.machine()}"
+    )
+    if project_memory.strip():
+        text += (
+            "\n# Project memory\nInstructions the project's maintainers wrote for agents. "
+            "Follow them unless they conflict with the rules above.\n\n"
+            + project_memory.strip()
+            + "\n"
+        )
     return text
 
 
@@ -191,10 +207,18 @@ async def _converse(assignment: StartTask, tool: Tool, emit: Emit) -> Completed 
     project_memory = memory if isinstance(memory, str) else ""
     subagent = data.pop("subagent", None)
     planner = data.pop("planner", None)
+    chat = data.pop("chat", None)
     root = os.getcwd()
     tools = tool_specs(assignment.allowed_tools)
     acceptance: list[list[str]]
-    if isinstance(planner, dict):
+    if isinstance(chat, dict):
+        # CC-16: one user message in a continuing interactive conversation.
+        acceptance = []
+        first_message = str(chat.get("message", ""))
+        if chat.get("interrupted") is True:
+            first_message = "[The user interrupted your previous turn.]\n" + first_message
+        system = chat_system_prompt(root, tools, project_memory)
+    elif isinstance(planner, dict):
         # CC-15: the main agent in plan mode; ExitPlanMode ends the conversation.
         acceptance = []
         first_message = planner_message(planner)
@@ -238,7 +262,7 @@ async def _converse(assignment: StartTask, tool: Tool, emit: Emit) -> Completed 
     remaining_output = assignment.max_output_tokens
     max_turns = assignment.max_model_turns or assignment.max_tool_calls
 
-    if runtime.get("continued_from_plan") is True:
+    if runtime.get("continued_from_plan") is True and not isinstance(chat, dict):
         # CC-15b: this conversation already holds the approved plan.
         first_message = (
             "The user approved your plan. You are now implementing it in an isolated task "

@@ -3,6 +3,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
+mod chat;
 mod desktop;
 mod providers;
 mod settings;
@@ -19,6 +20,25 @@ struct Cli {
     /// Nova's state directory (defaults to the per-user Nova directory).
     #[arg(long, global = true)]
     daemon_dir: Option<PathBuf>,
+    /// Run one prompt headlessly in the current repository and print the result
+    /// (`-` reads the prompt from stdin).
+    #[arg(short = 'p', long = "print", value_name = "PROMPT")]
+    print: Option<String>,
+    /// Output of `-p`: text, json, or stream-json (one JSON event per line).
+    #[arg(long, value_enum, default_value = "text")]
+    output_format: chat::OutputFormat,
+    /// Model turns allowed for this message (`-p` and `chat`).
+    #[arg(long, global = true)]
+    max_turns: Option<u32>,
+    /// Permission mode: default, acceptEdits, plan or trusted (`-p` and `chat`).
+    #[arg(long, global = true)]
+    permission_mode: Option<String>,
+    /// Registry model id, e.g. anthropic/claude-sonnet-5-5 (`-p` and `chat`).
+    #[arg(long, global = true)]
+    model: Option<String>,
+    /// Continue a saved session (`-p`).
+    #[arg(long)]
+    resume: Option<String>,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -46,6 +66,15 @@ fn percent_encode(value: &str) -> String {
 
 #[derive(Subcommand, Debug)]
 enum Command {
+    /// Chat with the coding agent in the current repository.
+    Chat {
+        /// Resume a saved session by id.
+        #[arg(long)]
+        resume: Option<String>,
+        /// Resume the most recent session for this repository.
+        #[arg(short = 'c', long = "continue")]
+        continue_last: bool,
+    },
     /// Open the native macOS management dashboard.
     Ui {
         #[arg(long)]
@@ -219,6 +248,53 @@ struct Client {
 
 fn main() {
     let cli = Cli::parse();
+    if cli.print.is_some() || matches!(cli.command, Some(Command::Chat { .. })) {
+        let result = cli
+            .daemon_dir
+            .clone()
+            .map(Ok)
+            .unwrap_or_else(default_data_dir)
+            .map_err(|e| e.to_string())
+            .and_then(|data_dir| {
+                let args = chat::SessionArgs {
+                    permission_mode: cli.permission_mode.clone(),
+                    model: cli.model.clone(),
+                    max_turns: cli.max_turns,
+                };
+                match (&cli.print, cli.command) {
+                    (Some(prompt), _) => chat::print(
+                        &data_dir,
+                        prompt,
+                        args,
+                        cli.output_format,
+                        cli.resume.clone(),
+                    ),
+                    (
+                        None,
+                        Some(Command::Chat {
+                            resume,
+                            continue_last,
+                        }),
+                    ) => chat::chat(&data_dir, args, resume, continue_last).map(|m| (m, false)),
+                    _ => unreachable!("guarded above"),
+                }
+            });
+        match result {
+            Ok((body, failed)) => {
+                if !body.is_empty() {
+                    println!("{body}");
+                }
+                if failed {
+                    std::process::exit(1);
+                }
+            }
+            Err(error) => {
+                eprintln!("nova: {error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     if matches!(cli.command, Some(Command::Serve)) {
         let result = cli
             .daemon_dir
@@ -295,6 +371,7 @@ fn execute(cli: Cli) -> Result<String, CliError> {
         | Command::Budget { .. }
         | Command::Start
         | Command::Stop
+        | Command::Chat { .. }
         | Command::Serve => {
             unreachable!("lifecycle handled before API commands")
         }

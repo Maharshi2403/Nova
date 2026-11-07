@@ -301,6 +301,8 @@ pub struct RepoCommandBroker {
         harness_core::domain::TaskId,
         u32,
     )>,
+    /// Remove new cache/out-of-scope files after commands (task worktrees only).
+    cleanup: bool,
 }
 
 impl RepoCommandBroker {
@@ -324,7 +326,14 @@ impl RepoCommandBroker {
             allow_output: allowed_tools.iter().any(|t| t == "cmd.output"),
             allow_kill: allowed_tools.iter().any(|t| t == "cmd.kill"),
             approval_store: None,
+            cleanup: true,
         })
+    }
+
+    /// Interactive chat edits the user's own checkout: never delete files there.
+    pub fn without_artifact_cleanup(mut self) -> Self {
+        self.cleanup = false;
+        self
     }
     pub fn with_task_timeout(mut self, timeout: Duration) -> Self {
         let timeout = timeout.clamp(Duration::from_secs(1), Duration::from_secs(86_400));
@@ -421,6 +430,9 @@ impl RepoCommandBroker {
     }
 
     async fn remove_command_artifacts(&self, before: &[String]) -> Result<usize, String> {
+        if !self.cleanup {
+            return Ok(0);
+        }
         let root = self.policy.root();
         let created: Vec<String> = crate::diff_gate::untracked_paths(root)
             .await

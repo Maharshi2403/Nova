@@ -1728,3 +1728,54 @@ Tests: test_turns.py partial_tool_json_accumulates, responses stream,
 sse_idle_timeout_is_transient, stream error classification, compatible chat stays
 non-streaming. Gate: ruff, mypy, 223 Python tests, 414 Rust tests, scripted evals
 pass_rate 1.0.
+
+## CC-16 — interactive and headless agent sessions
+
+The user asked for the simplest CLI chat, like other terminal harnesses. Sessions
+therefore run in place in the current repository (D5's `--in-place` behaviour as the
+chat default, with the user approving each mutation). This needs no session worktree
+and no `nova land` (H-115 is still open).
+
+`harness_runtime::chat::ChatSession` holds one Rust-owned conversation for the
+session. Each user message runs the native agent loop in a fresh worker that
+continues the same transcript; the prefix is identical, so the cache stays warm.
+- Model: the routing policy's main tier, or `--model`. The fast tier is used for
+  compaction.
+- Tools: Read/Glob/Grep/Edit/MultiEdit/Write/Bash/BashOutput/KillShell/TodoWrite and
+  compaction.
+- Permissions: the PermissionEngine with the user's settings and mode. `ask` becomes a
+  terminal prompt (yes/no/always; "always" covers edits, or the same program and
+  subcommand for Bash). Read-only inspection commands are allowed without asking, and
+  deny rules and plan mode always win. Headless runs refuse anything that needs a
+  prompt, with an actionable message.
+- The command broker's artifact cleanup is disabled in chat, so nothing is deleted
+  from the user's checkout.
+- Ctrl-C cancels the turn through the supervisor. `LiveBroker::repair_interrupted`
+  closes unanswered tool calls and adds an assistant note. The next message is marked
+  "[The user interrupted your previous turn.]".
+- Sessions are saved atomically after every turn under `<data-dir>/sessions/`, and
+  `--resume`/`--continue` seed a new broker from them.
+- New prompt: `prompts/chat.md` (own prompt version).
+
+CLI (`apps/cli/src/chat.rs`):
+- `nova chat [--resume ID | -c] [--model] [--permission-mode] [--max-turns]`: a REPL
+  with live `● Tool(args)` / `⎿ result` lines, todos and coloured prompts (NO_COLOR
+  respected). Slash commands: /help /clear /compact /cost /model /mode /todos /exit.
+- `nova -p PROMPT|- [--output-format text|json|stream-json]`: json prints one stable
+  result object (type, session_id, result, is_error, error, num_turns, cost_usd,
+  output_tokens). stream-json prints tool_use/tool_result/assistant/todos events,
+  then the result. Exit status is 1 on error.
+
+Not included:
+- daemon SSE/desktop session panel;
+- Task subagents inside chat;
+- hooks in chat (repo hooks would run code from the repo without a trust step);
+- token-level text streaming to the terminal (text appears per model turn).
+
+Tests: tests/chat.rs (headless denial and acceptEdits in-place write, interactive
+always-approval with read-only git unprompted and follow-up in one transcript,
+interrupt_appends_marker_and_waits, resume_restores_transcript, path-safe ids);
+apps/cli/tests/headless.rs (headless_json_schema_stable for json/stream-json/text,
+REPL with slash commands and a saved session).
+Gate on macOS arm64: fmt, clippy -D warnings, 420 Rust tests, ruff, mypy, 223 Python
+tests, scripted evals pass_rate 1.0.

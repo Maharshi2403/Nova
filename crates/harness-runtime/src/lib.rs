@@ -35,3 +35,4 @@ pub mod worker;
 pub mod worktree;
 
 pub mod catalog;
+pub mod chat;

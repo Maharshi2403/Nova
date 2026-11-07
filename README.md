@@ -30,6 +30,30 @@ uv run --locked --offline --project intelligence python scripts/offline_demo.py 
 uv run --locked --offline --project intelligence python scripts/offline_demo.py --tasks 1 --cancel
 ```
 
+## Chat
+
+Connect a provider once (`nova providers`), then work with the agent in any repository:
+
+```sh
+cd my-project
+nova chat                      # interactive session in this repository
+nova chat --continue           # resume the latest session here (or --resume <id>)
+nova -p "why does test_x fail?"                  # one headless answer
+nova -p "fix the lint errors" --permission-mode acceptEdits --output-format json
+```
+
+The agent reads, searches and runs read-only commands (`ls`, `git status`, `grep`, ...)
+on its own. Edits and other commands are applied to your checkout after you answer
+`y` (once), `a` (always this session) or `n`. `--permission-mode acceptEdits` allows
+edits without asking, `plan` makes the session read-only, and the deny/allow rules in
+`.nova/settings.json` always apply. Headless runs never prompt: anything that would
+need approval is refused unless the mode or a rule allows it.
+
+In a session: `/help`, `/clear`, `/compact`, `/cost`, `/model`, `/mode [MODE]`,
+`/todos`, `/exit`. Ctrl-C interrupts the running turn, and Ctrl-D exits.
+`--model <registry id>` picks a model; the default is the main tier.
+`--output-format stream-json` prints one JSON event per line.
+
 ## Operate
 
 Install the single Nova executable, then start it:

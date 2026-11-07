@@ -1,0 +1,339 @@
+//! CC-16: interactive and headless sessions against a scripted OpenAI-compatible fake.
+use harness_runtime::{
+    chat::{Approval, ChatOptions, ChatSession, ChatUi},
+    engine::default_python,
+    git::git,
+};
+use serde_json::{Value, json};
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+};
+
+type Reply = (Value, u64);
+
+fn python() -> PathBuf {
+    std::path::absolute(default_python(
+        &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../intelligence/.venv"),
+    ))
+    .unwrap()
+}
+
+fn call(name: &str, input: Value) -> Value {
+    static ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let id = ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    json!({"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":null,
+        "tool_calls":[{"id":format!("c{id}"),"type":"function","function":{"name":name,"arguments":input.to_string()}}]}}],
+        "usage":{"prompt_tokens":100,"completion_tokens":10}})
+}
+fn say(text: &str) -> Value {
+    json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":text}}],
+        "usage":{"prompt_tokens":100,"completion_tokens":10}})
+}
+
+/// Serves replies in order; each may be delayed (ms). Records request bodies.
+async fn fake(script: Vec<Reply>) -> (u16, Arc<Mutex<Vec<Value>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    let script = Arc::new(script);
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let (log, script) = (log.clone(), script.clone());
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 8192];
+                let body: Value = loop {
+                    let n = socket.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&buf).into_owned();
+                    if let Some(split) = text.find("\r\n\r\n") {
+                        let length = text[..split]
+                            .lines()
+                            .find_map(|l| {
+                                l.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .map(|v| v.trim().parse::<usize>().unwrap())
+                            })
+                            .unwrap_or(0);
+                        if buf.len() >= split + 4 + length {
+                            break serde_json::from_slice(&buf[split + 4..]).unwrap();
+                        }
+                    }
+                };
+                let index = {
+                    let mut log = log.lock().unwrap();
+                    log.push(body);
+                    log.len() - 1
+                };
+                let (reply, delay) = script[index.min(script.len() - 1)].clone();
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+                let body = reply.to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    (port, seen)
+}
+
+struct Fixture {
+    _dir: tempfile::TempDir,
+    data: PathBuf,
+    repo: PathBuf,
+}
+
+async fn fixture(port: u16, key: &str) -> Fixture {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "user.name", "T"],
+        &["config", "user.email", "t@example.test"],
+    ] {
+        git(&repo, args).await.unwrap();
+    }
+    std::fs::write(repo.join("README.md"), "chat fixture\n").unwrap();
+    git(&repo, &["add", "."]).await.unwrap();
+    git(&repo, &["commit", "-qm", "init"]).await.unwrap();
+    // SAFETY: test-only environment variable, unique per test.
+    unsafe { std::env::set_var(key, "fixture-key") };
+    let data = dir.path().join("data");
+    std::fs::create_dir(&data).unwrap();
+    let model = |id: &str, tier: &str| {
+        json!({"id":format!("fake/{id}"),"provider":"fake","model_id":id,"display_name":id,
+        "context_window":64000,"max_output_tokens":4000,"input_usd_per_million_tokens":1.0,
+        "output_usd_per_million_tokens":2.0,"structured_output":true,"tier":tier,"metadata_source":"test"})
+    };
+    std::fs::write(data.join("providers.json"), json!({
+        "version":1,
+        "providers":[{"id":"fake","kind":"compatible","base_url":format!("http://127.0.0.1:{port}/v1"),
+            "credential":{"source":"environment","variable":key}}],
+        "models":[model("small","low"), model("mid","medium"), model("large","high")],
+        "routes":{},"python":python(),
+        "run_cap_microdollars":5000000,"daily_cap_microdollars":10000000
+    }).to_string()).unwrap();
+    let repo = repo.canonicalize().unwrap();
+    Fixture {
+        _dir: dir,
+        data,
+        repo,
+    }
+}
+
+fn options(f: &Fixture, interactive: bool, mode: Option<&str>) -> ChatOptions {
+    ChatOptions {
+        data_dir: f.data.clone(),
+        root: f.repo.clone(),
+        mode: mode.map(|m| serde_json::from_value(Value::String(m.into())).unwrap()),
+        model: None,
+        interactive,
+        max_turns: 20,
+    }
+}
+
+#[derive(Default)]
+struct Ui {
+    answers: Vec<Approval>,
+    asked: Vec<String>,
+    lines: Vec<String>,
+}
+impl ChatUi for Ui {
+    fn assistant_text(&mut self, text: &str) {
+        self.lines.push(format!("text:{text}"));
+    }
+    fn tool_call(&mut self, name: &str, summary: &str) {
+        self.lines.push(format!("call:{name}({summary})"));
+    }
+    fn tool_result(&mut self, ok: bool, summary: &str) {
+        self.lines.push(format!("result:{ok}:{summary}"));
+    }
+    fn ask(&mut self, question: &str) -> Approval {
+        self.asked.push(question.to_owned());
+        if self.answers.is_empty() {
+            Approval::No
+        } else {
+            self.answers.remove(0)
+        }
+    }
+}
+
+fn idle() -> tokio::sync::watch::Receiver<bool> {
+    tokio::sync::watch::channel(false).1
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn headless_denies_edits_that_need_approval() {
+    let (port, seen) = fake(vec![
+        (
+            call("Write", json!({"file_path":"a.txt","content":"x\n"})),
+            0,
+        ),
+        (say("I could not write a.txt."), 0),
+    ])
+    .await;
+    let f = fixture(port, "NOVA_CHAT_KEY_HEADLESS").await;
+    let mut session = ChatSession::open(options(&f, false, None), None).unwrap();
+    let mut ui = Ui::default();
+    let summary = session.send("create a.txt", &mut ui, idle()).await.unwrap();
+    assert_eq!(summary.text, "I could not write a.txt.");
+    assert!(ui.asked.is_empty(), "headless never prompts");
+    assert!(!f.repo.join("a.txt").exists());
+    let denial = seen.lock().unwrap()[1]["messages"].to_string();
+    assert!(denial.contains("headless run cannot"), "{denial}");
+    assert!(ui.lines.contains(&"call:Write(a.txt)".to_owned()));
+    // The same request in acceptEdits mode edits the checkout directly.
+    let (port, _) = fake(vec![
+        (
+            call("Write", json!({"file_path":"a.txt","content":"x\n"})),
+            0,
+        ),
+        (say("Done."), 0),
+    ])
+    .await;
+    let f = fixture(port, "NOVA_CHAT_KEY_ACCEPT").await;
+    let mut session = ChatSession::open(options(&f, false, Some("acceptEdits")), None).unwrap();
+    session
+        .send("create a.txt", &mut Ui::default(), idle())
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(f.repo.join("a.txt")).unwrap(),
+        "x\n"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn interactive_always_approval_and_follow_up_continue_one_conversation() {
+    let (port, seen) = fake(vec![
+        (call("Bash", json!({"command":"git status"})), 0),
+        (
+            call("Write", json!({"file_path":"a.txt","content":"one\n"})),
+            0,
+        ),
+        (
+            call("Write", json!({"file_path":"b.txt","content":"two\n"})),
+            0,
+        ),
+        (say("Wrote a.txt and b.txt."), 0),
+        (call("Bash", json!({"command":"touch c.txt"})), 0),
+        (say("Declined, so I stopped."), 0),
+    ])
+    .await;
+    let f = fixture(port, "NOVA_CHAT_KEY_ALWAYS").await;
+    let mut session = ChatSession::open(options(&f, true, None), None).unwrap();
+    let mut ui = Ui {
+        answers: vec![Approval::Always],
+        ..Ui::default()
+    };
+    let first = session
+        .send("write two files", &mut ui, idle())
+        .await
+        .unwrap();
+    assert_eq!(first.text, "Wrote a.txt and b.txt.");
+    assert_eq!(
+        ui.asked,
+        ["Allow Write to a.txt?"],
+        "read-only git ran without asking; always covers b.txt"
+    );
+    assert!(f.repo.join("a.txt").exists() && f.repo.join("b.txt").exists());
+    // A follow-up continues the same Rust-owned transcript.
+    ui.answers = vec![Approval::No];
+    let second = session
+        .send("now touch c.txt", &mut ui, idle())
+        .await
+        .unwrap();
+    assert_eq!(second.text, "Declined, so I stopped.");
+    assert_eq!(ui.asked.last().unwrap(), "Run `touch c.txt`?");
+    assert!(!f.repo.join("c.txt").exists());
+    let seen = seen.lock().unwrap();
+    let follow_up = seen[4]["messages"].to_string();
+    assert!(follow_up.contains("write two files") && follow_up.contains("now touch c.txt"));
+    assert_eq!(
+        seen[0]["messages"][0], seen[4]["messages"][0],
+        "the prefix is unchanged"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn interrupt_appends_marker_and_waits() {
+    let (port, seen) = fake(vec![
+        (call("Read", json!({"file_path":"README.md"})), 0),
+        (say("never delivered"), 3000),
+        (say("Okay, stopping there."), 0),
+    ])
+    .await;
+    let f = fixture(port, "NOVA_CHAT_KEY_INTERRUPT").await;
+    let mut session = ChatSession::open(options(&f, true, None), None).unwrap();
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let _ = tx.send(true);
+    });
+    let started = std::time::Instant::now();
+    let summary = session
+        .send("read the readme", &mut Ui::default(), rx)
+        .await
+        .unwrap();
+    assert!(summary.interrupted);
+    assert!(
+        started.elapsed() < Duration::from_millis(2900),
+        "the slow turn was abandoned"
+    );
+    let reply = session
+        .send("stop", &mut Ui::default(), idle())
+        .await
+        .unwrap();
+    assert_eq!(reply.text, "Okay, stopping there.");
+    let last = seen.lock().unwrap().last().unwrap()["messages"].to_string();
+    assert!(last.contains("[interrupted by the user]"), "{last}");
+    assert!(
+        last.contains("[The user interrupted your previous turn.]"),
+        "{last}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resume_restores_transcript() {
+    let (port, seen) = fake(vec![(say("First answer."), 0), (say("Second answer."), 0)]).await;
+    let f = fixture(port, "NOVA_CHAT_KEY_RESUME").await;
+    let id = {
+        let mut session = ChatSession::open(options(&f, true, None), None).unwrap();
+        session
+            .send("remember the word PINEAPPLE", &mut Ui::default(), idle())
+            .await
+            .unwrap();
+        session.id.clone()
+    };
+    assert_eq!(
+        harness_runtime::chat::latest_session(&f.data, &f.repo).as_deref(),
+        Some(id.as_str())
+    );
+    let mut resumed = ChatSession::open(options(&f, true, None), Some(&id)).unwrap();
+    assert_eq!(resumed.id, id);
+    let reply = resumed
+        .send("what was the word?", &mut Ui::default(), idle())
+        .await
+        .unwrap();
+    assert_eq!(reply.text, "Second answer.");
+    let last = seen.lock().unwrap()[1]["messages"].to_string();
+    assert!(
+        last.contains("PINEAPPLE") && last.contains("First answer."),
+        "{last}"
+    );
+    assert!(ChatSession::open(options(&f, true, None), Some("../etc")).is_err());
+}
