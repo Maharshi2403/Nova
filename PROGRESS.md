@@ -1394,3 +1394,17 @@ the hash is embedded in the pinned system prefix.
 Tests: test_evals.py (eval_runner_scripted_mode_deterministic, prompt_version_recorded).
 Baseline at this commit: scripted pass_rate 1.0 over 21 cases, mean 4.05 turns.
 Snapshot gate: ruff, mypy, 207 Python tests, scripted suite pass.
+
+## CC-07b — background shells for the model
+
+Bash accepts `run_in_background`; it returns a `shell_id` (≤4 concurrent per agent).
+New native tools BashOutput (`cmd.output`) and KillShell (`cmd.kill`) poll or stop a
+shell. They are offered only when Rust grants those broker tools, which the engine now
+does for every task. After the agent exits, the engine calls `shutdown_background`
+before verification and the diff gate. This kills each shell's whole process group, so
+background processes cannot outlive the agent or touch the tree being verified.
+Tests: broker_command.rs background_shell_poll_and_kill (poll, kill, cached final result,
+unknown id, exit code, 4-shell cap) and shells_killed_on_agent_exit (shell and its
+grandchild both die); test_agent_loop.py mapping and grant-gated offering.
+Gate: fmt, clippy, 374 Rust tests, ruff, mypy, 209 Python tests, scripted evals
+pass_rate 1.0 (mean turns 4.05, unchanged).

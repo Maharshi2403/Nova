@@ -1,6 +1,7 @@
 """Model-facing tools for the agent loop (CC-04) and their mapping onto Rust brokers.
 
-The model sees Claude Code-style tools (Read, Edit, Write, Glob, Grep, Bash, TodoWrite).
+The model sees Claude Code-style tools (Read, Edit, Write, Glob, Grep, Bash, BashOutput,
+KillShell, TodoWrite).
 Each call is validated here, translated to a brokered repo.*/cmd.* request, and its
 result rendered as tool_result text. Rust still enforces scope, paths, approvals and
 budgets on every brokered call; nothing here grants privilege.
@@ -85,7 +86,12 @@ class GrepInput(_Input):
 class BashInput(_Input):
     command: str = Field(min_length=1)
     timeout: int | None = Field(default=None, ge=1, le=600)
-    description: str | None = None
+    description: str | None = Field(default=None, max_length=2000)
+    run_in_background: bool = False
+
+
+class ShellIdInput(_Input):
+    shell_id: str = Field(min_length=1, max_length=64)
 
 
 class Todo(_Input):
@@ -174,7 +180,23 @@ SPECS: dict[str, tuple[str, type[_Input], str]] = {
         "Read, Glob and Grep instead of cat, find or grep. The task's acceptance commands "
         "are pre-approved; other commands may need human approval, and a pending approval "
         "is returned as an error. Default timeout 120 seconds; set timeout (seconds) for "
-        "slow commands.",
+        "slow commands. Set run_in_background=true for long-running processes such as dev "
+        "servers or watchers: it returns a shell_id immediately (at most four at a time). "
+        "Poll it with BashOutput and stop it with KillShell. Background shells are killed "
+        "when you finish.",
+    ),
+    "BashOutput": (
+        "cmd.output",
+        ShellIdInput,
+        "Get the output so far of a background shell started with Bash "
+        "run_in_background=true. While it runs, returns the merged output captured so far; "
+        "once it exits, returns the exit code and final output. Use KillShell to stop it.",
+    ),
+    "KillShell": (
+        "cmd.kill",
+        ShellIdInput,
+        "Stop a background shell and its whole process group, returning its output so "
+        "far. Use it when a background process is no longer needed.",
     ),
     "TodoWrite": (
         "",
@@ -353,6 +375,8 @@ async def _dispatch(name: str, args: Any, tool: Tool, state: ToolState) -> ToolO
         return ToolOutcome(_clip(text))
     if isinstance(args, BashInput):
         return await _bash(args, tool, state)
+    if isinstance(args, ShellIdInput):
+        return await _shell_control(name, args, tool)
     if isinstance(args, TodoWriteInput):
         if sum(t.status == "in_progress" for t in args.todos) > 1:
             return ToolOutcome("At most one todo can be in_progress.", True)
@@ -369,13 +393,40 @@ async def _bash(args: BashInput, tool: Tool, state: ToolState) -> ToolOutcome:
         request["description"] = args.description
     if args.timeout is not None:
         request["timeout_seconds"] = args.timeout
+    if args.run_in_background:
+        request["run_in_background"] = True
     response = await call_tool(tool, "cmd.run", request)
     if not response.ok or not isinstance(response.result, dict):
         return _error(response)
     result = response.result
+    if result.get("running") and result.get("shell_id"):
+        return ToolOutcome(
+            f"Started background shell {result['shell_id']}. Poll it with BashOutput; stop "
+            "it with KillShell."
+        )
+    return _render_command(result, state)
+
+
+async def _shell_control(name: str, args: ShellIdInput, tool: Tool) -> ToolOutcome:
+    broker = "cmd.output" if name == "BashOutput" else "cmd.kill"
+    response = await call_tool(tool, broker, {"shell_id": args.shell_id})
+    if not response.ok or not isinstance(response.result, dict):
+        return _error(response)
+    result = response.result
+    if result.get("running"):
+        text = f"[shell {args.shell_id} still running]\n{result.get('stdout') or ''}"
+        if result.get("truncated"):
+            text += "\n[output truncated]"
+        return ToolOutcome(_clip(text))
+    prefix = "[shell killed]\n" if result.get("killed") else ""
+    outcome = _render_command(result, None)
+    return ToolOutcome(prefix + outcome.content, is_error=outcome.is_error and not prefix)
+
+
+def _render_command(result: dict[str, Any], state: ToolState | None) -> ToolOutcome:
     code = result.get("exit_code")
     argv = result.get("argv")
-    if argv in state.acceptance and result.get("cwd", ".") in ("", "."):
+    if state is not None and argv in state.acceptance and result.get("cwd", ".") in ("", "."):
         if argv in state.passed_checks:
             state.passed_checks.remove(argv)
         if code == 0 and not result.get("timed_out"):

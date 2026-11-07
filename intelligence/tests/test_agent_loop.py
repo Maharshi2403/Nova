@@ -35,6 +35,7 @@ class FakeBroker:
             "files", {"app.py": "def add(a, b):\n    return a - b\n"}
         )
         self.test_exit = options.get("test_exit", 0)
+        self.shells: dict[str, list[str]] = {}
 
     def __call__(self, name: str, args: dict[str, Any]) -> ToolResponse:
         if name == "task.describe":
@@ -84,6 +85,9 @@ class FakeBroker:
                     ok=False, error="approval_required: shell command needs approval"
                 )
             argv = shlex.split(command) if command else args["argv"]
+            if args.get("run_in_background"):
+                self.shells["sh-1"] = argv
+                return ToolResponse(ok=True, result={"shell_id": "sh-1", "running": True})
             exit_code = self.test_exit if argv == CHECK else 0
             return ToolResponse(
                 ok=True,
@@ -95,6 +99,18 @@ class FakeBroker:
                     "stdout": "1 passed",
                     "stderr": "",
                 },
+            )
+        if name in ("cmd.output", "cmd.kill"):
+            if args["shell_id"] not in self.shells:
+                return ToolResponse(ok=False, error="not_found: unknown shell_id for this agent")
+            if name == "cmd.output":
+                return ToolResponse(
+                    ok=True, result={"shell_id": "sh-1", "running": True, "stdout": "serving"}
+                )
+            del self.shells[args["shell_id"]]
+            return ToolResponse(
+                ok=True,
+                result={"running": False, "killed": True, "exit_code": None, "stdout": "serving"},
             )
         raise AssertionError(name)
 
@@ -132,7 +148,9 @@ class FakeBroker:
         return [m for m in self.transcript if m.role == "user"]
 
 
-def run(broker: FakeBroker, max_turns: int = 20) -> list[tuple[str, dict[str, Any]]]:
+def run(
+    broker: FakeBroker, max_turns: int = 20, extra_tools: tuple[str, ...] = ()
+) -> list[tuple[str, dict[str, Any]]]:
     events: list[tuple[str, dict[str, Any]]] = []
     assignment = StartTask(
         role="agent",
@@ -147,6 +165,7 @@ def run(broker: FakeBroker, max_turns: int = 20) -> list[tuple[str, dict[str, An
             "repo.search",
             "cmd.run",
             "model.turn",
+            *extra_tools,
         ],
         max_tool_calls=100,
         max_model_turns=max_turns,
@@ -390,3 +409,34 @@ def test_exact_edit_tools_delegate_atomically_to_rust() -> None:
     assert "     1\tchanged" in result.content
     assert state.changed == ["a.py"]
     assert state.edits_since_check
+
+
+def test_background_shell_tools_map_to_rust_shell_control() -> None:
+    broker = FakeBroker(
+        [
+            [call("a", "Bash", command="python -m http.server", run_in_background=True)],
+            [call("b", "BashOutput", shell_id="sh-1"), call("c", "KillShell", shell_id="sh-1")],
+            [call("d", "BashOutput", shell_id="sh-1")],
+            [text("done")],
+        ]
+    )
+    run(broker, extra_tools=("cmd.output", "cmd.kill"))
+    names = [t["name"] for t in broker.turn_requests[0]["tools"]]
+    assert names[names.index("Bash") + 1 : names.index("Bash") + 3] == ["BashOutput", "KillShell"]
+    assert ("cmd.run", {"command": "python -m http.server", "run_in_background": True}) in (
+        broker.broker_calls
+    )
+    started = results_of(broker.user_messages()[1])[0]
+    assert "Started background shell sh-1" in started.content and not started.is_error
+    polled, killed = results_of(broker.user_messages()[2])
+    assert "still running" in polled.content and "serving" in polled.content
+    assert killed.content.startswith("[shell killed]") and not killed.is_error
+    gone = results_of(broker.user_messages()[3])[0]
+    assert gone.is_error and "unknown shell_id" in gone.content
+
+
+def test_background_shell_tools_hidden_without_grant() -> None:
+    broker = FakeBroker([[text("done")]])
+    run(broker)
+    names = [t["name"] for t in broker.turn_requests[0]["tools"]]
+    assert "BashOutput" not in names and "KillShell" not in names

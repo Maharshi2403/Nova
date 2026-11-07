@@ -432,3 +432,157 @@ async fn curl_denied_by_default() {
             .starts_with("approval_required")
     );
 }
+
+fn shell_broker(dir: &TempDir) -> RepoCommandBroker {
+    let tools: Vec<String> = [
+        "repo.read",
+        "repo.patch",
+        "cmd.run",
+        "cmd.output",
+        "cmd.kill",
+    ]
+    .map(String::from)
+    .to_vec();
+    let write = RepoWriteBroker::new(dir.path(), &tools, &["src".to_string()]).unwrap();
+    RepoCommandBroker::new(
+        write,
+        dir.path(),
+        &tools,
+        CommandPolicy::new(vec![vec![python()]]),
+    )
+    .unwrap()
+}
+
+async fn shell(b: &mut RepoCommandBroker, tool: &str, id: &str) -> ToolResponse {
+    b.handle(&ToolRequest {
+        tool: tool.into(),
+        arguments: json!({"shell_id": id}).as_object().unwrap().clone(),
+    })
+    .await
+}
+
+fn background(code: &str, extra: &[&str]) -> Value {
+    json!({"argv": argv(code, extra), "run_in_background": true, "merged_output": true})
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn background_shell_poll_and_kill() {
+    let dir = TempDir::new().unwrap();
+    let mut b = shell_broker(&dir);
+    let started = cmd(
+        &mut b,
+        background(
+            "import time; print('ready', flush=True); time.sleep(60)",
+            &[],
+        ),
+    )
+    .await;
+    assert!(started.ok, "{:?}", started.error);
+    let id = started.result.unwrap()["shell_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let polled = shell(&mut b, "cmd.output", &id).await.result.unwrap();
+        assert_eq!(polled["running"], true);
+        if polled["stdout"].as_str().unwrap().contains("ready") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "no background output");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let killed_at = Instant::now();
+    let killed = shell(&mut b, "cmd.kill", &id).await.result.unwrap();
+    assert!(killed_at.elapsed() < Duration::from_secs(5));
+    assert_eq!(killed["running"], false);
+    assert_eq!(killed["killed"], true);
+    assert!(killed["stdout"].as_str().unwrap().contains("ready"));
+    // The final result stays available, and other agents' ids are unknown.
+    assert_eq!(
+        shell(&mut b, "cmd.output", &id).await.result.unwrap()["killed"],
+        true
+    );
+    assert_eq!(
+        shell(&mut b, "cmd.output", "not-a-shell")
+            .await
+            .error
+            .unwrap(),
+        "not_found: unknown shell_id for this agent"
+    );
+
+    // A short job finishes on its own and reports its exit code.
+    let quick = cmd(&mut b, background("print('done')", &[])).await;
+    let id = quick.result.unwrap()["shell_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let finished = loop {
+        let polled = shell(&mut b, "cmd.output", &id).await.result.unwrap();
+        if polled["running"] == false {
+            break polled;
+        }
+        assert!(Instant::now() < deadline, "background job never finished");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(finished["exit_code"], 0);
+    assert!(finished["stdout"].as_str().unwrap().contains("done"));
+
+    // At most four concurrent background shells per agent.
+    for _ in 0..4 {
+        assert!(
+            cmd(&mut b, background("import time; time.sleep(60)", &[]))
+                .await
+                .ok
+        );
+    }
+    let fifth = cmd(&mut b, background("import time; time.sleep(60)", &[])).await;
+    assert!(fifth.error.unwrap().starts_with("shell_limit"));
+    b.shutdown_background().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn shells_killed_on_agent_exit() {
+    let dir = TempDir::new().unwrap();
+    let outside = TempDir::new().unwrap();
+    let pids = outside.path().join("pids");
+    let mut b = shell_broker(&dir);
+    // The background shell starts a grandchild; both must die with the agent.
+    let code = "import os, subprocess, sys, time\n\
+        child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n\
+        open(sys.argv[1] + '.tmp', 'w').write(f'{os.getpid()} {child.pid}')\n\
+        os.replace(sys.argv[1] + '.tmp', sys.argv[1])\n\
+        time.sleep(60)";
+    let started = cmd(&mut b, background(code, &[pids.to_str().unwrap()])).await;
+    assert!(started.ok, "{:?}", started.error);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !pids.exists() {
+        assert!(Instant::now() < deadline, "background shell never started");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let pids: Vec<String> = std::fs::read_to_string(&pids)
+        .unwrap()
+        .split_whitespace()
+        .map(String::from)
+        .collect();
+    let alive = |pid: &str| {
+        std::process::Command::new("/bin/kill")
+            .args(["-0", pid])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    };
+    assert!(pids.iter().all(|p| alive(p)));
+    b.shutdown_background().await;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while pids.iter().any(|p| alive(p)) {
+        assert!(
+            Instant::now() < deadline,
+            "background processes survived agent exit"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}

@@ -603,6 +603,8 @@ impl Execution {
             "repo.read".into(),
             "repo.patch".into(),
             "cmd.run".into(),
+            "cmd.output".into(),
+            "cmd.kill".into(),
             "repo.glob".into(),
             "repo.search".into(),
             "model.authorize".into(),
@@ -738,6 +740,8 @@ impl Execution {
         }
         .await;
         worker.shutdown(Duration::from_millis(500)).await;
+        // Background shells must not outlive the agent or touch the tree being verified.
+        broker.inner.shutdown_background().await;
         result?;
         task = transition(&self.store, &task, TaskState::Verifying).await?;
         let checks: Vec<Vec<String>> = task
