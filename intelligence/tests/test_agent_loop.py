@@ -38,6 +38,8 @@ class FakeBroker:
         self.shells: dict[str, list[str]] = {}
         self.project_memory: str | None = options.get("project_memory")
         self.verdicts: list[dict[str, Any]] = list(options.get("verdicts", []))
+        self.context_window: int = options.get("context_window", 200_000)
+        self.compactions = 0
 
     def __call__(self, name: str, args: dict[str, Any]) -> ToolResponse:
         if name == "task.describe":
@@ -51,6 +53,7 @@ class FakeBroker:
             task["runtime"] = {
                 "max_output_tokens": 4000,
                 "context_byte_cap": 65536,
+                "context_window": self.context_window,
                 "input_usd_per_million_tokens": 1,
                 "output_usd_per_million_tokens": 2,
             }
@@ -103,6 +106,11 @@ class FakeBroker:
                     "stdout": "1 passed",
                     "stderr": "",
                 },
+            )
+        if name == "model.compact":
+            self.compactions += 1
+            return ToolResponse(
+                ok=True, result={"seq": len(self.transcript), "compacted_messages": 3}
             )
         if name == "task.verify":
             return ToolResponse(ok=True, result=self.verdicts.pop(0))
@@ -515,3 +523,18 @@ def test_exhausted_fix_rounds_fail_without_claiming() -> None:
     events = run(broker, extra_tools=("task.verify",))
     kind, payload = events[-1]
     assert kind == "failed" and "after 3 fix rounds" in payload["reason"], payload
+
+
+def test_compaction_triggers_at_threshold() -> None:
+    # Fake usage is 120 tokens per turn: below 85% of 200k, above 85% of 140.
+    roomy = FakeBroker(FIX)
+    run(roomy, extra_tools=("model.compact",))
+    assert roomy.compactions == 0
+    tight = FakeBroker(FIX, context_window=140)
+    events = run(tight, extra_tools=("model.compact",))
+    assert events[-1][0] == "completed"
+    assert tight.compactions == 3, "before every turn after the first"
+    assert any("context compacted" in p.get("message", "") for k, p in events if k == "progress")
+    without_grant = FakeBroker(FIX, context_window=140)
+    run(without_grant)
+    assert without_grant.compactions == 0

@@ -368,7 +368,7 @@ impl LiveBroker {
             .clamp(1024, MAX_CONTEXT_BYTES)
     }
     pub fn runtime_context(&self) -> serde_json::Value {
-        serde_json::json!({"max_output_tokens": self.model.max_output_tokens, "context_byte_cap":self.context_cap(), "input_usd_per_million_tokens":self.model.input_usd_per_million_tokens, "cached_input_usd_per_million_tokens": self.model.cached_input_usd_per_million_tokens, "cache_write_usd_per_million_tokens": self.model.cache_write_usd_per_million_tokens, "output_usd_per_million_tokens":self.model.output_usd_per_million_tokens})
+        serde_json::json!({"max_output_tokens": self.model.max_output_tokens, "context_window": self.model.context_window, "context_byte_cap":self.context_cap(), "input_usd_per_million_tokens":self.model.input_usd_per_million_tokens, "cached_input_usd_per_million_tokens": self.model.cached_input_usd_per_million_tokens, "cache_write_usd_per_million_tokens": self.model.cache_write_usd_per_million_tokens, "output_usd_per_million_tokens":self.model.output_usd_per_million_tokens})
     }
     pub fn authorize(&mut self, request: &ToolRequest) -> ToolResponse {
         #[derive(Deserialize)]
@@ -867,6 +867,251 @@ impl LiveBroker {
                 },
                 ..unknown
             }),
+        )
+    }
+
+    /// Compact the Rust-owned transcript (CC-08): summarise everything before the last
+    /// [`crate::compaction::KEEP_TURNS`] assistant turns with the fast tier (same
+    /// provider), keep the task message verbatim, append deterministic facts, and
+    /// persist the compaction. The summary call is budgeted like any model turn.
+    pub async fn compact(&mut self, request: &ToolRequest) -> (ToolResponse, Option<Usage>) {
+        use crate::compaction;
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Args {
+            #[serde(default)]
+            focus: Option<String>,
+            #[serde(default)]
+            timeout_seconds: Option<f64>,
+        }
+        let Ok(args) =
+            serde_json::from_value::<Args>(serde_json::Value::Object(request.arguments.clone()))
+        else {
+            return (denied("invalid compaction request"), None);
+        };
+        if let Err(error) = self.restore_transcript().await {
+            return (
+                denied(&format!(
+                    "could not restore agent transcript: {}",
+                    harness_core::redaction::redact(&error.to_string())
+                )),
+                None,
+            );
+        }
+        if self.transcript.last().map(|m| m.role) != Some(Role::Assistant) {
+            return (denied("compaction runs only between turns"), None);
+        }
+        let Some(split) = compaction::split_point(&self.transcript) else {
+            return (denied("nothing to compact yet"), None);
+        };
+        let history = &self.transcript[..split];
+        let facts = compaction::facts(history);
+        let mut prompt = format!(
+            "Summarise this conversation history.\n\n<history>\n{}\n</history>",
+            compaction::render_history(history)
+        );
+        if let Some(focus) = args.focus.as_deref().filter(|f| !f.trim().is_empty()) {
+            prompt.push_str(&format!(
+                "\n\nFocus the summary on: {}",
+                focus.chars().take(1000).collect::<String>()
+            ));
+        }
+        let model = self
+            .routing
+            .as_ref()
+            .and_then(|r| {
+                r.registry
+                    .require(r.policy.model_for_tier(ModelTier::Fast), None, true)
+                    .ok()
+                    .filter(|m| m.provider == self.model.provider)
+                    .cloned()
+            })
+            .unwrap_or_else(|| self.model.clone());
+        let max_output = compaction::SUMMARY_OUTPUT_TOKENS.min(model.max_output_tokens);
+        let timeout = args
+            .timeout_seconds
+            .unwrap_or(300.0)
+            .min(MODEL_CALL_TIMEOUT_SECONDS);
+        if !timeout.is_finite() || timeout <= 0.0 {
+            return (denied("invalid provider timeout"), None);
+        }
+        let provider_request = ProviderTurnRequest {
+            model_id: model.model_id.clone(),
+            system: compaction::SYSTEM.into(),
+            tools: Vec::new(),
+            messages: vec![AgentMessage {
+                role: Role::User,
+                content: vec![harness_core::agent::ContentBlock::Text { text: prompt }],
+            }],
+            max_output_tokens: max_output,
+            timeout_seconds: timeout,
+        };
+        let provider_request = match harness_store::agents::sanitize(&provider_request) {
+            Ok(r) => r,
+            Err(_) => return (denied("invalid redacted compaction"), None),
+        };
+        let Ok(arguments) = serde_json::to_value(&provider_request) else {
+            return (denied("invalid compaction request"), None);
+        };
+        let input_bytes = serde_json::to_vec(&arguments).map_or(usize::MAX, |v| v.len());
+        if self.calls >= self.max_calls
+            || u64::from(max_output) > self.remaining_output
+            || (input_bytes / BYTES_PER_TOKEN_ESTIMATE) as u64 + u64::from(max_output)
+                > u64::from(model.context_window)
+        {
+            return (denied("model grant exceeds policy"), None);
+        }
+        let reserved = (input_bytes as f64 * model.input_reservation_price()
+            + f64::from(max_output) * model.output_usd_per_million_tokens)
+            / 1_000_000.0;
+        if !reserved.is_finite() || self.authorized_cost + reserved > self.task_cap {
+            return (denied("task spend cap exhausted"), None);
+        }
+        let id = self.agent_id();
+        if let Some(store) = &self.transcript_store
+            && store
+                .reserve_agent_call(&id, reserved, max_output)
+                .await
+                .is_err()
+        {
+            return (denied("could not persist compaction call"), None);
+        }
+        self.authorized_cost += reserved;
+        self.calls += 1;
+        self.remaining_output = self.remaining_output.saturating_sub(u64::from(max_output));
+        let unknown = Usage {
+            provider: model.provider.clone(),
+            model_id: model.model_id.clone(),
+            input_tokens: None,
+            output_tokens: None,
+            cached_input_tokens: None,
+            cost_usd: None,
+            price_source: PriceSource::Unknown,
+        };
+        let call = ToolRequest {
+            tool: "model.turn".into(),
+            arguments: arguments.as_object().cloned().unwrap_or_default(),
+        };
+        let outcome = invoke(
+            self.adapter_spec(),
+            &call,
+            &self.run,
+            &self.task,
+            self.attempt,
+            Duration::from_secs_f64(timeout + 5.0),
+        )
+        .await;
+        let response = match outcome {
+            Ok(response) if response.ok => response,
+            Ok(response) => {
+                let _ = self.release_failed_output(reserved, max_output).await;
+                return (response, Some(unknown));
+            }
+            Err(reason) => {
+                let _ = self.release_failed_output(reserved, max_output).await;
+                return (
+                    ToolResponse {
+                        ok: false,
+                        result: None,
+                        error: Some(format!("transient_provider: {reason}")),
+                    },
+                    Some(unknown),
+                );
+            }
+        };
+        let Some(result) = response
+            .result
+            .and_then(|v| serde_json::from_value::<ProviderTurnResult>(v).ok())
+            .and_then(|r| harness_store::agents::sanitize(&r).ok())
+        else {
+            return (denied("invalid provider turn"), Some(unknown));
+        };
+        let usage = &result.usage;
+        let (input, output) = (usage.input_tokens, usage.output_tokens);
+        let (cached, created) = (usage.cached_input_tokens, usage.cache_creation_input_tokens);
+        if result.provider != model.provider
+            || result.model_id != model.model_id
+            || input.is_some_and(|n| n > input_bytes as u64 + 8192)
+            || output.is_some_and(|n| n > u64::from(max_output))
+        {
+            return (denied("invalid provider measurements"), Some(unknown));
+        }
+        if let Some(output) = output {
+            self.remaining_output += u64::from(max_output).saturating_sub(output);
+        }
+        let cost = input.zip(output).and_then(|(input, output)| {
+            model.estimate_cost(input, output, cached.unwrap_or(0), created.unwrap_or(0))
+        });
+        if let Some(store) = &self.transcript_store
+            && store
+                .settle_agent_call(&id, reserved, cost, max_output, output)
+                .await
+                .is_err()
+        {
+            return (denied("could not settle compaction call"), Some(unknown));
+        }
+        if let Some(actual) = cost.filter(|c| c.is_finite() && *c >= 0.0) {
+            self.authorized_cost = (self.authorized_cost - reserved + actual).max(0.0);
+        }
+        let usage = Usage {
+            cost_usd: cost,
+            input_tokens: input,
+            output_tokens: output,
+            cached_input_tokens: cached,
+            price_source: if cost.is_some() {
+                PriceSource::RegistryEstimate
+            } else {
+                PriceSource::Unknown
+            },
+            ..unknown
+        };
+        let summary: String = result
+            .content
+            .iter()
+            .filter_map(|b| match b {
+                harness_core::agent::ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        if summary.trim().is_empty() {
+            return (denied("compaction produced an empty summary"), Some(usage));
+        }
+        let replacement = compaction::summary_message(&self.transcript[0], &summary, &facts);
+        let keep_last = self.transcript.len() - split;
+        let mut compacted = vec![replacement.clone()];
+        compacted.extend_from_slice(&self.transcript[split..]);
+        if let Err(e) = validate_transcript(&compacted) {
+            return (
+                denied(&format!("invalid compacted transcript: {e}")),
+                Some(usage),
+            );
+        }
+        if let Some(store) = &self.transcript_store
+            && store
+                .compact_transcript(&id, keep_last, std::slice::from_ref(&replacement))
+                .await
+                .is_err()
+        {
+            self.transcript_loaded = false;
+            return (denied("could not persist compaction"), Some(usage));
+        }
+        self.transcript = compacted;
+        if let Some(routing) = &mut self.routing {
+            routing.signals.observe_compaction();
+        }
+        (
+            ToolResponse {
+                ok: true,
+                result: Some(serde_json::json!({
+                    "seq": self.transcript.len(),
+                    "compacted_messages": split,
+                    "summary_model": model.id,
+                    "summary_bytes": summary.len(),
+                })),
+                error: None,
+            },
+            Some(usage),
         )
     }
 }

@@ -48,6 +48,13 @@ class InvalidTurnError(PermanentProviderError):
 # ---------------------------------------------------------------- Anthropic Messages
 
 
+def _omit_empty_tools(body: dict[str, Any]) -> dict[str, Any]:
+    """Providers reject an empty tools array; tool-free calls (compaction) omit it."""
+    if not body.get("tools"):
+        body.pop("tools", None)
+    return body
+
+
 def anthropic_body(request: ProviderTurnRequest, *, cache: bool) -> dict[str, Any]:
     system: dict[str, Any] = {"type": "text", "text": request.system}
     if cache:
@@ -77,16 +84,18 @@ def anthropic_body(request: ProviderTurnRequest, *, cache: bool) -> dict[str, An
         # Breakpoint 2 rolls forward with the conversation so each turn reads the
         # previous turn's cache entry.
         messages[-1]["content"][-1]["cache_control"] = EPHEMERAL
-    return {
-        "model": request.model_id,
-        "max_tokens": request.max_output_tokens,
-        "system": [system],
-        "tools": [
-            {"name": t.name, "description": t.description, "input_schema": t.input_schema}
-            for t in request.tools
-        ],
-        "messages": messages,
-    }
+    return _omit_empty_tools(
+        {
+            "model": request.model_id,
+            "max_tokens": request.max_output_tokens,
+            "system": [system],
+            "tools": [
+                {"name": t.name, "description": t.description, "input_schema": t.input_schema}
+                for t in request.tools
+            ],
+            "messages": messages,
+        }
+    )
 
 
 _ANTHROPIC_STOP: dict[str, StopReason] = {
@@ -158,23 +167,25 @@ def chat_body(request: ProviderTurnRequest) -> dict[str, Any]:
                 )
         if texts:
             messages.append({"role": "user", "content": "\n".join(texts)})
-    return {
-        "model": request.model_id,
-        "messages": messages,
-        "max_tokens": request.max_output_tokens,
-        "stream": False,
-        "tools": [
-            {
-                "type": "function",
-                "function": {
-                    "name": t.name,
-                    "description": t.description,
-                    "parameters": t.input_schema,
-                },
-            }
-            for t in request.tools
-        ],
-    }
+    return _omit_empty_tools(
+        {
+            "model": request.model_id,
+            "messages": messages,
+            "max_tokens": request.max_output_tokens,
+            "stream": False,
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": t.name,
+                        "description": t.description,
+                        "parameters": t.input_schema,
+                    },
+                }
+                for t in request.tools
+            ],
+        }
+    )
 
 
 def _arguments(text: Any) -> dict[str, Any]:
@@ -252,23 +263,25 @@ def responses_body(request: ProviderTurnRequest) -> dict[str, Any]:
                 items.append(
                     {"type": "function_call_output", "call_id": block.tool_use_id, "output": output}
                 )
-    return {
-        "model": request.model_id,
-        "instructions": request.system,
-        "input": items,
-        "max_output_tokens": request.max_output_tokens,
-        "store": False,
-        "tools": [
-            {
-                "type": "function",
-                "name": t.name,
-                "description": t.description,
-                "parameters": t.input_schema,
-                "strict": False,
-            }
-            for t in request.tools
-        ],
-    }
+    return _omit_empty_tools(
+        {
+            "model": request.model_id,
+            "instructions": request.system,
+            "input": items,
+            "max_output_tokens": request.max_output_tokens,
+            "store": False,
+            "tools": [
+                {
+                    "type": "function",
+                    "name": t.name,
+                    "description": t.description,
+                    "parameters": t.input_schema,
+                    "strict": False,
+                }
+                for t in request.tools
+            ],
+        }
+    )
 
 
 def parse_responses(data: dict[str, Any]) -> tuple[list[ContentBlock], StopReason, TurnUsage]:

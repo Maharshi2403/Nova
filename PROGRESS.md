@@ -1515,3 +1515,36 @@ posttooluse_formatter_runs_after_edit, stop_hook_can_force_continue,
 hook_timeout_does_not_hang_agent).
 Gate on macOS arm64: fmt, clippy -D warnings, 392 Rust tests, ruff, mypy, 213 Python
 tests, scripted evals pass_rate 1.0 (mean turns 4.05).
+
+## CC-08 — model-summarised context compaction (D3)
+
+New brokered `model.compact`, implemented by `LiveBroker::compact` with helpers in
+`harness_runtime::compaction`:
+- Everything before the last 4 assistant turns is rendered as data for the
+  summariser. Tool results keep their head and tail; the newest history is kept
+  first, within 400 KB.
+- The summary is written by the routing policy's fast-tier model on the same
+  provider, falling back to the current model. The call has no tools offered, a
+  structured summary prompt and a 4096-token output allowance.
+- The summary call is reserved, settled and capped like any model turn, counted as a
+  model turn by the supervisor, and audited in the engine's provider-call path.
+- The replacement user message keeps the task message (with its acceptance commands)
+  verbatim. It then adds the summary and a deterministic `<compaction-facts>` block:
+  files changed, commands with exit lines and failing-output tails, and the latest
+  Rust verification feedback.
+- The compaction is persisted through the append-only `compactions` table, so
+  restores serve the compacted view. Compaction is a CC-12 escalation signal.
+- PreCompact hooks run first and may veto it.
+- The agent loop triggers compaction when the last turn's total tokens reach 85% of
+  `context_window` (now in the runtime context). It also compacts once and retries
+  when Rust refuses an oversized transcript. A refused compaction is non-fatal.
+- Provider builders omit an empty `tools` array.
+- The handover's facts extractor was `memory.py`. Since Rust owns the transcript,
+  facts are extracted in Rust; `memory.py` stays for the legacy coder.
+- Manual `/compact` arrives with CC-16.
+Tests: live_turn.rs (compaction_preserves_changed_files_and_failing_tests,
+compaction_never_drops_acceptance, compacted_request_smaller_than_threshold,
+compaction_cost_recorded, compaction_persists_across_broker_restart),
+test_agent_loop.py compaction_triggers_at_threshold.
+Gate on macOS arm64: fmt, clippy -D warnings, 397 Rust tests, ruff, mypy, 214 Python
+tests, scripted evals pass_rate 1.0 (mean turns 4.05).

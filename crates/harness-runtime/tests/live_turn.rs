@@ -434,3 +434,187 @@ async fn escalation_respects_budget() {
     assert!(reason.contains("two_failed_fix_rounds"), "{reason}");
     assert_eq!(seen.lock().unwrap().len(), 1, "no dispatch past the budget");
 }
+
+/// CC-08: an OpenAI-compatible tool-call reply.
+fn tool_reply(id: &str, name: &str, input: Value) -> (u16, Value) {
+    (
+        200,
+        json!({"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":null,
+            "tool_calls":[{"id":id,"type":"function","function":{"name":name,"arguments":input.to_string()}}]}}],
+            "usage":{"prompt_tokens":100,"completion_tokens":5}}),
+    )
+}
+
+fn result_turn(seq: u32, id: &str, content: &str, is_error: bool) -> Value {
+    json!({
+        "model_id":"coder","expect_seq":seq,
+        "append":[{"role":"user","content":[{"type":"tool_result","tool_use_id":id,"content":content,"is_error":is_error}]}],
+        "max_output_tokens":1000,"timeout_seconds":30.0,"retry_attempt":1
+    })
+}
+
+/// Six assistant turns: Write, a failing Bash check, then four large Reads.
+async fn long_conversation() -> (LiveBroker, Arc<Mutex<Vec<Value>>>) {
+    long_conversation_with(None).await
+}
+
+async fn long_conversation_with(
+    store: Option<harness_store::Store>,
+) -> (LiveBroker, Arc<Mutex<Vec<Value>>>) {
+    let mut script = vec![
+        tool_reply("c1", "Write", json!({"file_path":"app.py","content":"x"})),
+        tool_reply("c2", "Bash", json!({"command":"python -m pytest -q"})),
+    ];
+    for i in 3..=6 {
+        script.push(tool_reply(
+            &format!("c{i}"),
+            "Read",
+            json!({"file_path":"big.py"}),
+        ));
+    }
+    script.push((
+        200,
+        json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant",
+            "content":"SUMMARY: wrote app.py; pytest fails in test_add."}}],
+            "usage":{"prompt_tokens":900,"completion_tokens":40}}),
+    ));
+    let (port, seen) = fake_script(script).await;
+    let mut live = broker(port, 1.0);
+    if let Some(store) = store {
+        live = live.with_transcript_store(store);
+    }
+    let mut task = first(
+        0,
+        "# Task: fix add\n## Acceptance commands\n- python -m pytest -q",
+    );
+    task["tools"] = json!([
+        {"name":"Read","description":"Read a file","input_schema":{"type":"object"}},
+        {"name":"Write","description":"Write a file","input_schema":{"type":"object"}},
+        {"name":"Bash","description":"Run","input_schema":{"type":"object"}}]);
+    assert!(live.turn(&turn(task)).await.0.ok);
+    let results = [
+        ("c1", "app.py updated.".to_owned(), false),
+        (
+            "c2",
+            format!(
+                "exit code: 1\nstdout:\n{}\nFAILED test_add - assert 1 == 2",
+                ".".repeat(60_000)
+            ),
+            true,
+        ),
+        ("c3", "x".repeat(200), false),
+        ("c4", "y".repeat(200), false),
+        ("c5", "z".repeat(200), false),
+    ];
+    for (i, (id, content, is_error)) in results.iter().enumerate() {
+        let (r, _) = live
+            .turn(&turn(result_turn(2 + 2 * i as u32, id, content, *is_error)))
+            .await;
+        assert!(r.ok, "{r:?}");
+    }
+    assert_eq!(live.transcript().len(), 12);
+    (live, seen)
+}
+
+fn compact_request() -> ToolRequest {
+    ToolRequest {
+        tool: "model.compact".into(),
+        arguments: serde_json::Map::new(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn compaction_preserves_changed_files_and_failing_tests() {
+    let (mut live, seen) = long_conversation().await;
+    let (r, _) = live.compact(&compact_request()).await;
+    assert!(r.ok, "{r:?}");
+    let result = r.result.unwrap();
+    assert_eq!(result["compacted_messages"], 5);
+    assert_eq!(result["seq"], 8, "summary + the last four assistant turns");
+    let summary = serde_json::to_string(&live.transcript()[0]).unwrap();
+    assert!(summary.contains("SUMMARY: wrote app.py"), "{summary}");
+    assert!(summary.contains("- app.py"), "{summary}");
+    assert!(
+        summary.contains("python -m pytest -q -> exit code: 1 (failed)"),
+        "{summary}"
+    );
+    assert!(summary.contains("FAILED test_add"), "{summary}");
+    // The summariser saw the history as data and was offered no tools.
+    let request = seen.lock().unwrap().last().unwrap().clone();
+    assert!(request.get("tools").is_none(), "{request}");
+    assert!(request["messages"].to_string().contains("FAILED test_add"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn compaction_never_drops_acceptance() {
+    let (mut live, _) = long_conversation().await;
+    assert!(live.compact(&compact_request()).await.0.ok);
+    let first = serde_json::to_string(&live.transcript()[0]).unwrap();
+    assert!(
+        first.contains("## Acceptance commands\\n- python -m pytest -q"),
+        "{first}"
+    );
+    assert_eq!(
+        live.transcript()[0].content[0],
+        harness_core::agent::ContentBlock::Text {
+            text: "# Task: fix add\n## Acceptance commands\n- python -m pytest -q".into()
+        }
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn compacted_request_smaller_than_threshold() {
+    let (mut live, seen) = long_conversation().await;
+    let before = seen.lock().unwrap().last().unwrap().to_string().len();
+    assert!(live.compact(&compact_request()).await.0.ok);
+    // The worker continues with the new sequence; the next turn is much smaller.
+    let (r, _) = live.turn(&turn(result_turn(8, "c6", "ok", false))).await;
+    assert!(r.ok, "{r:?}");
+    let after = seen.lock().unwrap().last().unwrap().to_string().len();
+    assert!(after * 4 < before, "{after} vs {before}");
+    let (r, _) = live
+        .turn(&turn(result_turn(12, "c6", "stale", false)))
+        .await;
+    assert!(
+        error(&r).contains("out of sync"),
+        "the pre-compaction seq is stale"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn compaction_cost_recorded() {
+    let (mut live, _) = long_conversation().await;
+    let (r, usage) = live.compact(&compact_request()).await;
+    assert!(r.ok, "{r:?}");
+    let usage = usage.unwrap();
+    assert_eq!(usage.input_tokens, Some(900));
+    assert_eq!(usage.output_tokens, Some(40));
+    // Registry prices: $1/M input, $2/M output.
+    assert!((usage.cost_usd.unwrap() - (900.0 + 80.0) / 1e6).abs() < 1e-12);
+    // Too little history is refused without a provider call.
+    let (port, seen) = fake(text_reply()).await;
+    let mut fresh = broker(port, 1.0);
+    assert!(fresh.turn(&turn(first(0, "hi"))).await.0.ok);
+    let (r, _) = fresh.compact(&compact_request()).await;
+    assert!(error(&r).contains("nothing to compact"), "{r:?}");
+    assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn compaction_persists_across_broker_restart() {
+    let (_dir, store) = transcript_store().await;
+    let (mut live, _) = long_conversation_with(Some(store.clone())).await;
+    assert!(live.compact(&compact_request()).await.0.ok);
+    let compacted = live.transcript().to_vec();
+    drop(live);
+    let id: String = sqlx::query_scalar("SELECT id FROM agents")
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    let snapshot = store.load_agent(&id).await.unwrap();
+    assert_eq!(
+        snapshot.messages, compacted,
+        "the store serves the compacted view"
+    );
+    assert_eq!(snapshot.calls, 7, "six turns plus the summary call");
+}

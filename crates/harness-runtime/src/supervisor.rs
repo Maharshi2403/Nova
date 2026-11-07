@@ -217,7 +217,7 @@ async fn drive<B: ToolBroker>(
                             return Err(SuperviseError::BudgetExceeded("model turns"));
                         }
                     }
-                    "model.complete" | "model.turn" => {
+                    "model.complete" | "model.turn" | "model.compact" => {
                         if model_turns >= max_model_turns {
                             return Err(SuperviseError::BudgetExceeded("model turns"));
                         }

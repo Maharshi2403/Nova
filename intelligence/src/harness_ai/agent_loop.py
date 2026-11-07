@@ -51,6 +51,7 @@ REPEAT_FAILURE_LIMIT = 3
 SYSTEM_PROMPT = load_prompt()
 
 
+COMPACT_THRESHOLD = 0.85  # fraction of the context window that triggers compaction (CC-08)
 TODO_STALE_CALLS = 10  # tool calls without a TodoWrite before a reminder (CC-09)
 
 
@@ -158,6 +159,10 @@ async def _converse(assignment: StartTask, tool: Tool, emit: Emit) -> Completed 
     tools = tool_specs(assignment.allowed_tools)
     system = system_prompt(root, tools, project_memory)
     rust_verifies = "task.verify" in assignment.allowed_tools
+    can_compact = "model.compact" in assignment.allowed_tools
+    context_window = int(runtime.get("context_window") or 0)
+    compact_at = int(context_window * COMPACT_THRESHOLD)
+    needs_compaction = False
     per_response = min(int(runtime.get("max_output_tokens", 8192)), MAX_RESPONSE_TOKENS)
     remaining_output = assignment.max_output_tokens
     max_turns = assignment.max_model_turns or assignment.max_tool_calls
@@ -183,22 +188,51 @@ async def _converse(assignment: StartTask, tool: Tool, emit: Emit) -> Completed 
         limit = min(per_response, remaining_output)
         if limit <= 0:
             return Failed(reason="output token budget exhausted", retryable=True)
-        result = await _turn(
-            tool,
-            assignment,
-            seq=seq,
-            append=[AgentMessage(role="user", content=pending)],
-            first=seq == 0,
-            system=system,
-            tools=tools,
-            max_output_tokens=limit,
-        )
+        if needs_compaction and seq > 0:
+            seq = await _compact(tool, seq, emit)
+            needs_compaction = False
+        try:
+            result = await _turn(
+                tool,
+                assignment,
+                seq=seq,
+                append=[AgentMessage(role="user", content=pending)],
+                first=seq == 0,
+                system=system,
+                tools=tools,
+                max_output_tokens=limit,
+            )
+        except TurnError as exc:
+            if not (can_compact and seq > 0 and "compact the conversation" in exc.reason):
+                raise
+            # Rust refused an oversized transcript: compact once, then retry the turn.
+            seq = await _compact(tool, seq, emit)
+            result = await _turn(
+                tool,
+                assignment,
+                seq=seq,
+                append=[AgentMessage(role="user", content=pending)],
+                first=False,
+                system=system,
+                tools=tools,
+                max_output_tokens=limit,
+            )
         seq = result.seq
         pending = []
         _report_usage(emit, assignment, result, runtime)
         if result.usage.output_tokens is None:
             return Failed(reason="unknown output usage prevents another call", retryable=False)
         remaining_output -= result.usage.output_tokens
+        used = sum(
+            n or 0
+            for n in (
+                result.usage.input_tokens,
+                result.usage.cached_input_tokens,
+                result.usage.cache_creation_input_tokens,
+                result.usage.output_tokens,
+            )
+        )
+        needs_compaction = can_compact and compact_at > 0 and used >= compact_at
 
         texts = [b.text for b in result.content if isinstance(b, TextBlock)]
         if texts:
@@ -322,6 +356,19 @@ async def _converse(assignment: StartTask, tool: Tool, emit: Emit) -> Completed 
             )
             repeats = 0
     return Failed(reason="turn budget exhausted", retryable=True)
+
+
+async def _compact(tool: Tool, seq: int, emit: Emit) -> int:
+    """Ask Rust to compact the transcript; returns the new sequence (unchanged on failure)."""
+    response = await call_tool(tool, "model.compact", {})
+    if response.ok and isinstance(response.result, dict) and "seq" in response.result:
+        hidden = response.result.get("compacted_messages")
+        emit("progress", {"message": f"context compacted ({hidden} messages)"})
+        return int(response.result["seq"])
+    # Compaction is an optimisation: a refusal (nothing to compact, hook veto, budget)
+    # leaves the conversation as it was and the next turn proceeds or fails on its own.
+    emit("progress", {"message": f"compaction skipped: {(response.error or '')[:200]}"})
+    return seq
 
 
 async def _turn(

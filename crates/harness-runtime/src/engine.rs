@@ -535,7 +535,38 @@ impl ToolBroker for Broker {
                 |live| live.authorize(request),
             );
         }
-        if request.tool == "model.complete" || request.tool == "model.turn" {
+        if request.tool == "model.compact" {
+            // PreCompact hooks run first and may veto the compaction.
+            match self
+                .hook(
+                    harness_core::hooks::HookEvent::PreCompact,
+                    None,
+                    serde_json::json!({"trigger": "auto"}),
+                )
+                .await
+            {
+                Err(reason) => {
+                    return ToolResponse {
+                        ok: false,
+                        result: None,
+                        error: Some(reason),
+                    };
+                }
+                Ok(outcome) => {
+                    if let Some(reason) = outcome.blocked {
+                        return ToolResponse {
+                            ok: false,
+                            result: None,
+                            error: Some(format!("hook_blocked: {reason}")),
+                        };
+                    }
+                }
+            }
+        }
+        if matches!(
+            request.tool.as_str(),
+            "model.complete" | "model.turn" | "model.compact"
+        ) {
             let Some(live) = self.live.as_mut() else {
                 return ToolResponse {
                     ok: false,
@@ -556,10 +587,10 @@ impl ToolBroker for Broker {
                     error: Some("provider call audit failed".into()),
                 };
             }
-            let (response, usage) = if request.tool == "model.turn" {
-                live.turn(request).await
-            } else {
-                live.complete(request).await
+            let (response, usage) = match request.tool.as_str() {
+                "model.turn" => live.turn(request).await,
+                "model.compact" => live.compact(request).await,
+                _ => live.complete(request).await,
             };
             if let Some(usage) = usage
                 && self
@@ -876,6 +907,7 @@ impl Execution {
             "model.authorize".into(),
             "model.complete".into(),
             "model.turn".into(),
+            "model.compact".into(),
             "todo.write".into(),
             "task.verify".into(),
         ];
