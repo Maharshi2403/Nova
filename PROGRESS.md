@@ -1701,3 +1701,30 @@ tasks, final checks pass, synthesis continues the planning transcript); tests/pl
 seed conversion.
 Gate on macOS arm64: fmt, clippy -D warnings, 414 Rust tests, ruff, mypy, 218 Python
 tests, scripted evals pass_rate 1.0 (mean turns 4.05), offline demo --tasks 3 PASS.
+
+## CC-03b — streamed native turns with an idle timeout
+
+New `harness_ai.providers.sse`.
+- Anthropic Messages and OpenAI Responses turns are sent with `stream: true`.
+- A stream that sends no bytes for 60 s fails as a transient error, which the agent
+  loop retries idempotently.
+- SSE frames are decoded with CRLF and split-chunk handling; comments and keep-alives
+  are ignored.
+- Anthropic streams are reassembled: text deltas are joined, and partial tool-input
+  JSON is accumulated per content-block index (unparsable input reaches the loop as
+  `__invalid_arguments__`). Usage from message_start and message_delta is merged.
+- Responses streams use the terminal `response.completed`/`response.incomplete`
+  object.
+- Stream error events are classified (overloaded/api/rate-limit/server are
+  transient). A stream that ends early is transient. A plain-JSON reply to a stream
+  request is accepted unchanged.
+- The reassembled body goes through the existing parsers, so stop-reason, usage and
+  tool validation are identical.
+- Compatible chat endpoints are not streamed: not all of them report usage when
+  streaming, and Rust needs measured usage.
+- The per-call wall clock (≤600 s, enforced by Rust) is unchanged. Live text streaming
+  to the CLI/desktop belongs with CC-16.
+Tests: test_turns.py partial_tool_json_accumulates, responses stream,
+sse_idle_timeout_is_transient, stream error classification, compatible chat stays
+non-streaming. Gate: ruff, mypy, 223 Python tests, 414 Rust tests, scripted evals
+pass_rate 1.0.

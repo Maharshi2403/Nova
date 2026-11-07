@@ -32,6 +32,12 @@ from harness_ai.agent_types import (
 )
 from harness_ai.providers.base import PermanentProviderError
 from harness_ai.providers.http_json import request_json
+from harness_ai.providers.sse import (
+    IDLE_TIMEOUT_SECONDS,
+    assemble_anthropic,
+    assemble_responses,
+    request_stream,
+)
 
 Dialect = Literal["anthropic", "openai", "compatible"]
 MAX_TURN_RESPONSE_BYTES = 8 * 1024 * 1024
@@ -359,6 +365,7 @@ async def provider_turn(
     provider: str,
     cache: bool = False,
     transport: httpx.AsyncBaseTransport | None = None,
+    idle_timeout: float = IDLE_TIMEOUT_SECONDS,
 ) -> ProviderTurnResult:
     if dialect == "anthropic":
         body, path, parse = anthropic_body(request, cache=cache), "/messages", parse_anthropic
@@ -366,15 +373,36 @@ async def provider_turn(
         body, path, parse = responses_body(request), "/responses", parse_responses
     else:
         body, path, parse = chat_body(request), "/chat/completions", parse_chat
-    data = await request_json(
-        "POST",
-        base_url.rstrip("/") + path,
-        headers=headers,
-        body=body,
-        timeout=request.timeout_seconds,
-        limit=MAX_TURN_RESPONSE_BYTES,
-        transport=transport,
-    )
+    url = base_url.rstrip("/") + path
+    data: dict[str, Any]
+    if dialect in ("anthropic", "openai"):
+        # CC-03b: native providers stream; a stalled stream fails fast as transient.
+        streamed = await request_stream(
+            url,
+            headers=headers,
+            body={**body, "stream": True},
+            timeout=request.timeout_seconds,
+            limit=MAX_TURN_RESPONSE_BYTES,
+            idle_timeout=idle_timeout,
+            transport=transport,
+        )
+        if isinstance(streamed, dict):
+            data = streamed
+        elif dialect == "anthropic":
+            data = assemble_anthropic(streamed)
+        else:
+            data = assemble_responses(streamed)
+    else:
+        # Compatible servers do not all report usage when streaming; Rust needs it.
+        data = await request_json(
+            "POST",
+            url,
+            headers=headers,
+            body=body,
+            timeout=request.timeout_seconds,
+            limit=MAX_TURN_RESPONSE_BYTES,
+            transport=transport,
+        )
     try:
         parsed = parse(data)
     except (KeyError, TypeError, AttributeError, ValueError) as exc:

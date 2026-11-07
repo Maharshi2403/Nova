@@ -292,3 +292,197 @@ def test_bodies_offer_every_tool() -> None:
         (responses_body(request()), "tools"),
     ):
         assert len(body[key]) == len(TOOLS)
+
+
+# ------------------------------------------------------------------ CC-03b streaming
+
+
+def sse(*events: tuple[str, dict[str, Any]]) -> bytes:
+    return (
+        b"".join(
+            f"event: {name}\r\ndata: {json.dumps(data)}\r\n\r\n".encode() for name, data in events
+        )
+        + b": keep-alive\n\n"
+    )
+
+
+def run_stream(
+    dialect: str,
+    chunks: list[bytes],
+    *,
+    delay: float = 0.0,
+    idle_timeout: float = 5.0,
+) -> tuple[Any, list[dict[str, Any]]]:
+    seen: list[dict[str, Any]] = []
+
+    async def body() -> Any:
+        for chunk in chunks:
+            if delay:
+                await asyncio.sleep(delay)
+            yield chunk
+
+    def handler(http: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(http.content))
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=body())
+
+    result = asyncio.run(
+        provider_turn(
+            dialect,  # type: ignore[arg-type]
+            request(),
+            base_url="http://127.0.0.1:9/v1",
+            headers={"Authorization": "Bearer k"},
+            provider="p",
+            transport=httpx.MockTransport(handler),
+            idle_timeout=idle_timeout,
+        )
+    )
+    return result, seen
+
+
+ANTHROPIC_STREAM = sse(
+    (
+        "message_start",
+        {
+            "type": "message_start",
+            "message": {"usage": {"input_tokens": 40, "cache_read_input_tokens": 10}},
+        },
+    ),
+    (
+        "content_block_start",
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+    ),
+    (
+        "content_block_delta",
+        {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "text_delta", "text": "Read"},
+        },
+    ),
+    (
+        "content_block_delta",
+        {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "text_delta", "text": "ing."},
+        },
+    ),
+    (
+        "content_block_start",
+        {
+            "type": "content_block_start",
+            "index": 1,
+            "content_block": {"type": "tool_use", "id": "toolu_1", "name": "Read", "input": {}},
+        },
+    ),
+    (
+        "content_block_delta",
+        {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {"type": "input_json_delta", "partial_json": '{"file_'},
+        },
+    ),
+    (
+        "content_block_delta",
+        {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {"type": "input_json_delta", "partial_json": 'path": "a.py"}'},
+        },
+    ),
+    (
+        "content_block_start",
+        {
+            "type": "content_block_start",
+            "index": 2,
+            "content_block": {"type": "tool_use", "id": "toolu_2", "name": "Grep", "input": {}},
+        },
+    ),
+    (
+        "content_block_delta",
+        {
+            "type": "content_block_delta",
+            "index": 2,
+            "delta": {"type": "input_json_delta", "partial_json": '{"pattern": "x"'},
+        },
+    ),
+    (
+        "message_delta",
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": "tool_use"},
+            "usage": {"output_tokens": 25},
+        },
+    ),
+    ("message_stop", {"type": "message_stop"}),
+)
+
+
+def test_partial_tool_json_accumulates() -> None:
+    # Split mid-frame and mid-CRLF to exercise reassembly.
+    chunks = [ANTHROPIC_STREAM[i : i + 37] for i in range(0, len(ANTHROPIC_STREAM), 37)]
+    result, seen = run_stream("anthropic", chunks)
+    assert seen[0]["stream"] is True
+    assert result.content[0] == TextBlock(text="Reading.")
+    assert result.content[1] == ToolUseBlock(id="toolu_1", name="Read", input={"file_path": "a.py"})
+    # Truncated JSON reaches the agent loop as a tool error, not a failed turn.
+    assert result.content[2].input == {"__invalid_arguments__": '{"pattern": "x"'}
+    assert result.stop_reason == "tool_use"
+    assert result.usage.input_tokens == 50 and result.usage.output_tokens == 25
+    assert result.usage.cached_input_tokens == 10
+
+
+def test_responses_stream_uses_completed_response() -> None:
+    final = {
+        "status": "completed",
+        "output": [
+            {
+                "type": "function_call",
+                "call_id": "c1",
+                "name": "Read",
+                "arguments": '{"file_path":"b"}',
+            }
+        ],
+        "usage": {"input_tokens": 12, "output_tokens": 3},
+    }
+    stream = sse(
+        ("response.created", {"type": "response.created", "response": {"status": "in_progress"}}),
+        (
+            "response.function_call_arguments.delta",
+            {"type": "response.function_call_arguments.delta", "delta": "{"},
+        ),
+        ("response.completed", {"type": "response.completed", "response": final}),
+    )
+    result, seen = run_stream("openai", [stream])
+    assert seen[0]["stream"] is True
+    assert result.content == [ToolUseBlock(id="c1", name="Read", input={"file_path": "b"})]
+    assert result.stop_reason == "tool_use"
+
+
+def test_sse_idle_timeout_is_transient() -> None:
+    with pytest.raises(TransientProviderError, match="idle"):
+        run_stream(
+            "anthropic", [ANTHROPIC_STREAM[:50], ANTHROPIC_STREAM[50:]], delay=0.3, idle_timeout=0.1
+        )
+
+
+def test_stream_errors_and_early_end_are_classified() -> None:
+    overloaded = sse(("error", {"type": "error", "error": {"type": "overloaded_error"}}))
+    with pytest.raises(TransientProviderError, match="overloaded_error"):
+        run_stream("anthropic", [overloaded])
+    with pytest.raises(TransientProviderError, match="before the response completed"):
+        run_stream("openai", [sse(("response.created", {"type": "response.created"}))])
+
+
+def test_compatible_chat_is_not_streamed() -> None:
+    _, seen = run(
+        "compatible",
+        {
+            "choices": [
+                {"finish_reason": "stop", "message": {"role": "assistant", "content": "hi"}}
+            ],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+        },
+    )
+    assert seen[0]["body"].get("stream") is False
