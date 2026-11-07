@@ -6,7 +6,7 @@ use std::io::{self, BufRead, Write};
 
 use crate::protocol::{Envelope, EnvelopeError};
 
-pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
+pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Debug)]
 pub enum FrameError {

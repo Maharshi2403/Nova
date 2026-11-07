@@ -1,5 +1,5 @@
 //! Rust owns routing, per-call grants and credentials. Coder processes never get API keys.
-/// Largest prompt a coder may send per model call (~64k tokens). Bounded by the 1 MiB
+/// Largest prompt a coder may send per model call (~64k tokens). Bounded by the 8 MiB
 /// protocol frame, which carries the prompt JSON-escaped.
 pub const MAX_CONTEXT_BYTES: usize = 256 * 1024;
 /// Per model call, matching Claude Code's 10-minute API timeout; long responses need it.

@@ -1,0 +1,79 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://nova.local/schemas/agent-turn.schema.json",
+  "title": "Nova agent turn contract (model.turn)",
+  "description": "Structural shape only. Transcript rules (alternating roles, every tool_use answered by the next user message) are enforced by harness_core::agent::validate_transcript and harness_ai.agent_types.validate_transcript.",
+  "$defs": {
+    "id": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"},
+    "name": {"type": "string", "pattern": "^[A-Za-z0-9_.-]{1,64}$"},
+    "text_block": {
+      "type": "object", "additionalProperties": false, "required": ["type", "text"],
+      "properties": {"type": {"const": "text"}, "text": {"type": "string"}}
+    },
+    "tool_use_block": {
+      "type": "object", "additionalProperties": false, "required": ["type", "id", "name", "input"],
+      "properties": {
+        "type": {"const": "tool_use"}, "id": {"$ref": "#/$defs/id"},
+        "name": {"$ref": "#/$defs/name"}, "input": {"type": "object"}
+      }
+    },
+    "tool_result_block": {
+      "type": "object", "additionalProperties": false, "required": ["type", "tool_use_id", "content"],
+      "properties": {
+        "type": {"const": "tool_result"}, "tool_use_id": {"$ref": "#/$defs/id"},
+        "content": {"type": "string"}, "is_error": {"type": "boolean"}
+      }
+    },
+    "block": {"oneOf": [
+      {"$ref": "#/$defs/text_block"}, {"$ref": "#/$defs/tool_use_block"}, {"$ref": "#/$defs/tool_result_block"}
+    ]},
+    "message": {
+      "type": "object", "additionalProperties": false, "required": ["role", "content"],
+      "properties": {
+        "role": {"enum": ["user", "assistant"]},
+        "content": {"type": "array", "minItems": 1, "maxItems": 64, "items": {"$ref": "#/$defs/block"}}
+      }
+    },
+    "tool_spec": {
+      "type": "object", "additionalProperties": false, "required": ["name", "description", "input_schema"],
+      "properties": {
+        "name": {"$ref": "#/$defs/name"}, "description": {"type": "string", "minLength": 1},
+        "input_schema": {"type": "object", "required": ["type"], "properties": {"type": {"const": "object"}}}
+      }
+    },
+    "stop_reason": {"enum": ["tool_use", "end_turn", "max_tokens", "refusal", "pause_turn"]},
+    "usage": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "input_tokens": {"type": ["integer", "null"], "minimum": 0},
+        "output_tokens": {"type": ["integer", "null"], "minimum": 0},
+        "cached_input_tokens": {"type": ["integer", "null"], "minimum": 0},
+        "cache_creation_input_tokens": {"type": ["integer", "null"], "minimum": 0}
+      }
+    },
+    "turn_request": {
+      "type": "object", "additionalProperties": false,
+      "required": ["model_id", "expect_seq", "append", "max_output_tokens", "timeout_seconds", "retry_attempt"],
+      "properties": {
+        "model_id": {"type": "string", "minLength": 1},
+        "expect_seq": {"type": "integer", "minimum": 0},
+        "append": {"type": "array", "items": {"$ref": "#/$defs/message"}},
+        "system": {"type": ["string", "null"]},
+        "tools": {"type": ["array", "null"], "maxItems": 64, "items": {"$ref": "#/$defs/tool_spec"}},
+        "max_output_tokens": {"type": "integer", "minimum": 1},
+        "timeout_seconds": {"type": "number", "exclusiveMinimum": 0},
+        "retry_attempt": {"type": "integer", "minimum": 1, "maximum": 3}
+      }
+    },
+    "turn_result": {
+      "type": "object", "additionalProperties": false, "required": ["content", "stop_reason", "usage", "seq"],
+      "properties": {
+        "content": {"type": "array", "maxItems": 64, "items": {"$ref": "#/$defs/block"}},
+        "stop_reason": {"$ref": "#/$defs/stop_reason"},
+        "usage": {"$ref": "#/$defs/usage"},
+        "seq": {"type": "integer", "minimum": 0}
+      }
+    },
+    "transcript": {"type": "array", "items": {"$ref": "#/$defs/message"}}
+  }
+}

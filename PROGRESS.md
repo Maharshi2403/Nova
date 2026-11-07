@@ -1151,3 +1151,26 @@ the old line, 1 failed/15 passed, then 16 passed).
 Validation on macOS arm64, 2026-11-07: cargo fmt --check, clippy -D warnings and the
 full cargo test workspace PASS; ruff lint/format, mypy and pytest PASS (155 tests).
 No paid calls, push, tags or dependencies.
+
+## CC-01 — Agent-turn contract with native tool-call blocks
+
+Added the shared contract for Claude Code-style tool-use conversations:
+`harness_core::agent` (Rust), `harness_ai.agent_types` (Python) and
+`schemas/agent-turn.schema.json`. Content blocks are text, tool_use and tool_result.
+Messages, tool specs, stop reasons, usage, TurnRequest/TurnResult (worker <-> Rust)
+and ProviderTurnRequest/ProviderTurnResult (Rust <-> adapter). Both languages apply
+identical transcript rules: user first, alternating roles, bounded blocks, unique
+tool_use ids, and every tool_use answered exactly by the next user message. Assistant
+turns may only call offered tools.
+
+Deviation from HANDOVER_V3 CC-01: turns travel as the brokered tool `model.turn`
+inside existing tool_request/tool_response envelopes instead of new envelope kinds.
+This is additive, so protocol 1.0 and existing workers are unchanged. Frame cap raised
+from 1 MiB to 8 MiB in Rust and Python so Rust can send full transcripts to the
+adapter subprocess.
+
+Cross-language fixtures: tests/fixtures/agent (3 valid, 8 invalid). Each invalid
+fixture is rejected by Rust and Python themselves, not only by the schema.
+Tests: crates/harness-core/tests/agent_contract.rs (6), intelligence/tests/test_agent_types.py (14).
+Gate on macOS arm64, 2026-11-07: fmt, clippy -D warnings, cargo test workspace
+(313 passed), ruff, mypy, pytest (169 passed). No paid calls or dependencies.

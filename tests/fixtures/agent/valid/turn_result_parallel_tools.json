@@ -1,0 +1,9 @@
+{"kind": "turn_result", "value": {
+  "content": [
+    {"type": "text", "text": "I'll look at both files."},
+    {"type": "tool_use", "id": "toolu_01", "name": "Read", "input": {"file_path": "src/app.py"}},
+    {"type": "tool_use", "id": "toolu_02", "name": "Read", "input": {"file_path": "tests/test_app.py"}}
+  ],
+  "stop_reason": "tool_use",
+  "usage": {"input_tokens": 1200, "output_tokens": 80, "cached_input_tokens": 1000, "cache_creation_input_tokens": 0},
+  "seq": 2}}

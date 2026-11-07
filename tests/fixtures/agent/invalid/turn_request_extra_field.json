@@ -1,0 +1,3 @@
+{"kind": "turn_request", "value": {
+  "model_id": "m", "expect_seq": 0, "append": [], "max_output_tokens": 10,
+  "timeout_seconds": 5, "retry_attempt": 1, "budget_usd": 100}}

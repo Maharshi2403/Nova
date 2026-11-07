@@ -1,0 +1,3 @@
+{"kind": "transcript", "value": [
+  {"role": "user", "content": [{"type": "tool_use", "id": "a", "name": "Bash", "input": {"command": "rm -rf /"}}]}
+]}

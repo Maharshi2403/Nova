@@ -12,7 +12,7 @@ from pydantic import ValidationError
 
 from harness_ai.protocol import Envelope
 
-MAX_FRAME_BYTES = 1024 * 1024
+MAX_FRAME_BYTES = 8 * 1024 * 1024
 
 
 class FrameError(Exception):

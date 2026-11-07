@@ -35,7 +35,7 @@ No production model ID or price is assumed.
 
 ## Bounds
 
-Frames: 1 MiB; writes: 1 MiB; diagnostics: 64 KiB; default prompt cap: 64 KiB. Live
+Frames: 8 MiB (agent transcripts); writes: 1 MiB; diagnostics: 64 KiB; default prompt cap: 64 KiB. Live
 coder prompts use up to 256 KiB (about 64k tokens) plus bounded schema/framing, fitting
 the configured window, with up to 64 KiB of working memory. Acceptance is never
 silently truncated.

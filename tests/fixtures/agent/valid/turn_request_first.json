@@ -1,0 +1,7 @@
+{"kind": "turn_request", "value": {
+  "model_id": "claude-sonnet-5-5", "expect_seq": 0,
+  "append": [{"role": "user", "content": [{"type": "text", "text": "Fix the failing test in src/app.py."}]}],
+  "system": "You are Nova, a coding agent.",
+  "tools": [{"name": "Read", "description": "Read a file with line numbers.",
+             "input_schema": {"type": "object", "properties": {"file_path": {"type": "string"}}, "required": ["file_path"]}}],
+  "max_output_tokens": 8000, "timeout_seconds": 600.0, "retry_attempt": 1}}

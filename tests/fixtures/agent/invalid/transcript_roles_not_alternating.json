@@ -1,0 +1,4 @@
+{"kind": "transcript", "value": [
+  {"role": "user", "content": [{"type": "text", "text": "a"}]},
+  {"role": "user", "content": [{"type": "text", "text": "b"}]}
+]}
