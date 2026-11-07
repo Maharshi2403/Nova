@@ -355,6 +355,8 @@ struct Broker {
     permissions: harness_core::permissions::PermissionSettings,
     project: harness_core::domain::ProjectId,
     worktree: PathBuf,
+    /// Rendered NOVA.md/CLAUDE.md/AGENTS.md for the pinned prefix (CC-09).
+    project_memory: String,
 }
 
 impl Broker {
@@ -549,8 +551,46 @@ impl ToolBroker for Broker {
             }
             return response;
         }
+        if request.tool == "todo.write" {
+            let todos = match crate::todos::validate(&request.arguments) {
+                Ok(todos) => todos,
+                Err(reason) => {
+                    return ToolResponse {
+                        ok: false,
+                        result: None,
+                        error: Some(format!("invalid_todos: {reason}")),
+                    };
+                }
+            };
+            if self
+                .store
+                .record_task_event(
+                    &self.task.run_id,
+                    self.task.id(),
+                    self.task.attempt,
+                    "todo.updated",
+                    &todos,
+                )
+                .await
+                .is_err()
+            {
+                return ToolResponse {
+                    ok: false,
+                    result: None,
+                    error: Some("todo audit failed".into()),
+                };
+            }
+            return ToolResponse {
+                ok: true,
+                result: Some(todos),
+                error: None,
+            };
+        }
         if request.tool == "task.describe" {
             let mut description = serde_json::to_value(&self.task.spec).expect("task serializes");
+            if !self.project_memory.is_empty() {
+                description["project_memory"] = self.project_memory.clone().into();
+            }
             if let Some(live) = &self.live {
                 description["runtime"] = live.runtime_context();
             }
@@ -653,6 +693,7 @@ impl Execution {
             "model.authorize".into(),
             "model.complete".into(),
             "model.turn".into(),
+            "todo.write".into(),
         ];
         let inner = RepoWriteBroker::new(&worktree.path, &tools, &task.spec.candidate_paths)
             .map_err(|e| e.to_string())?;
@@ -726,6 +767,11 @@ impl Execution {
                 .map_err(|e| e.to_string())?
                 .project_id,
             worktree: worktree.path.clone(),
+            project_memory: crate::project_memory::render(&crate::project_memory::load(
+                &worktree.path,
+                &worktree.path,
+                std::env::var_os("HOME").map(PathBuf::from).as_deref(),
+            )),
         };
         let mut spec = WorkerSpec::python_worker(self.python);
         spec.cwd = Some(worktree.path.clone());

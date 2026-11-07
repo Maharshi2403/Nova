@@ -192,7 +192,12 @@ async fn launch_with_permission_mode(
         git(&repo, args).await.unwrap();
     }
     std::fs::write(repo.join("README.md"), "fixture\n").unwrap();
-    git(&repo, &["add", "README.md"]).await.unwrap();
+    std::fs::write(
+        repo.join("NOVA.md"),
+        "Project rule: keep greetings polite.\n",
+    )
+    .unwrap();
+    git(&repo, &["add", "README.md", "NOVA.md"]).await.unwrap();
     git(&repo, &["commit", "-qm", "init"]).await.unwrap();
 
     // SAFETY: test-only environment variable, unique per test.
@@ -771,4 +776,44 @@ async fn plan_mode_denial_reaches_model_and_prevents_commit() {
             .to_string()
             .contains("plan mode forbids mutations")
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn todo_events_streamed_and_project_memory_in_prefix() {
+    let checks = ["from greeting import greet; assert greet('Ada') == 'Hello, Ada!'"];
+    let todos = json!({"todos":[
+        {"content":"Write greet","activeForm":"Writing greet","status":"in_progress"},
+        {"content":"Run the check","status":"pending"}]});
+    let (port, _, requests) = fake_provider_captured(vec![
+        tool_call("TodoWrite", todos),
+        patch(
+            "greeting.py",
+            "def greet(name):\n    return f'Hello, {name}!'\n",
+        ),
+        bash(&check(checks[0])),
+        done(),
+    ])
+    .await;
+    let f = launch(port, "NOVA_FAKE_E2E_KEY_TODO", &["greeting.py"], &checks).await;
+    if let Err(task) = settle(&f).await {
+        panic!("{task} blocked: {}", failure(&f, &task).await);
+    }
+    let events = f
+        .store
+        .task_events(&f.run, &TaskId::new("task-0").unwrap(), "todo.updated")
+        .await
+        .unwrap();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["todos"][0]["status"], "in_progress");
+    assert_eq!(events[0]["todos"][1]["activeForm"], "Run the check");
+    let requests = requests.lock().unwrap();
+    let system = |r: &Value| {
+        r["messages"][0]["content"]
+            .as_str()
+            .unwrap_or("")
+            .to_owned()
+    };
+    assert!(system(&requests[0]).contains("Project rule: keep greetings polite."));
+    // The cached prefix is byte-identical on every turn; reminders never enter it.
+    assert!(requests.iter().all(|r| system(r) == system(&requests[0])));
 }

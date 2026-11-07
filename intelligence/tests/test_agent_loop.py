@@ -36,6 +36,7 @@ class FakeBroker:
         )
         self.test_exit = options.get("test_exit", 0)
         self.shells: dict[str, list[str]] = {}
+        self.project_memory: str | None = options.get("project_memory")
 
     def __call__(self, name: str, args: dict[str, Any]) -> ToolResponse:
         if name == "task.describe":
@@ -52,6 +53,8 @@ class FakeBroker:
                 "input_usd_per_million_tokens": 1,
                 "output_usd_per_million_tokens": 2,
             }
+            if self.project_memory is not None:
+                task["project_memory"] = self.project_memory
             return ToolResponse(ok=True, result=task)
         if name == "model.turn":
             return self.turn(args)
@@ -100,6 +103,10 @@ class FakeBroker:
                     "stderr": "",
                 },
             )
+        if name == "todo.write":
+            if sum(t["status"] == "in_progress" for t in args["todos"]) > 1:
+                return ToolResponse(ok=False, error="invalid_todos: at most one in_progress")
+            return ToolResponse(ok=True, result=args)
         if name in ("cmd.output", "cmd.kill"):
             if args["shell_id"] not in self.shells:
                 return ToolResponse(ok=False, error="not_found: unknown shell_id for this agent")
@@ -440,3 +447,37 @@ def test_background_shell_tools_hidden_without_grant() -> None:
     run(broker)
     names = [t["name"] for t in broker.turn_requests[0]["tools"]]
     assert "BashOutput" not in names and "KillShell" not in names
+
+
+TODO = [
+    {"content": "Fix add", "activeForm": "Fixing add", "status": "in_progress"},
+    {"content": "Run tests", "activeForm": "Running tests", "status": "pending"},
+]
+
+
+def test_project_memory_in_prefix_and_reminders_do_not_change_prefix_hash() -> None:
+    reads = [[call(f"g{i}", "Glob", pattern="*.py")] for i in range(11)]
+    broker = FakeBroker(
+        [[call("td", "TodoWrite", todos=TODO)], *reads, [text("Done.")]],
+        project_memory="## NOVA.md\nAlways run pytest.",
+    )
+    run(broker, max_turns=30, extra_tools=("todo.write",))
+    system = broker.turn_requests[0]["system"]
+    assert system.endswith("## NOVA.md\nAlways run pytest.\n")
+    assert "# Project memory" in system
+    # The prefix is sent once and never again; reminders ride on the latest message.
+    assert all("system" not in r for r in broker.turn_requests[1:])
+    texts = [b.text for m in broker.user_messages() for b in m.content if b.type == "text"]
+    stale = [t for t in texts if "without updating your todo list" in t]
+    assert len(stale) == 1 and "Fix add" in stale[0]
+    assert stale[0].startswith("<system-reminder>")
+    assert ("todo.write", {"todos": TODO}) in broker.broker_calls
+
+
+def test_todo_write_rejected_by_rust_is_a_tool_error() -> None:
+    both = [{**t, "status": "in_progress"} for t in TODO]
+    script = [[call("td", "TodoWrite", todos=both)], [text("Done.")]]
+    broker = FakeBroker(script)
+    run(broker, extra_tools=("todo.write",))
+    result = results_of(broker.user_messages()[1])[0]
+    assert result.is_error and "in_progress" in result.content

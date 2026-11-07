@@ -1438,3 +1438,26 @@ escalates_after_two_failed_fix_rounds, coder_tiers_match_legacy_route), live_tur
 recorded `model.routed` per task. Gate on macOS arm64: fmt, clippy -D warnings, 377
 Rust tests, ruff, mypy, 209 Python tests, scripted evals pass_rate 1.0 (mean turns
 4.05, unchanged). No paid calls or new dependencies.
+
+## CC-09 — todo tool, reminders and project memory
+
+TodoWrite is brokered through `todo.write`: Rust validates the full replacement list
+(≤50 todos, ≤500 chars per field, known statuses, at most one `in_progress`; missing
+`activeForm` falls back to the content), redacts it and records a `todo.updated` task
+event that CLI/desktop can stream. A Rust rejection is returned to the model as a tool
+error. The loop adds a `<system-reminder>` after 10 tool calls without a TodoWrite on
+multi-step work (existing todos, or 20+ calls), carrying the open items. Reminders
+only ride on the latest user message.
+`harness_runtime::project_memory` loads `~/.nova/NOVA.md`, then `NOVA.md`, `CLAUDE.md`
+and `AGENTS.md` from the repository root down to the working directory. Each file is
+capped at 40 KB (128 KB total) with a truncation note. Symlinks are ignored, and
+content is redacted before use. The engine serves it as `project_memory` in
+`task.describe`. The agent appends it to the pinned system prompt under
+"# Project memory", so it stays in the cached prefix.
+Tests: tests/project_memory.rs (project_memory_loaded_root_to_cwd,
+project_memory_ignores_symlinks_and_redacts, single_in_progress_enforced), live_e2e
+todo_events_streamed_and_project_memory_in_prefix (the system prefix is byte-identical
+across every provider request), test_agent_loop.py
+(project memory + reminders_do_not_change_prefix_hash, Rust todo rejection as error).
+Gate on macOS arm64: fmt, clippy -D warnings, 381 Rust tests, ruff, mypy, 211 Python
+tests, scripted evals pass_rate 1.0 (mean turns 4.05, prompt version unchanged).

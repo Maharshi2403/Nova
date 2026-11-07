@@ -233,6 +233,7 @@ class ToolState:
     passed_checks: list[list[str]] = field(default_factory=list)
     todos: list[dict[str, str]] = field(default_factory=list)
     edits_since_check: bool = False
+    todo_broker: bool = False  # Rust records todos as events when granted `todo.write`
 
 
 def _relative(state: ToolState, path: str) -> str:
@@ -380,7 +381,12 @@ async def _dispatch(name: str, args: Any, tool: Tool, state: ToolState) -> ToolO
     if isinstance(args, TodoWriteInput):
         if sum(t.status == "in_progress" for t in args.todos) > 1:
             return ToolOutcome("At most one todo can be in_progress.", True)
-        state.todos = [t.model_dump() for t in args.todos]
+        todos = [t.model_dump() for t in args.todos]
+        if state.todo_broker:
+            response = await call_tool(tool, "todo.write", {"todos": todos})
+            if not response.ok:
+                return _error(response)
+        state.todos = todos
         return ToolOutcome(
             "Todos updated. Keep working through them; mark each completed when done."
         )

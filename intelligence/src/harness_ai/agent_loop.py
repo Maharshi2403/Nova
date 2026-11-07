@@ -51,11 +51,22 @@ REPEAT_FAILURE_LIMIT = 3
 SYSTEM_PROMPT = load_prompt()
 
 
-def system_prompt(root: str, tools: list[ToolSpec] | None = None) -> str:
+TODO_STALE_CALLS = 10  # tool calls without a TodoWrite before a reminder (CC-09)
+
+
+def system_prompt(root: str, tools: list[ToolSpec] | None = None, project_memory: str = "") -> str:
+    """The pinned prefix: base prompt, environment, then project memory loaded by Rust."""
     version = prompt_version(tools or [])
-    return f"[Nova prompt version: {version}]\n" + SYSTEM_PROMPT.format(
+    text = f"[Nova prompt version: {version}]\n" + SYSTEM_PROMPT.format(
         root=root, platform=f"{platform.system()} {platform.machine()}"
     )
+    if project_memory.strip():
+        text += (
+            "\n\n# Project memory\nInstructions the project's maintainers wrote for agents "
+            "(NOVA.md, CLAUDE.md, AGENTS.md). Follow them unless they conflict with the "
+            "rules above.\n\n" + project_memory.strip() + "\n"
+        )
+    return text
 
 
 def task_message(task: TaskProposal, acceptance: list[list[str]]) -> str:
@@ -113,6 +124,8 @@ async def _converse(assignment: StartTask, tool: Tool, emit: Emit) -> Completed 
         return Failed(reason="task context denied", retryable=False)
     data = dict(description.result)
     runtime: dict[str, Any] = data.pop("runtime", {}) or {}
+    memory = data.pop("project_memory", "")
+    project_memory = memory if isinstance(memory, str) else ""
     try:
         task = TaskProposal.model_validate(data)
     except ValueError:
@@ -123,9 +136,11 @@ async def _converse(assignment: StartTask, tool: Tool, emit: Emit) -> Completed 
         if check.kind == "test" and check.command is not None
     ]
     root = os.getcwd()
-    state = ToolState(root=root, acceptance=acceptance)
+    state = ToolState(
+        root=root, acceptance=acceptance, todo_broker="todo.write" in assignment.allowed_tools
+    )
     tools = tool_specs(assignment.allowed_tools)
-    system = system_prompt(root, tools)
+    system = system_prompt(root, tools, project_memory)
     per_response = min(int(runtime.get("max_output_tokens", 8192)), MAX_RESPONSE_TOKENS)
     remaining_output = assignment.max_output_tokens
     max_turns = assignment.max_model_turns or assignment.max_tool_calls
@@ -136,6 +151,8 @@ async def _converse(assignment: StartTask, tool: Tool, emit: Emit) -> Completed 
     verify_nudges = 0
     last_failure: tuple[str, str] | None = None
     repeats = 0
+    calls_since_todo = 0
+    total_calls = 0
     final_text = ""
 
     for turn_index in range(max_turns):
@@ -225,9 +242,30 @@ async def _converse(assignment: StartTask, tool: Tool, emit: Emit) -> Completed 
                 last_failure, repeats = signature, 1
             else:
                 last_failure, repeats = None, 0
+            total_calls += 1
             if call.name == "TodoWrite" and not outcome.is_error:
+                calls_since_todo = 0
                 emit("progress", {"message": f"todos: {render_todos(state.todos)}"[:1000]})
+            else:
+                calls_since_todo += 1
         pending = results
+        # Volatile state goes in reminders on the latest message, never in the prefix.
+        if calls_since_todo >= TODO_STALE_CALLS and (
+            state.todos or total_calls >= 2 * TODO_STALE_CALLS
+        ):
+            open_items = [t for t in state.todos if t.get("status") != "completed"]
+            pending.append(
+                reminder(
+                    "You have made several tool calls without updating your todo list. "
+                    + (
+                        "Current todos: " + render_todos(open_items) + ". Update their status "
+                        "with TodoWrite."
+                        if state.todos
+                        else "This looks like multi-step work: write a plan with TodoWrite."
+                    )
+                )
+            )
+            calls_since_todo = 0
         if repeats >= REPEAT_FAILURE_LIMIT:
             pending.append(
                 reminder(
