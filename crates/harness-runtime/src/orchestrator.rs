@@ -5,27 +5,20 @@
 //! proposes. The resulting plan is only *proposed*: a human approves it (including the
 //! exact test commands) before any subagent runs, and each subtask is then routed to a
 //! model by its complexity and risk.
-use crate::{git::git, live::invoke, provider_config::ProviderStore, worker::WorkerSpec};
+use crate::{git::git, provider_config::ProviderStore};
 use harness_core::{
     approval::{Operation, classify},
     domain::{Acceptance, Complexity, Project, Risk, UseCase},
-    messages::ToolRequest,
     plan::PlanProposal,
     routing::route,
 };
-use std::{
-    path::{Path, PathBuf},
-    time::Duration,
-};
+use std::path::{Path, PathBuf};
 
 /// Upper bound on subtasks a single goal may expand into.
 pub const MAX_SUBTASKS: usize = 8;
 const MAX_LISTED_FILES: usize = 300;
 const MAX_FILE_LIST_BYTES: usize = 8 * 1024;
 const MAX_README_BYTES: usize = 6 * 1024;
-const PLANNER_TIMEOUT_SECONDS: u64 = 600;
-/// Planning prompt bound: role text, goal, rules, context snippets and schema.
-const PLANNER_INPUT_BYTES: u64 = 64 * 1024;
 /// Largest single model response; about 120 KB of text, enough for any one file write.
 pub const MAX_RESPONSE_TOKENS: u32 = 32_000;
 const RUNNER_NAMES: &[&str] = &[
@@ -56,6 +49,14 @@ const EXTRA_BIN_DIRS: &[&str] = &["/opt/homebrew/bin", "/usr/local/bin", "/usr/b
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct PlannedGoal {
     pub plan: PlanProposal,
+    /// The main agent's markdown plan shown at approval (CC-15).
+    pub plan_markdown: String,
+    /// The planning conversation (system prompt + transcript), kept for single-stream
+    /// continuation and the final synthesis.
+    #[serde(skip)]
+    pub system: String,
+    #[serde(skip)]
+    pub transcript: Vec<harness_core::agent::AgentMessage>,
     /// Registry id (`provider/model`) of the planning model.
     pub model: String,
     pub input_tokens: Option<u64>,
@@ -136,12 +137,11 @@ pub async fn plan_goal(
         .map_err(|e| e.to_string())?
         .clone();
     let run_cap = live.run_cap_microdollars as f64 / 1_000_000.0;
-    let max_output = model.max_output_tokens.min(MAX_RESPONSE_TOKENS);
-    let estimate = (PLANNER_INPUT_BYTES as f64 * model.input_usd_per_million_tokens
-        + f64::from(max_output) * model.output_usd_per_million_tokens)
-        / 1_000_000.0;
-    if !estimate.is_finite() || estimate > run_cap {
-        return Err("planning call could exceed the run spend cap".into());
+    // The planning conversation may use a quarter of the run cap; live grants settle to
+    // measured cost, and the rest stays for the subtasks.
+    let planning_cap = run_cap / 4.0;
+    if !planning_cap.is_finite() || planning_cap <= 0.0 {
+        return Err("planning needs a positive run spend cap".into());
     }
     let runners = test_runners();
     if runners.is_empty() {
@@ -154,63 +154,54 @@ pub async fn plan_goal(
     // Two subtasks may run at once; each may use its share of the run cap. Live grants
     // settle to measured cost, so this bounds spend without shrinking responses.
     let task_cap = (run_cap / 2.0).max(0.01);
-    let request = ToolRequest {
-        tool: "plan.goal".into(),
-        arguments: serde_json::json!({
-            "project_id": project.id.as_str(),
-            "goal": goal,
-            "model_id": model.model_id,
-            "repository": repository_context(Path::new(&project.repo_path)).await,
-            "test_runners": runners,
-            "max_tasks": MAX_SUBTASKS,
-            "task_cost_cap_usd": task_cap,
-            "max_output_tokens": max_output,
-            "timeout_seconds": PLANNER_TIMEOUT_SECONDS,
-        })
-        .as_object()
-        .expect("object literal")
-        .clone(),
+    let repo = Path::new(&project.repo_path);
+    let context = crate::planner::PlanContext {
+        project: project.clone(),
+        goal: goal.to_owned(),
+        runners: runners.clone(),
+        max_tasks: MAX_SUBTASKS,
+        task_cost_cap_usd: task_cap,
+        repository: repository_context(repo).await,
+        project_memory: crate::project_memory::render(&crate::project_memory::load(
+            repo,
+            repo,
+            std::env::var_os("HOME").map(PathBuf::from).as_deref(),
+        )),
     };
-    let mut spec = WorkerSpec::python_worker(python);
-    spec.args = ["-I", "-m", "harness_ai", "provider"]
-        .map(Into::into)
-        .to_vec();
-    // Only this adapter process receives the credential; its cwd is never the repository.
-    spec.env = connection.profile.adapter_env(&connection.key);
-    let response = invoke(
-        spec,
-        &request,
+    let decision = harness_core::routing_tiers::RoutingDecision {
+        role: "planner".into(),
+        tier: harness_core::routing_tiers::ModelTier::Strong,
+        model: model.id.clone(),
+        reason: format!("planning routes as {}", selected.reason),
+        score: 0,
+    };
+    let submission = crate::planner::run_planner(
+        python.clone(),
         run_id,
-        "main-agent",
-        1,
-        Duration::from_secs(PLANNER_TIMEOUT_SECONDS + 10),
+        context,
+        |task| {
+            crate::live::LiveBroker::new(
+                model.clone(),
+                task,
+                python.clone(),
+                connection.key.clone(),
+            )
+            .with_profile(connection.profile.clone())
+            .with_routing(policy.clone(), live.registry.clone(), &decision)
+        },
+        planning_cap,
     )
-    .await
-    .map_err(|e| format!("main agent: {e}"))?;
-    if !response.ok {
-        let error = response.error.unwrap_or_default();
-        let detail = error.split_once(": ").map_or(error.as_str(), |(_, d)| d);
-        return Err(format!("main agent: {detail}"));
-    }
-    let result = response.result.ok_or("main agent returned no plan")?;
-    if result["provider"].as_str() != Some(model.provider.as_str()) {
-        return Err("main agent response came from an unexpected provider".into());
-    }
-    let plan: PlanProposal = serde_json::from_value(result["plan"].clone())
-        .map_err(|_| "main agent returned a malformed plan")?;
-    validate(&plan, project, &runners)?;
-    let input_tokens = result["usage"]["input_tokens"].as_u64();
-    let output_tokens = result["usage"]["output_tokens"].as_u64();
+    .await?;
+    validate(&submission.plan, project, &runners)?;
     Ok(PlannedGoal {
-        plan,
-        cost_usd: input_tokens.zip(output_tokens).map(|(i, o)| {
-            (i as f64 * model.input_usd_per_million_tokens
-                + o as f64 * model.output_usd_per_million_tokens)
-                / 1_000_000.0
-        }),
+        plan: submission.plan,
+        plan_markdown: submission.markdown,
+        system: submission.system,
+        transcript: submission.transcript,
         model: model.id,
-        input_tokens,
-        output_tokens,
+        input_tokens: submission.input_tokens,
+        output_tokens: submission.output_tokens,
+        cost_usd: submission.cost_usd,
     })
 }
 

@@ -51,6 +51,8 @@ REPEAT_FAILURE_LIMIT = 3
 
 SYSTEM_PROMPT = load_prompt()
 SUBAGENT_PROMPT = load_prompt("subagent")
+PLANNER_PROMPT = load_prompt("planner")
+MAX_PLAN_NUDGES = 2
 
 
 COMPACT_THRESHOLD = 0.85  # fraction of the context window that triggers compaction (CC-08)
@@ -86,6 +88,32 @@ def subagent_system_prompt(
     if project_memory.strip():
         text += "\n# Project memory\n" + project_memory.strip() + "\n"
     return text
+
+
+def planner_system_prompt(root: str, tools: list[ToolSpec], project_memory: str = "") -> str:
+    version = prompt_version(tools, "planner")
+    text = f"[Nova prompt version: {version}]\n" + PLANNER_PROMPT.format(
+        root=root, platform=f"{platform.system()} {platform.machine()}"
+    )
+    if project_memory.strip():
+        text += "\n# Project memory\n" + project_memory.strip() + "\n"
+    return text
+
+
+def planner_message(planner: dict[str, Any]) -> str:
+    repository = planner.get("repository") or {}
+    runners = "\n".join(f"- {r}" for r in planner.get("test_runners", [])) or "- (none)"
+    return (
+        f"# Goal\n{planner.get('goal', '')}\n\n"
+        f"## Available test runners (argv[0] of every test_command)\n{runners}\n\n"
+        f"At most {planner.get('max_tasks')} subtasks.\n\n"
+        f"## Tracked files (orientation; explore with tools)\n{repository.get('files', '')}\n"
+        + (
+            f"\n## README.md (excerpt)\n{repository.get('readme', '')}\n"
+            if repository.get("readme")
+            else ""
+        )
+    )
 
 
 def task_message(task: TaskProposal, acceptance: list[list[str]]) -> str:
@@ -162,10 +190,16 @@ async def _converse(assignment: StartTask, tool: Tool, emit: Emit) -> Completed 
     memory = data.pop("project_memory", "")
     project_memory = memory if isinstance(memory, str) else ""
     subagent = data.pop("subagent", None)
+    planner = data.pop("planner", None)
     root = os.getcwd()
     tools = tool_specs(assignment.allowed_tools)
     acceptance: list[list[str]]
-    if isinstance(subagent, dict):
+    if isinstance(planner, dict):
+        # CC-15: the main agent in plan mode; ExitPlanMode ends the conversation.
+        acceptance = []
+        first_message = planner_message(planner)
+        system = planner_system_prompt(root, tools, project_memory)
+    elif isinstance(subagent, dict):
         # CC-13: a fresh-context child; its request is the first user message.
         acceptance = []
         first_message = str(subagent.get("prompt", ""))
@@ -189,8 +223,12 @@ async def _converse(assignment: StartTask, tool: Tool, emit: Emit) -> Completed 
         first_message = task_message(task, acceptance)
         system = system_prompt(root, tools, project_memory)
     state = ToolState(
-        root=root, acceptance=acceptance, todo_broker="todo.write" in assignment.allowed_tools
+        root=root,
+        acceptance=acceptance,
+        todo_broker="todo.write" in assignment.allowed_tools and not isinstance(planner, dict),
+        planner=planner if isinstance(planner, dict) else None,
     )
+    plan_nudges = 0
     rust_verifies = "task.verify" in assignment.allowed_tools
     can_compact = "model.compact" in assignment.allowed_tools
     context_window = int(runtime.get("context_window") or 0)
@@ -288,6 +326,17 @@ async def _converse(assignment: StartTask, tool: Tool, emit: Emit) -> Completed 
             continue
         truncations = 0
 
+        if not calls and state.planner is not None:
+            if plan_nudges < MAX_PLAN_NUDGES and turn_index < max_turns - 1:
+                plan_nudges += 1
+                pending = [
+                    reminder(
+                        "You are in plan mode. When you have explored enough, call ExitPlanMode "
+                        "with your markdown plan and the structured subtasks."
+                    )
+                ]
+                continue
+            return Failed(reason="main agent ended without submitting a plan", retryable=False)
         if not calls and rust_verifies:
             # CC-14: Rust runs the acceptance checks; failures re-enter this transcript.
             verdict = await call_tool(tool, "task.verify", {})
@@ -378,6 +427,10 @@ async def _converse(assignment: StartTask, tool: Tool, emit: Emit) -> Completed 
                 emit("progress", {"message": f"todos: {render_todos(state.todos)}"[:1000]})
             else:
                 calls_since_todo += 1
+        if state.plan_submitted is not None:
+            return Completed(
+                summary=state.plan_submitted[:2000], changed_paths=[], claimed_tests=[]
+            )
         pending = results
         if hook_notes:
             pending.append(reminder("\n".join(hook_notes)))

@@ -628,6 +628,11 @@ impl LiveBroker {
         spec
     }
 
+    /// The pinned system prompt, once the first turn set it.
+    pub fn system_prompt(&self) -> Option<String> {
+        self.system.clone()
+    }
+
     /// The Rust-owned agent transcript (read-only view).
     pub fn transcript(&self) -> &[AgentMessage] {
         &self.transcript

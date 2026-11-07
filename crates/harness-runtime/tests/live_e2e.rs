@@ -22,15 +22,6 @@ use tokio::{
 /// One scripted HTTP reply: status and JSON body.
 type Reply = (u16, Value);
 
-fn action(value: Value) -> Reply {
-    (
-        200,
-        json!({
-            "choices":[{"finish_reason":"stop","message":{"role":"assistant","content":value.to_string()}}],
-            "usage":{"prompt_tokens":100,"completion_tokens":50}
-        }),
-    )
-}
 static CALL_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// A native tool call (OpenAI-compatible `tool_calls`), as the CC-04 agent loop expects.
@@ -554,6 +545,60 @@ async fn grants_settle_to_measured_cost_so_large_reservations_do_not_starve_a_ta
 
 /// The whole loop the user sees: one goal -> main agent decomposes it -> human approves
 /// -> subagents (one per subtask, routed by complexity) implement, verify and integrate.
+/// CC-15: a trusted project, providers.json with three tiers, and a run for a goal.
+async fn goal_fixture(
+    port: u16,
+    key_var: &str,
+) -> (tempfile::TempDir, PathBuf, Store, Project, Run) {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "user.name", "Harness Test"],
+        &["config", "user.email", "test@example.test"],
+    ] {
+        git(&repo, args).await.unwrap();
+    }
+    std::fs::write(repo.join("README.md"), "greeting demo\n").unwrap();
+    git(&repo, &["add", "README.md"]).await.unwrap();
+    git(&repo, &["commit", "-qm", "init"]).await.unwrap();
+    // SAFETY: test-only environment variable, unique per test.
+    unsafe { std::env::set_var(key_var, "fixture-key") };
+    let saved = |id: &str, tier: &str, price: f64| {
+        json!({"id":format!("fake/{id}"),"provider":"fake","model_id":id,"display_name":id,
+            "context_window":64000,"max_output_tokens":4000,"input_usd_per_million_tokens":price,
+            "output_usd_per_million_tokens":price * 2.0,"structured_output":true,"tier":tier,
+            "metadata_source":"test"})
+    };
+    std::fs::write(
+        dir.path().join("providers.json"),
+        json!({
+            "version":1,
+            "providers":[{"id":"fake","kind":"compatible","base_url":format!("http://127.0.0.1:{port}/v1"),
+                "credential":{"source":"environment","variable":key_var}}],
+            "models":[saved("small","low",0.1), saved("mid","medium",1.0), saved("large","high",5.0)],
+            "routes":{},"python":python(),
+            "run_cap_microdollars":5000000,"daily_cap_microdollars":10000000
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let store = Store::open(dir.path().join("db")).await.unwrap();
+    let project = Project::new(
+        ProjectId::new("proj-demo").unwrap(),
+        "fixture",
+        repo.to_str().unwrap(),
+    )
+    .unwrap();
+    store.create_project(&project).await.unwrap();
+    store.set_project_trust(&project.id, true).await.unwrap();
+    let run = Run::new(RunId::new("goal-run").unwrap(), project.id.clone());
+    store.create_run(&run).await.unwrap();
+    (dir, repo, store, project, run)
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn user_goal_is_decomposed_by_main_agent_and_completed_by_subagents() {
     let runner = harness_runtime::orchestrator::test_runners()
@@ -582,8 +627,12 @@ async fn user_goal_is_decomposed_by_main_agent_and_completed_by_subagents() {
             .map(|v| v.as_str().unwrap().to_owned())
             .collect()
     };
-    let (port, requests) = fake_provider(vec![
-        action(decomposition.clone()),
+    let mut exit = decomposition.clone();
+    exit["plan"] =
+        json!("1. greeting.py with greet(). 2. shout.py reusing it. Verified by each test.");
+    let (port, requests, captured) = fake_provider_captured(vec![
+        tool_call("Glob", json!({"pattern":"*"})),
+        tool_call("ExitPlanMode", exit),
         patch(
             "greeting.py",
             "def greet(name):\n    return f'Hello, {name}!'\n",
@@ -599,52 +648,7 @@ async fn user_goal_is_decomposed_by_main_agent_and_completed_by_subagents() {
     ])
     .await;
 
-    let dir = tempfile::tempdir().unwrap();
-    let repo = dir.path().join("repo");
-    std::fs::create_dir(&repo).unwrap();
-    for args in [
-        &["init", "-q", "-b", "main"][..],
-        &["config", "user.name", "Harness Test"],
-        &["config", "user.email", "test@example.test"],
-    ] {
-        git(&repo, args).await.unwrap();
-    }
-    std::fs::write(repo.join("README.md"), "greeting demo\n").unwrap();
-    git(&repo, &["add", "README.md"]).await.unwrap();
-    git(&repo, &["commit", "-qm", "init"]).await.unwrap();
-    // SAFETY: test-only environment variable, unique per test.
-    unsafe { std::env::set_var("NOVA_FAKE_E2E_KEY_GOAL", "fixture-key") };
-    let saved = |id: &str, tier: &str, price: f64| {
-        json!({"id":format!("fake/{id}"),"provider":"fake","model_id":id,"display_name":id,
-            "context_window":64000,"max_output_tokens":4000,"input_usd_per_million_tokens":price,
-            "output_usd_per_million_tokens":price * 2.0,"structured_output":true,"tier":tier,
-            "metadata_source":"test"})
-    };
-    std::fs::write(
-        dir.path().join("providers.json"),
-        json!({
-            "version":1,
-            "providers":[{"id":"fake","kind":"compatible","base_url":format!("http://127.0.0.1:{port}/v1"),
-                "credential":{"source":"environment","variable":"NOVA_FAKE_E2E_KEY_GOAL"}}],
-            "models":[saved("small","low",0.1), saved("mid","medium",1.0), saved("large","high",5.0)],
-            "routes":{},"python":python(),
-            "run_cap_microdollars":5000000,"daily_cap_microdollars":10000000
-        })
-        .to_string(),
-    )
-    .unwrap();
-
-    let store = Store::open(dir.path().join("db")).await.unwrap();
-    let project = Project::new(
-        ProjectId::new("proj-demo").unwrap(),
-        "fixture",
-        repo.to_str().unwrap(),
-    )
-    .unwrap();
-    store.create_project(&project).await.unwrap();
-    store.set_project_trust(&project.id, true).await.unwrap();
-    let run = Run::new(RunId::new("goal-run").unwrap(), project.id.clone());
-    store.create_run(&run).await.unwrap();
+    let (dir, repo, store, project, run) = goal_fixture(port, "NOVA_FAKE_E2E_KEY_GOAL").await;
 
     let planned = harness_runtime::orchestrator::plan_goal(
         dir.path(),
@@ -654,6 +658,9 @@ async fn user_goal_is_decomposed_by_main_agent_and_completed_by_subagents() {
     )
     .await
     .unwrap();
+    // CC-15: the main agent explored with read-only tools before planning.
+    let planner_tools = tool_names(&captured.lock().unwrap()[0]);
+    assert!(planner_tools.contains(&"ExitPlanMode".to_owned()));
     assert_eq!(planned.model, "fake/large", "planning uses the high tier");
     assert_eq!(planned.plan.tasks.len(), 2);
     let settings = harness_runtime::provider_config::ProviderStore::new(dir.path())
@@ -704,8 +711,8 @@ async fn user_goal_is_decomposed_by_main_agent_and_completed_by_subagents() {
     }
     assert_eq!(
         *requests.lock().unwrap(),
-        7,
-        "1 planning + 2x3 subagent turns"
+        8,
+        "2 planning turns + 2x3 subagent turns"
     );
     let usage = f.store.list_usage(&f.run, None).await.unwrap();
     let models: std::collections::BTreeSet<_> =
@@ -1537,5 +1544,76 @@ async fn high_risk_routes_reviewer_strong_and_requires_human() {
             .await
             .unwrap()
             .is_none()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn goal_starts_in_plan_mode_read_only_and_exit_plan_mode_creates_approval() {
+    let runner = harness_runtime::orchestrator::test_runners()
+        .into_iter()
+        .find(|r| r.ends_with("/python3"))
+        .expect("python3 test runner");
+    let task = |runner: &str| {
+        json!({"key":"greet","title":"Greeting","instructions":"Create greeting.py with greet(name).",
+            "complexity":"low","risk":"low","files":["greeting.py"],
+            "test_command":[runner,"-c","import greeting"]})
+    };
+    let exit = |runner: &str| {
+        tool_call(
+            "ExitPlanMode",
+            json!({"plan":"## Plan\nAdd greeting.py.","summary":"One small module.","tasks":[task(runner)]}),
+        )
+    };
+    let (port, _, captured) = fake_provider_captured(vec![
+        tool_call("Bash", json!({"command":"touch hacked.txt"})),
+        tool_call("Bash", json!({"command":"git status"})),
+        exit("/bin/not-a-runner"),
+        exit(&runner),
+    ])
+    .await;
+    let (_dir, repo, store, project, run) = goal_fixture(port, "NOVA_FAKE_E2E_KEY_PLANMODE").await;
+    let planned = harness_runtime::orchestrator::plan_goal(
+        _dir.path(),
+        &project,
+        "Add a greeting helper",
+        run.id.as_str(),
+    )
+    .await
+    .unwrap();
+    let requests = captured.lock().unwrap().clone();
+    assert_eq!(requests.len(), 4);
+    let tools = tool_names(&requests[0]);
+    for forbidden in ["Write", "Edit", "MultiEdit", "Task"] {
+        assert!(!tools.contains(&forbidden.to_owned()), "{tools:?}");
+    }
+    let system = requests[0]["messages"][0]["content"].as_str().unwrap();
+    assert!(system.contains("plan mode"), "{system}");
+    let denied = requests[1]["messages"].to_string();
+    assert!(denied.contains("plan mode is read-only"), "{denied}");
+    assert!(requests[2]["messages"].to_string().contains("exit code: 0"));
+    assert!(
+        requests[3]["messages"]
+            .to_string()
+            .contains("The plan is invalid")
+    );
+    assert!(!repo.join("hacked.txt").exists(), "plan mode wrote nothing");
+    assert_eq!(planned.plan_markdown, "## Plan\nAdd greeting.py.");
+    assert_eq!(planned.plan.tasks.len(), 1);
+    assert!(
+        planned.transcript.len() >= 8,
+        "the planning conversation is kept"
+    );
+    // The submitted plan goes through the existing human approval.
+    store
+        .propose_planned_goal(
+            &run.id,
+            &planned.plan,
+            &json!({"plan_markdown": planned.plan_markdown}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store.get_run(&run.id).await.unwrap().state,
+        RunState::AwaitingApproval
     );
 }

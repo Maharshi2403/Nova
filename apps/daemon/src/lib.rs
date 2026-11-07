@@ -965,6 +965,7 @@ async fn submit_goal(
                         &planned.plan,
                         &serde_json::json!({
                             "model": planned.model,
+                            "plan_markdown": planned.plan_markdown,
                             "subtasks": planned.plan.tasks.len(),
                             "input_tokens": planned.input_tokens,
                             "output_tokens": planned.output_tokens,

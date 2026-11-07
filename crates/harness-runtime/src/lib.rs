@@ -15,6 +15,7 @@ pub mod live;
 pub mod locks;
 pub mod orchestrator;
 pub mod permissions;
+pub mod planner;
 pub mod pool;
 pub mod priority;
 pub mod project_memory;

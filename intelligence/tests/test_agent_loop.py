@@ -600,3 +600,69 @@ def test_subagent_mode_uses_its_prompt_and_role() -> None:
     assert "Nova subagent" in first["system"] and "explore subagent" in first["system"]
     assert "read-only" in first["system"]
     assert first["append"][0]["content"][0]["text"] == "Where is add defined?"
+
+
+class Planner(FakeBroker):
+    """Plays the Rust planner broker (CC-15)."""
+
+    def __call__(self, name: str, args: dict[str, Any]) -> ToolResponse:
+        if name == "task.describe":
+            return ToolResponse(
+                ok=True,
+                result={
+                    "planner": {
+                        "goal": "Fix add() so it adds",
+                        "project_id": "project-1",
+                        "test_runners": ["/usr/bin/python3"],
+                        "max_tasks": 8,
+                        "task_cost_cap_usd": 0.5,
+                        "repository": {"files": "app.py\n", "readme": ""},
+                    },
+                    "runtime": {"max_output_tokens": 4000},
+                },
+            )
+        if name == "plan.exit":
+            self.broker_calls.append((name, args))
+            return ToolResponse(ok=True, result={"status": "submitted"})
+        return super().__call__(name, args)
+
+
+PLAN_TASK = {
+    "key": "fix-add",
+    "title": "Fix add",
+    "instructions": "Make add(a, b) return a + b in app.py.",
+    "complexity": "low",
+    "risk": "low",
+    "files": ["app.py"],
+    "test_command": ["/usr/bin/python3", "-m", "pytest", "-q"],
+}
+
+
+def test_exit_plan_mode_converts_and_submits_then_stops() -> None:
+    bad = {**PLAN_TASK, "test_command": ["sh", "-c", "pytest"]}
+    script = [
+        [call("r", "Read", file_path="app.py")],
+        [call("x1", "ExitPlanMode", plan="# Plan", summary="Fix it.", tasks=[bad])],
+        [call("x2", "ExitPlanMode", plan="# Plan\nFix add.", summary="Fix it.", tasks=[PLAN_TASK])],
+        [text("should never be requested")],
+    ]
+    broker = Planner(script)
+    events = run(broker, extra_tools=("plan.exit",))
+    assert events[-1][0] == "completed" and events[-1][1]["summary"] == "# Plan\nFix add."
+    assert len(broker.turn_requests) == 3, "planning stops after a successful ExitPlanMode"
+    assert "plan mode" in broker.turn_requests[0]["system"]
+    assert "Fix add() so it adds" in broker.turn_requests[0]["append"][0]["content"][0]["text"]
+    rejected = results_of(broker.user_messages()[2])[0]
+    assert rejected.is_error and "test runner" in rejected.content
+    submitted = [a for n, a in broker.broker_calls if n == "plan.exit"]
+    assert len(submitted) == 1
+    proposal = submitted[0]["proposal"]
+    assert proposal["tasks"][0]["candidate_paths"] == ["app.py"]
+    assert "manual_priority" not in proposal["tasks"][0]
+
+
+def test_planner_without_exit_plan_mode_is_nudged_then_fails() -> None:
+    broker = Planner([[text("I think it is fine.")]])
+    events = run(broker, extra_tools=("plan.exit",))
+    assert events[-1][0] == "failed" and "without submitting a plan" in events[-1][1]["reason"]
+    assert len(broker.turn_requests) == 3

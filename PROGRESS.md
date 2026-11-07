@@ -1627,3 +1627,40 @@ review_required, no commit); tests/review.rs (verdict parsing, mode precedence).
 Gate on macOS arm64: fmt, clippy -D warnings, 411 Rust tests, ruff, mypy, 216 Python
 tests, scripted evals pass_rate 1.0 (mean turns 4.05; eval tasks are low risk, so
 there is no reviewer spend).
+
+## CC-15a — agentic main planner in plan mode (CC-15 split)
+
+CC-15 was split before coding:
+- a: the main agent plans as a tool-use loop.
+- b: a single-stream plan continues in the planner's transcript, and the main agent
+  receives fan-out results and writes a synthesis.
+
+`orchestrator::plan_goal` now runs `planner::run_planner`. The main agent is the
+native agent loop in plan mode, on the project checkout, with:
+- Read, Glob and Grep through `RepoReadBroker` (no write broker exists).
+- Bash limited to allowlisted read-only argv. It runs with no shell and none of the
+  task brokers' artifact cleanup, since this is the user's checkout.
+- TodoWrite, compaction, and ExitPlanMode (`plan.exit`).
+- The planning-route model and its routing policy (fast tier for compaction).
+- A quarter of the run cap. Live grants settle to measured cost, and usage is summed
+  for the plan metadata.
+ExitPlanMode carries a markdown plan and structured subtasks. Python converts them with
+the reviewed `to_proposal` rules; conversion errors return to the model as tool
+errors. Rust deserialises the proposal and re-runs `orchestrator::validate`; failures
+also go back to the model, which can fix the plan and resubmit. The first valid
+submission ends planning. The daemon stores `plan_markdown` with the proposal, and
+the existing human plan approval follows. `PlannedGoal` keeps the planner's system
+prompt and transcript for CC-15b.
+New prompt: `prompts/planner.md` (own prompt-version hash). The planner is nudged up to
+twice if it stops without ExitPlanMode, then fails.
+Not in this ticket: Task(explore) during planning (the subagent machinery lives in the
+task broker), and single-stream continuation or synthesis (CC-15b). The one-shot
+`plan.goal` adapter tool remains for compatibility but is no longer called by Rust.
+Tests: live_e2e goal_starts_in_plan_mode_read_only_and_exit_plan_mode_creates_approval
+(no write tools, Bash write denied, read-only git allowed, invalid runner returned as
+an error, nothing written, plan awaiting approval), and
+user_goal_is_decomposed_by_main_agent_and_completed_by_subagents (ported to plan
+mode: explore, then ExitPlanMode, then a two-task fan-out); test_agent_loop.py
+(ExitPlanMode conversion/submission/stop, nudge then failure).
+Gate on macOS arm64: fmt, clippy -D warnings, 412 Rust tests, ruff, mypy, 218 Python
+tests, scripted evals pass_rate 1.0 (mean turns 4.05).

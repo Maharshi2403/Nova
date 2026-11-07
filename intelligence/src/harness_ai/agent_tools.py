@@ -100,6 +100,26 @@ class Todo(_Input):
     activeForm: str = Field(default="", max_length=500)  # noqa: N815 - model-facing name
 
 
+class PlanTask(_Input):
+    key: str = Field(min_length=1, max_length=64)
+    title: str = Field(min_length=3, max_length=200)
+    instructions: str = Field(min_length=10, max_length=8000)
+    use_case: Literal["coding", "debugging", "architecture", "review", "fast"] = "coding"
+    complexity: Literal["low", "medium", "high"]
+    risk: Literal["low", "medium", "high"]
+    depends_on: list[str] = Field(default_factory=list, max_length=20)
+    files: list[str] = Field(min_length=1, max_length=100)
+    test_command: list[str] = Field(min_length=1, max_length=64)
+
+
+class ExitPlanModeInput(_Input):
+    plan: str = Field(min_length=1, max_length=64_000)
+    summary: str = Field(min_length=1, max_length=2000)
+    assumptions: list[str] = Field(default_factory=list, max_length=20)
+    risks: list[str] = Field(default_factory=list, max_length=20)
+    tasks: list[PlanTask] = Field(min_length=1, max_length=50)
+
+
 class TaskInput(_Input):
     description: str = Field(min_length=1, max_length=200)
     prompt: str = Field(min_length=1, max_length=32_000)
@@ -217,6 +237,18 @@ SPECS: dict[str, tuple[str, type[_Input], str]] = {
         "in parallel, but parallel subagents are read-only. Do not use it for a single "
         "file read or a known path: use Read, Glob or Grep directly.",
     ),
+    "ExitPlanMode": (
+        "plan.exit",
+        ExitPlanModeInput,
+        "Plan mode only: submit your plan for the user's approval and end planning. plan is "
+        "a concise markdown plan for the user (approach, files, risks, verification). "
+        "summary is one paragraph; tasks are the subtasks that will implement it, each with "
+        "key, title, self-contained instructions, complexity and risk (low|medium|high), "
+        "depends_on (other keys), files it may edit, and a test_command argv whose argv[0] "
+        "is one of the available test runners. Use one task unless the work splits into "
+        "independent parts with disjoint files. If it reports a problem, fix the plan and "
+        "call it again.",
+    ),
     "TodoWrite": (
         "",
         TodoWriteInput,
@@ -253,6 +285,8 @@ class ToolState:
     todos: list[dict[str, str]] = field(default_factory=list)
     edits_since_check: bool = False
     todo_broker: bool = False  # Rust records todos as events when granted `todo.write`
+    planner: dict[str, Any] | None = None  # plan-mode context from Rust (CC-15)
+    plan_submitted: str | None = None
 
 
 def _relative(state: ToolState, path: str) -> str:
@@ -397,6 +431,8 @@ async def _dispatch(name: str, args: Any, tool: Tool, state: ToolState) -> ToolO
         return await _bash(args, tool, state)
     if isinstance(args, ShellIdInput):
         return await _shell_control(name, args, tool)
+    if isinstance(args, ExitPlanModeInput):
+        return await _exit_plan(args, tool, state)
     if isinstance(args, TaskInput):
         return (await run_tasks([args.model_dump()], tool))[0]
     if isinstance(args, TodoWriteInput):
@@ -517,3 +553,41 @@ async def run_tasks(raws: list[dict[str, Any]], tool: Tool) -> list[ToolOutcome]
         replies = iter(rendered)
         outcomes = [o if o is not None else next(replies) for o in outcomes]
     return [o for o in outcomes if o is not None]
+
+
+async def _exit_plan(args: ExitPlanModeInput, tool: Tool, state: ToolState) -> ToolOutcome:
+    """Convert the plan with the reviewed decomposition rules, then submit it to Rust."""
+    from harness_ai.orchestrator import GoalPlan, GoalTask, PlanningError, to_proposal
+
+    planner = state.planner
+    if planner is None:
+        return ToolOutcome("ExitPlanMode is only available in plan mode.", True)
+    decomposition = GoalPlan(
+        summary=args.summary,
+        assumptions=args.assumptions,
+        risks=args.risks,
+        tasks=[GoalTask(**task.model_dump()) for task in args.tasks],
+    )
+    try:
+        proposal = to_proposal(
+            decomposition,
+            project_id=str(planner["project_id"]),
+            goal=str(planner["goal"]),
+            test_runners=[str(r) for r in planner["test_runners"]],
+            max_tasks=int(planner["max_tasks"]),
+            task_cost_cap_usd=float(planner["task_cost_cap_usd"]),
+        )
+    except PlanningError as exc:
+        return ToolOutcome(f"The plan is invalid: {exc}. Fix it and call ExitPlanMode again.", True)
+    response = await call_tool(
+        tool,
+        "plan.exit",
+        {
+            "plan_markdown": args.plan,
+            "proposal": proposal.model_dump(mode="json", exclude_none=True),
+        },
+    )
+    if not response.ok:
+        return _error(response)
+    state.plan_submitted = args.plan
+    return ToolOutcome("Plan submitted for the user's approval.")
