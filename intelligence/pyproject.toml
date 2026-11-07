@@ -32,6 +32,9 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 packages = ["src/harness_ai"]
 
+[tool.hatch.build.targets.wheel.force-include]
+"prompts" = "harness_ai/prompts"
+
 [tool.ruff]
 line-length = 100
 target-version = "py312"
@@ -50,3 +53,4 @@ files = ["src", "tests"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]

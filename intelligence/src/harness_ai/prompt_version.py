@@ -1,0 +1,27 @@
+"""Stable version of the reviewed prompt template and model-facing tool definitions."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+
+from harness_ai.agent_types import ToolSpec
+
+
+def load_prompt() -> str:
+    # The wheel packages prompts beside this module; an editable source tree keeps
+    # the reviewable assets in intelligence/prompts.
+    packaged = Path(__file__).with_name("prompts") / "agent.md"
+    source = Path(__file__).resolve().parents[2] / "prompts" / "agent.md"
+    return (packaged if packaged.is_file() else source).read_text(encoding="utf-8")
+
+
+def prompt_version(tools: list[ToolSpec]) -> str:
+    prefix = {
+        "template": load_prompt(),
+        "tools": [tool.model_dump(mode="json") for tool in tools],
+    }
+    return hashlib.sha256(
+        json.dumps(prefix, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()

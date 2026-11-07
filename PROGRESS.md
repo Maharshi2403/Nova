@@ -1378,3 +1378,19 @@ untrusted_project_cannot_execute_any_mode), daemon mode_change_requires_auth_and
 provider_settings precedence and invalid rules, live_e2e
 plan_mode_denial_reaches_model_and_prevents_commit. Snapshot gate: fmt, clippy, 364 Rust
 tests, ruff, mypy, 203 Python tests.
+
+## CC-17 — offline agent evals and versioned prompts
+
+`intelligence/evals/` runs 21 reviewed tasks in disposable repositories through the
+real CLI, daemon, native agent loop and Rust brokers against a loopback scripted
+provider. Cases: bug fix, feature, refactor, multi-file, flaky test, large file edit,
+ambiguous request and more. Reports cover verified checks, commit status, diff lines,
+turns, tokens, cost, tool-error rate and cache ratio. Scripted token numbers are
+labeled as fixture data. `--baseline` fails on a pass-rate drop above 5 points or
+token growth above 15%. CI runs the scripted suite after the build.
+The agent system prompt moved to `intelligence/prompts/agent.md` (packaged in the
+wheel). `prompt_version` hashes the template plus the offered tool definitions, and
+the hash is embedded in the pinned system prefix.
+Tests: test_evals.py (eval_runner_scripted_mode_deterministic, prompt_version_recorded).
+Baseline at this commit: scripted pass_rate 1.0 over 21 cases, mean 4.05 turns.
+Snapshot gate: ruff, mypy, 207 Python tests, scripted suite pass.
