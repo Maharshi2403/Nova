@@ -1312,3 +1312,18 @@ macOS arm64 validation:
 - git diff --check — PASS.
 No paid calls or new dependencies. CC-17 baseline metrics remain unavailable until
 its harness is implemented; this does not claim the handover-wide eval gate passed.
+
+## CC-02b — persisted agent transcripts
+
+Migration 0013 adds `agents`, append-only `transcript_blocks` and `compactions`
+(update/delete triggers abort). `harness_store::agents` provides `ensure_agent`,
+`pin_agent_prefix`, `append_blocks` (sequence-checked, idempotent), `load_agent`
+(respects compactions) and call reservation/settlement. Content is redacted with
+`redact_sensitive` before it is persisted or dispatched; that function keeps task paths
+intact and has no diagnostic-log truncation. `LiveBroker::with_transcript_store` restores
+the transcript, pinned prefix, call count, reserved spend and used output after a broker
+restart. The agent id is derived by Rust from run/task/attempt.
+Tests: harness-store tests/agents.rs (append-only ordering, compaction visibility,
+redaction), live_turn.rs (restore after restart, spend cap after restore, redaction
+before dispatch, assembled_request_respects_grant). Snapshot gate: fmt, clippy, 339 Rust
+tests, ruff, mypy, 199 Python tests.

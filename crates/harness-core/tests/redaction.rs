@@ -27,3 +27,15 @@ fn private_prompt_never_in_artifacts() {
     assert!(!text.contains("other-secret"));
     assert_eq!(artifact["exit_code"], 0);
 }
+
+#[test]
+fn transcript_redaction_preserves_task_paths_without_losing_credential_masking() {
+    let path = "/execution/r/task-1-greeting/src/app.py";
+    assert_eq!(redact_sensitive(path), path);
+    assert_eq!(redact_sensitive("sk-proj-abcdefgh12345"), "[REDACTED]");
+    register_secret("opaque-cc02-path-safe-credential");
+    assert_eq!(
+        redact_sensitive("prefixopaque-cc02-path-safe-credentialsuffix"),
+        "prefix[REDACTED]suffix"
+    );
+}

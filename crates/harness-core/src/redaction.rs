@@ -23,14 +23,7 @@ pub fn register_secret(secret: &str) {
 }
 
 pub fn redact(input: &str) -> String {
-    static PATTERN: OnceLock<Regex> = OnceLock::new();
-    let pattern = PATTERN.get_or_init(|| Regex::new(r#"(?i)(bearer\s+[^\s"',;]+|sk-[a-z0-9_-]{8,}|(?:api[_-]?key|access[_-]?token|password|secret)\s*["']?\s*[:=]\s*["']?[^\s"',;}]+)"#).expect("static redaction expression"));
-    let mut result = pattern.replace_all(input, "[REDACTED]").into_owned();
-    if let Some(secrets) = SECRETS.get() {
-        for secret in secrets.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-            result = result.replace(secret, "[REDACTED]");
-        }
-    }
+    let mut result = redact_sensitive(input);
     if result.len() > MAX_LOG_BYTES {
         let mut end = MAX_LOG_BYTES - 12;
         while !result.is_char_boundary(end) {
@@ -38,6 +31,20 @@ pub fn redact(input: &str) -> String {
         }
         result.truncate(end);
         result.push_str(" [truncated]");
+    }
+    result
+}
+
+/// Redact bounded transcript content without the diagnostic-log truncation limit.
+/// Callers must enforce their own input size cap before invoking this function.
+pub fn redact_sensitive(input: &str) -> String {
+    static PATTERN: OnceLock<Regex> = OnceLock::new();
+    let pattern = PATTERN.get_or_init(|| Regex::new(r#"(?i)(bearer\s+[^\s"',;]+|\bsk-[a-z0-9_-]{8,}|(?:api[_-]?key|access[_-]?token|password|secret)\s*["']?\s*[:=]\s*["']?[^\s"',;}]+)"#).expect("static redaction expression"));
+    let mut result = pattern.replace_all(input, "[REDACTED]").into_owned();
+    if let Some(secrets) = SECRETS.get() {
+        for secret in secrets.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            result = result.replace(secret, "[REDACTED]");
+        }
     }
     result
 }

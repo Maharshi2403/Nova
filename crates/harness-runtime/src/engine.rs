@@ -506,7 +506,8 @@ impl Execution {
                         self.python.clone(),
                         connection.key.clone(),
                     )
-                    .with_profile(connection.profile.clone()))
+                    .with_profile(connection.profile.clone())
+                    .with_transcript_store(self.store.clone()))
                 })
             })
             .transpose()?;

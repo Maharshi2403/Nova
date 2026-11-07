@@ -70,6 +70,7 @@ pub struct LiveBroker {
     task_cap: f64,
     authorized_cost: f64,
     remaining_output: u64,
+    total_output_cap: u64,
     calls: u32,
     max_calls: u32,
     /// Output cap, input byte bound and the worst-case cost reserved for the call.
@@ -84,6 +85,8 @@ pub struct LiveBroker {
     transcript: Vec<AgentMessage>,
     system: Option<String>,
     tools: Option<Vec<ToolSpec>>,
+    transcript_store: Option<harness_store::Store>,
+    transcript_loaded: bool,
 }
 impl LiveBroker {
     pub fn new(model: ModelDefinition, task: &Task, python: PathBuf, api_key: String) -> Self {
@@ -106,6 +109,7 @@ impl LiveBroker {
             task_cap: task.spec.limits.cost_cap_usd,
             authorized_cost: 0.0,
             remaining_output: u64::from(task.spec.limits.max_output_tokens),
+            total_output_cap: u64::from(task.spec.limits.max_output_tokens),
             // Up to three retried attempts per model turn; the supervisor bounds turns.
             max_calls: task.spec.limits.max_tool_calls.saturating_mul(3),
             calls: 0,
@@ -126,11 +130,77 @@ impl LiveBroker {
             transcript: Vec::new(),
             system: None,
             tools: None,
+            transcript_store: None,
+            transcript_loaded: false,
         }
     }
     pub fn with_profile(mut self, profile: crate::provider_config::ProviderProfile) -> Self {
         self.profile = profile;
         self
+    }
+    /// Enable crash-safe transcript/prefix and conservative usage restoration for this
+    /// attempt. Identity is derived by Rust, never supplied by the worker.
+    pub fn with_transcript_store(mut self, store: harness_store::Store) -> Self {
+        self.transcript_store = Some(store);
+        self
+    }
+
+    fn agent_id(&self) -> String {
+        format!(
+            "{}:{}:{}:{}:{}",
+            self.run.len(),
+            self.run,
+            self.task.len(),
+            self.task,
+            self.attempt
+        )
+    }
+
+    async fn restore_transcript(&mut self) -> Result<(), harness_store::StoreError> {
+        if self.transcript_loaded {
+            return Ok(());
+        }
+        if let Some(store) = &self.transcript_store {
+            let id = self.agent_id();
+            store
+                .ensure_agent(&harness_store::agents::AgentRecord {
+                    id: &id,
+                    run_id: &self.run,
+                    task_id: Some(&self.task),
+                    parent_id: None,
+                    agent_type: "coder",
+                    tier: "main",
+                    model: &self.model.model_id,
+                })
+                .await?;
+            let snapshot = store.load_agent(&id).await?;
+            self.transcript = snapshot.messages;
+            if let Some(prefix) = snapshot.prefix {
+                self.system = Some(prefix.system);
+                self.tools = Some(prefix.tools);
+            }
+            self.calls = snapshot.calls;
+            self.authorized_cost = snapshot.reserved_usd;
+            self.remaining_output = self.total_output_cap.saturating_sub(snapshot.output_tokens);
+        }
+        self.transcript_loaded = true;
+        Ok(())
+    }
+    async fn release_failed_output(
+        &mut self,
+        reserved: f64,
+        output_cap: u32,
+    ) -> Result<(), harness_store::StoreError> {
+        // A handled failure returned no assistant output to the worker. Preserve the
+        // entire unknown dollar spend, but permit the bounded transient retry to use
+        // its output allowance. A crash before this settlement stays conservative.
+        if let Some(store) = &self.transcript_store {
+            store
+                .settle_agent_call(&self.agent_id(), reserved, None, output_cap, Some(0))
+                .await?;
+        }
+        self.remaining_output = self.remaining_output.saturating_add(u64::from(output_cap));
+        Ok(())
     }
     pub fn context_cap(&self) -> usize {
         (self
@@ -359,6 +429,19 @@ impl LiveBroker {
         )) else {
             return (denied("invalid model turn"), None);
         };
+        if let Err(error) = self.restore_transcript().await {
+            return (
+                denied(&format!(
+                    "could not restore agent transcript: {}",
+                    harness_core::redaction::redact(&error.to_string())
+                )),
+                None,
+            );
+        }
+        let req = match harness_store::agents::sanitize(&req) {
+            Ok(request) => request,
+            Err(_) => return (denied("invalid redacted turn"), None),
+        };
         // The prefix is pinned on the first turn so it stays cacheable and cannot be
         // swapped mid-conversation (e.g. to offer tools that were not authorized).
         match (&self.system, &req.system) {
@@ -451,6 +534,29 @@ impl LiveBroker {
         if !reserved.is_finite() || self.authorized_cost + reserved > self.task_cap {
             return (denied("task spend cap exhausted"), None);
         }
+        if let Some(store) = &self.transcript_store {
+            let id = self.agent_id();
+            let prefix = harness_store::agents::AgentPrefix {
+                system: system.clone(),
+                tools: tools.clone(),
+            };
+            let delta = &candidate[self.transcript.len()..];
+            if store.pin_agent_prefix(&id, &prefix).await.is_err()
+                || store
+                    .append_blocks(&id, self.transcript.len(), delta)
+                    .await
+                    .is_err()
+                || store
+                    .reserve_agent_call(&id, reserved, req.max_output_tokens)
+                    .await
+                    .is_err()
+            {
+                // A partial append is durable; reload before a retry rather than using a
+                // stale cache. No provider dispatch occurred on this failure path.
+                self.transcript_loaded = false;
+                return (denied("could not persist agent turn"), None);
+            }
+        }
         self.transcript = candidate;
         if self.system.is_none() {
             self.system = Some(system);
@@ -458,6 +564,9 @@ impl LiveBroker {
         }
         self.authorized_cost += reserved;
         self.calls += 1;
+        self.remaining_output = self
+            .remaining_output
+            .saturating_sub(u64::from(req.max_output_tokens));
 
         let call = ToolRequest {
             tool: "model.turn".into(),
@@ -487,6 +596,16 @@ impl LiveBroker {
             }
         };
         if !response.ok {
+            if self
+                .release_failed_output(reserved, req.max_output_tokens)
+                .await
+                .is_err()
+            {
+                return (
+                    denied("could not settle failed provider turn"),
+                    Some(unknown),
+                );
+            }
             return (response, Some(unknown));
         }
         let Some(result) = response
@@ -494,6 +613,10 @@ impl LiveBroker {
             .and_then(|v| serde_json::from_value::<ProviderTurnResult>(v).ok())
         else {
             return (denied("invalid provider turn"), Some(unknown));
+        };
+        let result = match harness_store::agents::sanitize(&result) {
+            Ok(result) => result,
+            Err(_) => return (denied("invalid redacted provider turn"), Some(unknown)),
         };
         let usage = &result.usage;
         let (input, output) = (usage.input_tokens, usage.output_tokens);
@@ -516,11 +639,32 @@ impl LiveBroker {
                 Some(unknown),
             );
         }
-        self.remaining_output = output.map_or(0, |n| self.remaining_output.saturating_sub(n));
+        if let Some(output) = output {
+            self.remaining_output += u64::from(req.max_output_tokens).saturating_sub(output);
+        }
         let cost = input.zip(output).and_then(|(input, output)| {
             self.model
                 .estimate_cost(input, output, cached.unwrap_or(0), created.unwrap_or(0))
         });
+        if let Some(store) = &self.transcript_store {
+            let id = self.agent_id();
+            let assistant = AgentMessage {
+                role: Role::Assistant,
+                content: result.content.clone(),
+            };
+            if store
+                .append_blocks(&id, self.transcript.len(), &[assistant])
+                .await
+                .is_err()
+                || store
+                    .settle_agent_call(&id, reserved, cost, req.max_output_tokens, output)
+                    .await
+                    .is_err()
+            {
+                self.transcript_loaded = false;
+                return (denied("could not persist provider turn"), Some(unknown));
+            }
+        }
         if let Some(actual) = cost.filter(|c| c.is_finite() && *c >= 0.0) {
             self.authorized_cost = (self.authorized_cost - reserved + actual).max(0.0);
         }

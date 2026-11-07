@@ -27,8 +27,10 @@ async fn fresh_db_migrates() {
     assert_eq!(
         table_names(&store).await,
         [
+            "agents",
             "approvals",
             "budget_reservations",
+            "compactions",
             "events",
             "git_artifacts",
             "leases",
@@ -40,6 +42,7 @@ async fn fresh_db_migrates() {
             "task_dependencies",
             "tasks",
             "test_results",
+            "transcript_blocks",
             "usage_records"
         ]
     );

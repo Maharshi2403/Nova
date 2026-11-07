@@ -250,3 +250,115 @@ async fn transient_failure_then_retry_appends_user_message_once() {
         "system + one user"
     );
 }
+
+async fn transcript_store() -> (tempfile::TempDir, harness_store::Store) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = harness_store::Store::open(dir.path().join("db"))
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO projects(id,name,repo_path) VALUES('p','fixture','/fixture')")
+        .execute(store.pool())
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO runs(id,project_id,state) VALUES('r','p','running')")
+        .execute(store.pool())
+        .await
+        .unwrap();
+    let plan: harness_core::plan::PlanProposal = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/plans/valid_plan.json"
+    ))
+    .unwrap();
+    sqlx::query("INSERT INTO tasks(run_id,id,state,agent_priority,spec_json) VALUES('r',?,'running',1,'{}')").bind(plan.tasks[0].id.as_str()).execute(store.pool()).await.unwrap();
+    (dir, store)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn transcript_restores_after_broker_restart() {
+    let (_dir, store) = transcript_store().await;
+    let (port, seen) = fake(text_reply()).await;
+    let mut first_broker = broker(port, 1.0).with_transcript_store(store.clone());
+    let (r, _) = first_broker.turn(&turn(first(0, "first turn"))).await;
+    assert!(r.ok, "{r:?}");
+    drop(first_broker);
+    let mut resumed = broker(port, 1.0).with_transcript_store(store.clone());
+    let (r, _) = resumed.turn(&turn(next(2, "second turn"))).await;
+    assert!(r.ok, "{r:?}");
+    assert_eq!(resumed.transcript().len(), 4);
+    assert_eq!(
+        seen.lock().unwrap()[1]["messages"]
+            .as_array()
+            .unwrap()
+            .len(),
+        4
+    );
+    let id: String = sqlx::query_scalar("SELECT id FROM agents")
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    let snapshot = store.load_agent(&id).await.unwrap();
+    assert_eq!(snapshot.messages.len(), 4);
+    assert_eq!(snapshot.calls, 2);
+    assert_eq!(snapshot.output_tokens, 10);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn restored_transcript_keeps_spend_cap_binding() {
+    let (_dir, store) = transcript_store().await;
+    let (port, seen) = fake(text_reply()).await;
+    let mut original = broker(port, 1.0).with_transcript_store(store.clone());
+    assert!(original.turn(&turn(first(0, "hi"))).await.0.ok);
+    let spent: f64 = sqlx::query_scalar("SELECT reserved_usd FROM agents")
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    assert!(spent > 0.0);
+    drop(original);
+    let mut restored = broker(port, spent).with_transcript_store(store);
+    let response = restored.turn(&turn(next(2, "again"))).await.0;
+    assert_eq!(error(&response), "task spend cap exhausted");
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        1,
+        "restart must not reset task spend"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn persisted_turn_redacts_before_provider_dispatch() {
+    let (_dir, store) = transcript_store().await;
+    let (port, seen) = fake(text_reply()).await;
+    let secret = "synthetic-cc02-dispatch-credential";
+    harness_core::redaction::register_secret(secret);
+    let mut live = broker(port, 1.0).with_transcript_store(store.clone());
+    let response = live
+        .turn(&turn(first(0, &format!("Read {secret}"))))
+        .await
+        .0;
+    assert!(response.ok, "{response:?}");
+    assert!(!seen.lock().unwrap()[0].to_string().contains(secret));
+    let raw: String = sqlx::query_scalar("SELECT json FROM transcript_blocks WHERE role='user'")
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    assert!(!raw.contains(secret));
+    assert!(raw.contains("[REDACTED]"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn assembled_request_respects_grant() {
+    let (_dir, store) = transcript_store().await;
+    let (port, seen) = fake(text_reply()).await;
+    let mut live = broker(port, 0.10).with_transcript_store(store.clone());
+    let mut request = first(0, "hi");
+    request["system"] = json!("a".repeat(80_000));
+    assert!(live.turn(&turn(request)).await.0.ok);
+    // Delta alone is affordable; the prefix plus persisted conversation is not.
+    let response = live.turn(&turn(next(2, &"b".repeat(40_000)))).await.0;
+    assert_eq!(error(&response), "task spend cap exhausted");
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    let id: String = sqlx::query_scalar("SELECT id FROM agents")
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    assert_eq!(store.load_agent(&id).await.unwrap().messages.len(), 2);
+}
