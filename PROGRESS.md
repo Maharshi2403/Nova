@@ -1356,3 +1356,25 @@ Tests: broker_command.rs (simple_command_runs_as_argv, pipeline_requires_rule_or
 cd_persists_within_worktree_only, output_elided_in_middle, git_push_denied_by_default,
 curl_denied_by_default), test_agent_loop.py updates. Snapshot gate: fmt, clippy,
 353 Rust tests, ruff, mypy, 203 Python tests.
+
+## CC-10 — permission modes and allow/ask/deny rules
+
+`harness_core::permissions`: `PermissionMode` (default, acceptEdits, plan, trusted),
+the `Tool(specifier)` rule grammar (path globs for file tools; shlex word-boundary
+argv prefixes for `Bash(cmd:*)`), and `PermissionEngine::decide_with_grant`. Precedence:
+untrusted project → deny everything; deny rules; plan mode denies mutations; ask
+rules; allow rules; approved-plan grants (scoped edits and exact acceptance argv at the
+root); read-only tools; risky/shell Bash → ask even in trusted mode; then the mode.
+`harness_runtime::permissions::load_settings` layers user, project and local settings
+(128 KiB cap; fails closed) and always denies edits to the project settings files.
+Every repo/command tool call in the engine is checked after Bash normalization. `ask`
+maps to the existing approval store; file-operation approvals bind tool, path and the
+SHA-256 of the full input. Migration 0014 adds a revision-checked per-project mode
+override with an append-only audit. The daemon exposes GET/POST
+`/v1/projects/{id}/permissions` (auth, 409 on stale revision, trusted needs trusted-local).
+Tests: core tests/permissions.rs (deny_overrides_allow, local_overrides_project_overrides_user,
+bash_prefix_rule_matches_only_word_boundary, edit_glob_rule, plan_mode_denies_mutations,
+untrusted_project_cannot_execute_any_mode), daemon mode_change_requires_auth_and_revision,
+provider_settings precedence and invalid rules, live_e2e
+plan_mode_denial_reaches_model_and_prevents_commit. Snapshot gate: fmt, clippy, 364 Rust
+tests, ruff, mypy, 203 Python tests.

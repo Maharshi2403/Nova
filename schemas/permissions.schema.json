@@ -1,0 +1,13 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://local.ai-harness.invalid/schemas/v1/permissions.schema.json",
+  "title": "Nova permission settings",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "mode": {"enum": [null, "default", "acceptEdits", "plan", "trusted"]},
+    "allow": {"type": "array", "maxItems": 500, "items": {"type": "string", "maxLength": 4096}},
+    "ask": {"type": "array", "maxItems": 500, "items": {"type": "string", "maxLength": 4096}},
+    "deny": {"type": "array", "maxItems": 500, "items": {"type": "string", "maxLength": 4096}}
+  }
+}

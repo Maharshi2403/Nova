@@ -170,6 +170,17 @@ async fn launch_with(
     checks: &[&str],
     adjust: impl Fn(&mut harness_core::domain::TaskLimits),
 ) -> Fixture {
+    launch_with_permission_mode(port, key_var, files, checks, adjust, None).await
+}
+
+async fn launch_with_permission_mode(
+    port: u16,
+    key_var: &str,
+    files: &[&str],
+    checks: &[&str],
+    adjust: impl Fn(&mut harness_core::domain::TaskLimits),
+    mode: Option<harness_core::permissions::PermissionMode>,
+) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path().join("repo");
     std::fs::create_dir(&repo).unwrap();
@@ -218,6 +229,12 @@ async fn launch_with(
     .unwrap();
     store.create_project(&p).await.unwrap();
     store.set_project_trust(&p.id, true).await.unwrap();
+    if let Some(mode) = mode {
+        store
+            .set_project_permission_mode(&p.id, 0, mode)
+            .await
+            .unwrap();
+    }
     let run = Run::new(RunId::new("r").unwrap(), p.id.clone());
     store.create_run(&run).await.unwrap();
     let commands: Vec<Vec<String>> = checks
@@ -714,5 +731,35 @@ async fn task_cost_cap_binds_before_token_limits() {
     assert!(
         reason.contains("spend cap exhausted"),
         "unexpected failure reason: {reason}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn plan_mode_denial_reaches_model_and_prevents_commit() {
+    let (port, _, captured) = fake_provider_captured(vec![patch("a.py", "x = 1\n"), done()]).await;
+    let f = launch_with_permission_mode(
+        port,
+        "NOVA_FAKE_E2E_KEY_PLAN_MODE",
+        &["a.py"],
+        &["import a"],
+        |_| {},
+        Some(harness_core::permissions::PermissionMode::Plan),
+    )
+    .await;
+    let task = settle(&f)
+        .await
+        .expect_err("plan mode must not create a task commit");
+    assert!(
+        f.store
+            .get_task_commit(&f.run, &task)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let requests = captured.lock().unwrap();
+    assert!(
+        requests[1]["messages"]
+            .to_string()
+            .contains("plan mode forbids mutations")
     );
 }

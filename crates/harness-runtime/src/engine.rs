@@ -352,6 +352,121 @@ struct Broker {
     store: Store,
     lease: String,
     live: Option<crate::live::LiveBroker>,
+    permissions: harness_core::permissions::PermissionSettings,
+    project: harness_core::domain::ProjectId,
+    worktree: PathBuf,
+}
+
+impl Broker {
+    async fn permission(&self, request: &ToolRequest) -> Result<(), String> {
+        use harness_core::permissions::{PermissionDecision, PermissionEngine};
+        let tool = match request.tool.as_str() {
+            "repo.read" => "Read",
+            "repo.glob" => "Glob",
+            "repo.search" => "Grep",
+            "repo.patch" if request.arguments.contains_key("content") => "Write",
+            "repo.patch" if request.arguments.contains_key("edits") => "MultiEdit",
+            "repo.patch" => "Edit",
+            "cmd.run" => "Bash",
+            _ => return Ok(()),
+        };
+        let mut settings = self.permissions.clone();
+        if let Some(mode) = self
+            .store
+            .project_permissions(&self.project)
+            .await
+            .map_err(|e| e.to_string())?
+            .mode
+        {
+            settings.mode = Some(mode);
+        }
+        let trusted = self
+            .store
+            .project_is_trusted(&self.project)
+            .await
+            .map_err(|e| e.to_string())?;
+        let engine = PermissionEngine::new(settings, trusted)?;
+        let input = serde_json::Value::Object(request.arguments.clone());
+        // The approved plan is an existing explicit grant for scoped edits and exact
+        // acceptance argv at the root. Inner brokers still enforce every path/scope.
+        let granted = matches!(tool, "Edit" | "Write" | "MultiEdit")
+            || (tool == "Bash"
+                && input
+                    .get("cwd")
+                    .and_then(|v| v.as_str())
+                    .is_none_or(|v| v == ".")
+                && self.task.spec.acceptance.iter().any(|a| match a {
+                    harness_core::domain::Acceptance::Test { command } => {
+                        serde_json::to_value(command).ok().as_ref() == input.get("argv")
+                    }
+                    _ => false,
+                }));
+        match engine.decide_with_grant(tool, &input, granted) {
+            PermissionDecision::Allow => Ok(()),
+            PermissionDecision::Deny { reason } => Err(format!("permission_denied: {reason}")),
+            PermissionDecision::Ask => {
+                let (argv, operation, cwd) = if tool == "Bash" {
+                    let argv: Vec<String> =
+                        serde_json::from_value(input.get("argv").cloned().unwrap_or_default())
+                            .map_err(|_| "invalid command arguments")?;
+                    let operation = harness_core::approval::classify(&argv)
+                        .unwrap_or(harness_core::approval::Operation::Command);
+                    let policy = crate::broker::paths::PathPolicy::new(&self.worktree)
+                        .map_err(|e| e.to_string())?;
+                    let cwd = policy
+                        .resolve_existing(input.get("cwd").and_then(|v| v.as_str()).unwrap_or("."))
+                        .map_err(|e| e.to_string())?;
+                    (argv, operation, cwd)
+                } else {
+                    // Bind approvals to the entire operation including replacement text.
+                    (
+                        {
+                            use sha2::{Digest, Sha256};
+                            let bytes = serde_json::to_vec(&input).map_err(|e| e.to_string())?;
+                            let digest = format!("{:x}", Sha256::digest(bytes));
+                            vec![
+                                tool.into(),
+                                input
+                                    .get("path")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .into(),
+                                digest,
+                            ]
+                        },
+                        harness_core::approval::Operation::Command,
+                        self.worktree.clone(),
+                    )
+                };
+                let action = harness_core::approval::Action {
+                    operation,
+                    argv,
+                    cwd: cwd.to_string_lossy().into_owned(),
+                };
+                let approval = self
+                    .store
+                    .request_approval(
+                        &uuid::Uuid::new_v4().to_string(),
+                        &self.task.run_id,
+                        self.task.id(),
+                        self.task.attempt,
+                        &action,
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if self
+                    .store
+                    .consume_approval(&approval.id, &action)
+                    .await
+                    .map_err(|e| e.to_string())?
+                {
+                    Ok(())
+                } else {
+                    Err(format!("approval_required: {}", approval.id))
+                }
+            }
+        }
+    }
 }
 impl ToolBroker for Broker {
     async fn handle(&mut self, request: &ToolRequest) -> ToolResponse {
@@ -423,6 +538,26 @@ impl ToolBroker for Broker {
                 result: Some(description),
                 error: None,
             };
+        }
+        let normalized = match self.inner.normalize_request(request) {
+            Ok(request) => request,
+            Err(response) => return response,
+        };
+        let request = &normalized;
+        if let Err(reason) = self.permission(request).await {
+            return ToolResponse {
+                ok: false,
+                result: None,
+                error: Some(reason),
+            };
+        }
+        if request.tool == "cmd.run"
+            && let Some(argv) = request
+                .arguments
+                .get("argv")
+                .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok())
+        {
+            self.inner.approve(argv);
         }
         self.inner.handle(request).await
     }
@@ -527,6 +662,17 @@ impl Execution {
             store: self.store.clone(),
             lease,
             live,
+            permissions: crate::permissions::load_settings(
+                std::env::var_os("HOME").map(PathBuf::from).as_deref(),
+                &self.repo.root,
+            )?,
+            project: self
+                .store
+                .get_run(&task.run_id)
+                .await
+                .map_err(|e| e.to_string())?
+                .project_id,
+            worktree: worktree.path.clone(),
         };
         let mut spec = WorkerSpec::python_worker(self.python);
         spec.cwd = Some(worktree.path.clone());

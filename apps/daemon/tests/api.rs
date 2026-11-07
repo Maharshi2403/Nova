@@ -873,3 +873,44 @@ async fn terminal_planning_status_never_has_stale_run_state() {
         .unwrap();
     }
 }
+
+#[tokio::test]
+async fn mode_change_requires_auth_and_revision() {
+    let (_data, store, repo) = fixture().await;
+    let project = Project::new(
+        ProjectId::new("permissions-project").unwrap(),
+        "permissions",
+        repo.path().to_str().unwrap(),
+    )
+    .unwrap();
+    use harness_store::repository::Repository;
+    store.create_project(&project).await.unwrap();
+    let app = api_router(TOKEN.into(), store.clone());
+    let path = format!("/v1/projects/{}/permissions", project.id);
+    let body = json!({"revision":0, "mode":"plan"}).to_string();
+    let request = Request::post(&path)
+        .header(header::HOST, "localhost:8080")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.clone()))
+        .unwrap();
+    assert_eq!(send(&app, request).await.0, StatusCode::UNAUTHORIZED);
+    let request = || {
+        local(Request::post(&path))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.clone()))
+            .unwrap()
+    };
+    let (status, result) = send(&app, request()).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["revision"], 1);
+    assert_eq!(send(&app, request()).await.0, StatusCode::CONFLICT);
+    let missing_revision = local(Request::post(&path))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({"mode":"trusted"}).to_string()))
+        .unwrap();
+    assert_eq!(
+        send(&app, missing_revision).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(store.permission_events(&project.id).await.unwrap().len(), 1);
+}

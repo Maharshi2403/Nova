@@ -721,11 +721,13 @@ dependencies = [
 name = "harness-core"
 version = "0.1.0"
 dependencies = [
+ "globset",
  "jsonschema",
  "regex",
  "serde",
  "serde_json",
  "serde_yaml_ng",
+ "shlex",
  "uuid",
 ]
 

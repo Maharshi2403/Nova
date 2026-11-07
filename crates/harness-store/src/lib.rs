@@ -14,6 +14,7 @@ pub mod dashboard;
 pub mod execution;
 pub mod git_artifacts;
 pub mod leases;
+pub mod permissions;
 pub mod plans;
 pub mod repository;
 pub mod trust;

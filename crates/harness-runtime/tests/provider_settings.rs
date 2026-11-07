@@ -199,3 +199,38 @@ fn automatic_tiers_select_workers_across_providers_and_escalate_risk() {
     settings.models[1].structured_output = false;
     assert!(settings.live_config().is_err());
 }
+
+#[test]
+fn permission_settings_precedence_and_invalid_rules() {
+    use harness_core::permissions::PermissionMode;
+    use harness_runtime::permissions::load_settings;
+    let dir = tempfile::tempdir().unwrap();
+    let user = dir.path().join("user");
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(user.join(".nova")).unwrap();
+    std::fs::create_dir_all(repo.join(".nova")).unwrap();
+    std::fs::write(
+        user.join(".nova/settings.json"),
+        r#"{"permissions":{"mode":"trusted","deny":["Edit(private/**)"]}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join(".nova/settings.json"),
+        r#"{"permissions":{"mode":"plan"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join(".nova/settings.local.json"),
+        r#"{"permissions":{"mode":"acceptEdits"}}"#,
+    )
+    .unwrap();
+    let s = load_settings(Some(&user), &repo).unwrap();
+    assert_eq!(s.mode, Some(PermissionMode::AcceptEdits));
+    assert!(s.deny.contains(&"Edit(private/**)".into()));
+    std::fs::write(
+        repo.join(".nova/settings.local.json"),
+        r#"{"permissions":{"allow":["BadTool"]}}"#,
+    )
+    .unwrap();
+    assert!(load_settings(Some(&user), &repo).is_err());
+}

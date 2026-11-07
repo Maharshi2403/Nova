@@ -11,6 +11,7 @@ pub mod integration;
 pub mod live;
 pub mod locks;
 pub mod orchestrator;
+pub mod permissions;
 pub mod pool;
 pub mod priority;
 pub mod provider_config;

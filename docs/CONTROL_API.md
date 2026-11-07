@@ -80,3 +80,21 @@ run panel display this diagnostic.
 Goal status reads the run state after its planning event. A terminal planning
 outcome therefore cannot be paired with a stale pre-transition run state during
 background planning completion.
+
+### Project permission modes (CC-10)
+
+`GET /v1/projects/{project_id}/permissions` returns `{mode, revision}`. A null mode
+and revision 0 mean no durable override: layered settings select the mode.
+`POST` to the same path accepts `{mode, revision}` with mode `default`,
+`acceptEdits`, `plan`, or `trusted`. The normal bearer/Host guards apply.
+Missing revisions are rejected; stale revisions return 409. `trusted` requires
+trusted-local registration. Each successful change appends an immutable
+`permissions.mode_changed` record to the project's permission audit. Mode and audit
+are committed atomically. Workers cannot call this control API.
+
+Mode changes take effect at the next repository/command tool dispatch. A revoked
+project trust blocks execution in every mode. Rules load from user, project, and
+local settings; deny rules remain effective across layers. An approved task plan
+already grants its scoped edits and exact acceptance commands. Explicit deny/ask
+rules and plan mode override those grants. Approvals for file operations bind the
+operation, path and SHA-256 of its full input, without storing replacement text.

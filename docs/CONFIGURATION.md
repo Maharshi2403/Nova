@@ -51,3 +51,25 @@ Provider responses: 2 MiB. Event polling: 1000 rows, 25 seconds, 64 concurrent
 waiters.
 
 Saved provider profiles and use-case routes are documented in [PROVIDERS.md](PROVIDERS.md).
+
+## Agent permission settings
+
+The authority reads `~/.nova/settings.json`, `<repo>/.nova/settings.json`, and
+`<repo>/.nova/settings.local.json`, in that order. Each file is limited to 128 KiB.
+The `permissions` object accepts `mode`, `allow`, `ask`, and `deny`. Later modes
+replace earlier ones; rule lists accumulate, and deny wins over ask and allow.
+Invalid modes, malformed rules, unreadable settings and oversized files fail
+closed. Workers cannot edit the two project settings files through edit tools.
+
+```json
+{"permissions":{"mode":"acceptEdits","allow":["Bash(cargo test:*)"],"ask":["Edit(src/public_api.rs)"],"deny":["Edit(private/**)"]}}
+```
+
+Bash prefix rules match parsed argument boundaries, so `cargo test:*` matches
+`cargo test --offline` and does not match `cargo test-malicious`. Edit rules also
+cover MultiEdit; Write has its own rules. Plan mode denies mutation tools even
+when an allow rule or an approved task plan grants them. Trusted mode requires
+trusted-local registration and still honors deny/ask rules; risky commands require
+an explicit rule or exact approval. Scope and protected-path checks apply to every
+allow decision. The daemon can persist a revision-checked project mode override;
+see CONTROL_API.md.

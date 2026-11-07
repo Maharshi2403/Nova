@@ -290,6 +290,10 @@ fn api_router_with_lifecycle(
             .route("/projects", post(create_project))
             .route("/projects/{project_id}/trust", post(update_project_trust))
             .route(
+                "/projects/{project_id}/permissions",
+                get(get_project_permissions).post(set_project_permissions),
+            )
+            .route(
                 "/projects/{project_id}",
                 axum::routing::delete(remove_project),
             )
@@ -712,6 +716,65 @@ fn api_error(
 #[serde(deny_unknown_fields)]
 struct TrustRequest {
     trusted_local: bool,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PermissionModeRequest {
+    revision: u64,
+    mode: harness_core::permissions::PermissionMode,
+}
+
+async fn get_project_permissions(
+    State(state): State<ApiState>,
+    RoutePath(id): RoutePath<String>,
+) -> ApiResult<serde_json::Value> {
+    let id = ProjectId::new(id).map_err(|_| {
+        api_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_project",
+            "invalid project",
+        )
+    })?;
+    state.store.get_project(&id).await.map_err(store_error)?;
+    let permissions = state
+        .store
+        .project_permissions(&id)
+        .await
+        .map_err(store_error)?;
+    Ok((
+        StatusCode::OK,
+        Json(serde_json::to_value(permissions).expect("permission mode serializes")),
+    ))
+}
+
+async fn set_project_permissions(
+    State(state): State<ApiState>,
+    RoutePath(id): RoutePath<String>,
+    Json(request): Json<PermissionModeRequest>,
+) -> ApiResult<serde_json::Value> {
+    let id = ProjectId::new(id).map_err(|_| {
+        api_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_project",
+            "invalid project",
+        )
+    })?;
+    let permissions = state
+        .store
+        .set_project_permission_mode(&id, request.revision, request.mode)
+        .await
+        .map_err(|e| {
+            let status = if matches!(e, harness_store::StoreError::RevisionConflict { .. }) {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::UNPROCESSABLE_ENTITY
+            };
+            api_error(status, "permission_change_denied", e.to_string())
+        })?;
+    Ok((
+        StatusCode::OK,
+        Json(serde_json::to_value(permissions).expect("permission mode serializes")),
+    ))
 }
 async fn update_project_trust(
     State(state): State<ApiState>,
