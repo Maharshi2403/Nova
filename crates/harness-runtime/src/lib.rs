@@ -21,6 +21,7 @@ pub mod project_memory;
 pub mod provider_config;
 pub mod readiness;
 pub mod recovery;
+pub mod review;
 pub mod routing;
 pub mod sandbox;
 pub mod scheduler;

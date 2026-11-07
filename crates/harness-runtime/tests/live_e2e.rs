@@ -181,7 +181,7 @@ async fn launch_with_permission_mode(
     adjust: impl Fn(&mut harness_core::domain::TaskLimits),
     mode: Option<harness_core::permissions::PermissionMode>,
 ) -> Fixture {
-    launch_full(port, key_var, files, checks, adjust, mode, None).await
+    launch_full(port, key_var, files, checks, adjust, mode, None, None).await
 }
 
 /// CC-11: launch with a project `.nova/settings.json` (e.g. hooks) in the checkout.
@@ -192,9 +192,41 @@ async fn launch_with_settings(
     checks: &[&str],
     settings: Value,
 ) -> Fixture {
-    launch_full(port, key_var, files, checks, |_| {}, None, Some(settings)).await
+    launch_full(
+        port,
+        key_var,
+        files,
+        checks,
+        |_| {},
+        None,
+        Some(settings),
+        None,
+    )
+    .await
 }
 
+/// CC-18: launch tasks with a given risk (the reviewer stage keys on it).
+async fn launch_with_risk(
+    port: u16,
+    key_var: &str,
+    files: &[&str],
+    checks: &[&str],
+    risk: Risk,
+) -> Fixture {
+    launch_full(
+        port,
+        key_var,
+        files,
+        checks,
+        |l| l.max_output_tokens = 100_000,
+        None,
+        None,
+        Some(risk),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn launch_full(
     port: u16,
     key_var: &str,
@@ -203,6 +235,7 @@ async fn launch_full(
     adjust: impl Fn(&mut harness_core::domain::TaskLimits),
     mode: Option<harness_core::permissions::PermissionMode>,
     settings: Option<Value>,
+    risk: Option<Risk>,
 ) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path().join("repo");
@@ -282,6 +315,9 @@ async fn launch_full(
     .unwrap();
     let mut template = plan.tasks.remove(0);
     adjust(&mut template.limits);
+    if let Some(risk) = risk {
+        template.risk = risk;
+    }
     plan.tasks = files
         .iter()
         .enumerate()
@@ -1333,5 +1369,173 @@ async fn parallel_task_calls_run_concurrently() {
         tool_results
             .iter()
             .all(|m| m["content"].to_string().contains("child report"))
+    );
+}
+
+fn verdicts(events: &[Value]) -> Vec<String> {
+    events
+        .iter()
+        .map(|e| e["verdict"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn review_request_changes_reenters_coder() {
+    let checks = ["from greeting import greet; assert greet('Ada') == 'Hello, Ada!'"];
+    let (port, seen) = fake_agents(Agents {
+        parent: vec![
+            patch(
+                "greeting.py",
+                "def greet(name):\n    return f'Hello, {name}!'\n",
+            ),
+            done(),
+            tool_call("Read", json!({"file_path":"greeting.py"})),
+            patch(
+                "greeting.py",
+                "def greet(name):\n    \"\"\"Greet politely.\"\"\"\n    return f'Hello, {name}!'\n",
+            ),
+            done(),
+        ],
+        child: vec![
+            claim(
+                "Logic is fine.\nVERDICT: request_changes\n1. greeting.py:1 add a DOCSTRING_PLEASE",
+            ),
+            claim("VERDICT: approve"),
+        ],
+        child_delay: Duration::ZERO,
+    })
+    .await;
+    let f = launch_with_risk(
+        port,
+        "NOVA_FAKE_E2E_KEY_REVIEW",
+        &["greeting.py"],
+        &checks,
+        Risk::Medium,
+    )
+    .await;
+    if let Err(task) = settle(&f).await {
+        panic!("{task} blocked: {}", failure(&f, &task).await);
+    }
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen.child.len(), 2, "one review per finished round");
+    let review_request = seen.child[0]["messages"].to_string();
+    assert!(review_request.contains("Diff against HEAD") && review_request.contains("greeting.py"));
+    assert!(
+        seen.child[0]["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("reviewer subagent")
+    );
+    assert!(!tool_names(&seen.child[0]).contains(&"Write".to_owned()));
+    let feedback = seen.parent[2]["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()
+        .to_string();
+    assert!(
+        feedback.contains("DOCSTRING_PLEASE") && feedback.contains("review round 1 of 2"),
+        "{feedback}"
+    );
+    let task = TaskId::new("task-0").unwrap();
+    let events = f
+        .store
+        .task_events(&f.run, &task, "review.verdict")
+        .await
+        .unwrap();
+    assert_eq!(verdicts(&events), ["request_changes", "approve"]);
+    assert_eq!(events[0]["tier"], "main");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn review_rounds_bounded() {
+    let checks = ["from greeting import greet; assert greet('Ada') == 'Hello, Ada!'"];
+    let (port, seen) = fake_agents(Agents {
+        parent: vec![
+            patch(
+                "greeting.py",
+                "def greet(name):\n    return f'Hello, {name}!'\n",
+            ),
+            claim("Done."),
+            claim("Still done."),
+            claim("Done again."),
+            claim("unreachable"),
+        ],
+        child: vec![claim("VERDICT: request_changes\n1. rename everything")],
+        child_delay: Duration::ZERO,
+    })
+    .await;
+    let f = launch_with_risk(
+        port,
+        "NOVA_FAKE_E2E_KEY_ROUNDS",
+        &["greeting.py"],
+        &checks,
+        Risk::Medium,
+    )
+    .await;
+    if let Err(task) = settle(&f).await {
+        panic!("{task} blocked: {}", failure(&f, &task).await);
+    }
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(
+        seen.parent.len(),
+        4,
+        "two change rounds, then the review is final"
+    );
+    let events = f
+        .store
+        .task_events(&f.run, &TaskId::new("task-0").unwrap(), "review.verdict")
+        .await
+        .unwrap();
+    assert_eq!(verdicts(&events), ["request_changes"; 3]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn high_risk_routes_reviewer_strong_and_requires_human() {
+    use harness_core::routing_tiers::ModelTier;
+    use harness_runtime::review::reviewer_tier;
+    assert_eq!(reviewer_tier(Risk::High), ModelTier::Strong);
+    assert_eq!(reviewer_tier(Risk::Medium), ModelTier::Main);
+    let checks = ["from greeting import greet; assert greet('Ada') == 'Hello, Ada!'"];
+    let (port, _) = fake_agents(Agents {
+        parent: vec![
+            patch(
+                "greeting.py",
+                "def greet(name):\n    return f'Hello, {name}!'\n",
+            ),
+            claim("Done."),
+        ],
+        child: vec![claim(
+            "VERDICT: request_changes\n1. this needs a security review",
+        )],
+        child_delay: Duration::ZERO,
+    })
+    .await;
+    let f = launch_with_risk(
+        port,
+        "NOVA_FAKE_E2E_KEY_HIGH",
+        &["greeting.py"],
+        &checks,
+        Risk::High,
+    )
+    .await;
+    let task = settle(&f)
+        .await
+        .expect_err("unresolved high-risk review needs a human");
+    let reason = failure(&f, &task).await;
+    assert!(reason.contains("review_required"), "{reason}");
+    let events = f
+        .store
+        .task_events(&f.run, &task, "review.verdict")
+        .await
+        .unwrap();
+    assert_eq!(events.len(), 3);
+    assert!(events.iter().all(|e| e["tier"] == "strong"));
+    assert!(
+        f.store
+            .get_task_commit(&f.run, &task)
+            .await
+            .unwrap()
+            .is_none()
     );
 }

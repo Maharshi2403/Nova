@@ -11,6 +11,17 @@ struct SettingsFile {
     /// Lifecycle hooks (CC-11); executed only for trusted projects.
     #[serde(default)]
     hooks: harness_core::hooks::HooksConfig,
+    /// When the reviewer stage runs (CC-18); the highest-precedence file wins.
+    #[serde(default)]
+    review: Option<crate::review::ReviewMode>,
+}
+
+/// Everything the authority reads from the settings layers.
+#[derive(Debug, Clone, Default)]
+pub struct LoadedSettings {
+    pub permissions: PermissionSettings,
+    pub hooks: harness_core::hooks::HooksConfig,
+    pub review: crate::review::ReviewMode,
 }
 
 pub fn load_settings(user: Option<&Path>, repo: &Path) -> Result<PermissionSettings, String> {
@@ -22,8 +33,14 @@ pub fn load_settings_with_hooks(
     user: Option<&Path>,
     repo: &Path,
 ) -> Result<(PermissionSettings, harness_core::hooks::HooksConfig), String> {
+    load_all_settings(user, repo).map(|s| (s.permissions, s.hooks))
+}
+
+/// All settings layers: permissions and hooks accumulate; `review` is overridden.
+pub fn load_all_settings(user: Option<&Path>, repo: &Path) -> Result<LoadedSettings, String> {
     let mut settings = PermissionSettings::default();
     let mut hooks = harness_core::hooks::HooksConfig::new();
+    let mut review = None;
     let paths = user
         .into_iter()
         .map(|p| p.join(".nova/settings.json"))
@@ -47,6 +64,7 @@ pub fn load_settings_with_hooks(
         let parsed: SettingsFile =
             serde_json::from_slice(&bytes).map_err(|_| "invalid permission settings")?;
         harness_core::hooks::overlay(&mut hooks, parsed.hooks);
+        review = parsed.review.or(review);
         settings.overlay(parsed.permissions);
     }
     // Validate every rule before starting a worker, including rules in unused modes.
@@ -58,5 +76,9 @@ pub fn load_settings_with_hooks(
             settings.deny.push(format!("{tool}({path})"));
         }
     }
-    Ok((settings, hooks))
+    Ok(LoadedSettings {
+        permissions: settings,
+        hooks,
+        review: review.unwrap_or_default(),
+    })
 }

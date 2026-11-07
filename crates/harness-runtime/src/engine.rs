@@ -377,6 +377,9 @@ struct Broker {
     read_only: bool,
     worktree_id: String,
     children: u32,
+    /// Reviewer stage (CC-18): when it runs and change rounds used.
+    review: crate::review::ReviewMode,
+    review_rounds: u32,
 }
 
 #[derive(Clone)]
@@ -556,6 +559,297 @@ impl Broker {
         Ok(outcome)
     }
 
+    /// Reviewer stage (CC-18), after acceptance passes. `None` lets the task finish;
+    /// `Some` is the `task.verify` result to return instead.
+    async fn review_gate(&mut self) -> Option<ToolResponse> {
+        use crate::review::{self, Verdict};
+        if self.depth > 0 || !self.review.applies(self.task.spec.risk) {
+            return None;
+        }
+        let ctx = self.spawn.clone()?;
+        let high = self.task.spec.risk == harness_core::domain::Risk::High;
+        let status = git(
+            &self.worktree,
+            &["status", "--porcelain", "--untracked-files=all"],
+        )
+        .await
+        .unwrap_or_default();
+        if status.trim().is_empty() {
+            return None;
+        }
+        let diff = git(&self.worktree, &["diff", "HEAD"])
+            .await
+            .unwrap_or_default();
+        let prompt = review::prompt(&self.task, &status, &diff);
+        let def = crate::subagents::builtin("reviewer").expect("built-in reviewer");
+        // Rust picks the reviewer's tier, never the coder.
+        let tier = review::reviewer_tier(self.task.spec.risk);
+        let live = self.live.as_mut()?;
+        let (remaining_usd, remaining_out) = live.remaining();
+        let cap = crate::subagents::carve_budget(remaining_usd, 1);
+        let output = ((remaining_out as f64 * crate::subagents::BUDGET_FRACTION) as u64)
+            .min(u64::from(u32::MAX)) as u32;
+        let reserved = (cap, u64::from(output));
+        let outcome = if cap <= 0.0 || output < 512 {
+            Err("not enough budget left for review".to_owned())
+        } else if let Err(reason) = live.reserve_for_children(reserved.0, reserved.1) {
+            Err(reason)
+        } else {
+            match self.prepare_child(
+                &ctx,
+                &def,
+                tier,
+                false,
+                cap,
+                output,
+                "review the change".into(),
+                prompt,
+            ) {
+                Ok(child) => {
+                    let report = join_all(vec![child]).await.pop();
+                    let used = report.as_ref().map_or((0.0, 0), |r| r.used);
+                    if let Some(live) = self.live.as_mut() {
+                        live.settle_children(reserved, used);
+                    }
+                    report
+                        .map(|r| (r.outcome, r.agent_id, used.0))
+                        .ok_or_else(|| "reviewer did not run".to_owned())
+                        .and_then(|(outcome, id, cost)| outcome.map(|text| (text, id, cost)))
+                }
+                Err(reason) => {
+                    live_release(&mut self.live, reserved);
+                    Err(reason)
+                }
+            }
+        };
+        let (verdict, report, agent_id, cost) = match outcome {
+            Ok((text, id, cost)) => (review::parse_verdict(&text), text, id, cost),
+            Err(reason) => (
+                Verdict::Inconclusive,
+                format!("review failed: {reason}"),
+                String::new(),
+                0.0,
+            ),
+        };
+        let label = match &verdict {
+            Verdict::Approve => "approve",
+            Verdict::RequestChanges(_) => "request_changes",
+            Verdict::Inconclusive => "inconclusive",
+        };
+        let _ = self
+            .store
+            .record_task_event(
+                &self.task.run_id,
+                self.task.id(),
+                self.task.attempt,
+                "review.verdict",
+                &serde_json::json!({
+                    "verdict": label,
+                    "round": self.review_rounds + 1,
+                    "tier": tier.as_str(),
+                    "agent_id": agent_id,
+                    "cost_usd": cost,
+                    "report_tail": crate::feedback::tail(&report, 4096),
+                }),
+            )
+            .await;
+        let respond = |result: serde_json::Value| {
+            Some(ToolResponse {
+                ok: true,
+                result: Some(result),
+                error: None,
+            })
+        };
+        match verdict {
+            Verdict::Approve => None,
+            Verdict::RequestChanges(items) if self.review_rounds < review::MAX_CHANGE_ROUNDS => {
+                self.review_rounds += 1;
+                respond(serde_json::json!({
+                    "passed": false,
+                    "exhausted": false,
+                    "round": self.failed_rounds,
+                    "checks": [],
+                    "feedback": format!(
+                        "The checks pass, but a reviewer requested changes (review round {} \
+                         of {}):\n\n{items}\n\nAddress each item, re-run the acceptance \
+                         checks, then finish again.",
+                        self.review_rounds,
+                        review::MAX_CHANGE_ROUNDS
+                    ),
+                }))
+            }
+            // Unresolved or undecided review: risky diffs go to a human.
+            _ if high => respond(serde_json::json!({
+                "passed": false,
+                "exhausted": true,
+                "review_required": true,
+                "round": self.failed_rounds,
+                "checks": [],
+                "feedback": format!(
+                    "review_required: the reviewer did not approve this high-risk change \
+                     ({label}). {}",
+                    crate::feedback::tail(&report, 2000)
+                ),
+            })),
+            _ => None,
+        }
+    }
+
+    /// Build one child agent (CC-13/CC-18): model for `tier`, budgeted Task copy, tool
+    /// grants, brokers and the boxed run future. The caller reserved the budget.
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_child(
+        &mut self,
+        ctx: &SpawnContext,
+        def: &crate::subagents::AgentDefinition,
+        tier: harness_core::routing_tiers::ModelTier,
+        writes: bool,
+        cap: f64,
+        output: u32,
+        description: String,
+        prompt: String,
+    ) -> Result<ChildFuture, String> {
+        use crate::subagents;
+        self.children += 1;
+        let live = self
+            .live
+            .as_ref()
+            .ok_or("unavailable: subagents need a live model")?;
+        let parent_tier = live.tier();
+        let parent_id = live.agent_id();
+        let parent_model = live.model.clone();
+        let routing = live
+            .routing_policy()
+            .map(|(policy, registry)| (policy.clone(), registry.clone()));
+        let model = routing
+            .as_ref()
+            .and_then(|(policy, registry)| {
+                registry
+                    .require(policy.model_for_tier(tier), None, true)
+                    .ok()
+                    .filter(|m| ctx.connections.get(&m.provider).is_some())
+                    .cloned()
+            })
+            .unwrap_or_else(|| parent_model.clone());
+        let Some(connection) = ctx.connections.get(&model.provider) else {
+            return Err("unavailable: no provider connection for the subagent model".into());
+        };
+        let mut child_task = self.task.clone();
+        child_task.spec.limits.cost_cap_usd = cap;
+        child_task.spec.limits.max_output_tokens = output;
+        child_task.spec.limits.max_tool_calls = child_task.spec.limits.max_tool_calls.min(200);
+        child_task.spec.limits.timeout_seconds = child_task.spec.limits.timeout_seconds.min(1800);
+        let suffix = format!("d{}-{}-{}", self.depth + 1, def.name, self.children);
+        let decision = harness_core::routing_tiers::RoutingDecision {
+            role: def.name.clone(),
+            tier,
+            model: model.id.clone(),
+            reason: format!(
+                "subagent {} at the {} tier (parent {})",
+                def.name,
+                tier.as_str(),
+                parent_tier.as_str()
+            ),
+            score: 0,
+        };
+        let mut child_live = crate::live::LiveBroker::new(
+            model.clone(),
+            &child_task,
+            ctx.python.clone(),
+            connection.key.clone(),
+        )
+        .with_profile(connection.profile.clone());
+        if let Some((policy, registry)) = &routing {
+            child_live = child_live.with_routing(policy.clone(), registry.clone(), &decision);
+        }
+        let child_live = child_live
+            .with_identity(suffix, def.name.clone(), parent_id.clone())
+            .with_transcript_store(self.store.clone());
+        let tools = subagents::broker_grants(
+            &def.tools,
+            writes,
+            self.depth + 1 < subagents::MAX_DEPTH && writes,
+        );
+        let inner =
+            match RepoWriteBroker::new(&self.worktree, &tools, &child_task.spec.candidate_paths)
+                .map_err(|e| e.to_string())
+                .and_then(|inner| {
+                    RepoCommandBroker::new(
+                        inner,
+                        &self.worktree,
+                        &tools,
+                        CommandPolicy::from_approved_acceptance(&child_task.spec.acceptance),
+                    )
+                    .map_err(|e| e.to_string())
+                }) {
+                Ok(inner) => inner
+                    .with_task_timeout(Duration::from_secs(u64::from(
+                        child_task.spec.limits.timeout_seconds,
+                    )))
+                    .with_approval_store(
+                        self.store.clone(),
+                        child_task.run_id.clone(),
+                        child_task.id().clone(),
+                        child_task.attempt,
+                    ),
+                Err(e) => return Err(format!("unavailable: {e}")),
+            };
+        let start = StartTask {
+            role: "agent".into(),
+            worktree_id: self.worktree_id.clone(),
+            model: ModelRef {
+                provider: model.provider.clone(),
+                model_id: model.model_id.clone(),
+            },
+            context_manifest_hash: "subagent".into(),
+            allowed_tools: tools,
+            max_tool_calls: child_task.spec.limits.max_tool_calls,
+            max_model_turns: Some(child_task.spec.limits.max_tool_calls),
+            max_output_tokens: output,
+            timeout_seconds: child_task.spec.limits.timeout_seconds,
+            cost_cap_usd: cap,
+        };
+        let child = Broker {
+            inner,
+            task: child_task,
+            store: self.store.clone(),
+            lease: self.lease.clone(),
+            live: Some(child_live),
+            permissions: self.permissions.clone(),
+            project: self.project.clone(),
+            worktree: self.worktree.clone(),
+            project_memory: self.project_memory.clone(),
+            verify_commands: Vec::new(),
+            failed_rounds: 0,
+            hooks: self.hooks.clone(),
+            hooks_trusted: self.hooks_trusted,
+            stop_blocks: 0,
+            spawn: Some(ctx.clone()),
+            depth: self.depth + 1,
+            subagent: Some(serde_json::json!({
+                "type": def.name,
+                "description": description.chars().take(200).collect::<String>(),
+                "prompt": prompt,
+                "system": def.system,
+                "writes": writes,
+            })),
+            read_only: !writes,
+            worktree_id: self.worktree_id.clone(),
+            children: 0,
+            review: crate::review::ReviewMode::Off,
+            review_rounds: 0,
+        };
+        Ok(run_child(
+            child,
+            start,
+            ctx.python.clone(),
+            ctx.slots.clone(),
+            ctx.cancel.clone(),
+            description,
+            def.name.clone(),
+        ))
+    }
+
     /// Task tool (CC-13): run a batch of subagents concurrently, each with a fresh
     /// transcript, its type's tools and tier, and a budget carved from this agent.
     /// Only each child's final message (≤16 KB) returns.
@@ -634,151 +928,28 @@ impl Broker {
             return fail(format!("budget_exhausted: {reason}"));
         }
         let parent_tier = live.tier();
-        let parent_id = live.agent_id();
-        let parent_model = live.model.clone();
-        let routing = live
-            .routing_policy()
-            .map(|(policy, registry)| (policy.clone(), registry.clone()));
         // Several children in one batch would share the worktree: none may write.
         let concurrent = count > 1;
         let mut children: Vec<ChildFuture> = Vec::with_capacity(count);
         for (spec, def) in args.tasks.into_iter().zip(defs) {
-            self.children += 1;
             let writes = !def.read_only && !concurrent && !self.read_only;
             let tier = subagents::child_tier(&def, parent_tier);
-            let model = routing
-                .as_ref()
-                .and_then(|(policy, registry)| {
-                    registry
-                        .require(policy.model_for_tier(tier), None, true)
-                        .ok()
-                        .filter(|m| ctx.connections.get(&m.provider).is_some())
-                        .cloned()
-                })
-                .unwrap_or_else(|| parent_model.clone());
-            let Some(connection) = ctx.connections.get(&model.provider) else {
-                live_release(&mut self.live, reserved);
-                return fail("unavailable: no provider connection for the subagent model".into());
-            };
-            let mut child_task = self.task.clone();
-            child_task.spec.limits.cost_cap_usd = cap;
-            child_task.spec.limits.max_output_tokens = output;
-            child_task.spec.limits.max_tool_calls = child_task.spec.limits.max_tool_calls.min(200);
-            child_task.spec.limits.timeout_seconds =
-                child_task.spec.limits.timeout_seconds.min(1800);
-            let suffix = format!("d{}-{}-{}", self.depth + 1, def.name, self.children);
-            let decision = harness_core::routing_tiers::RoutingDecision {
-                role: def.name.clone(),
+            match self.prepare_child(
+                &ctx,
+                &def,
                 tier,
-                model: model.id.clone(),
-                reason: format!(
-                    "subagent {} at the {} tier (parent {})",
-                    def.name,
-                    tier.as_str(),
-                    parent_tier.as_str()
-                ),
-                score: 0,
-            };
-            let mut child_live = crate::live::LiveBroker::new(
-                model.clone(),
-                &child_task,
-                ctx.python.clone(),
-                connection.key.clone(),
-            )
-            .with_profile(connection.profile.clone());
-            if let Some((policy, registry)) = &routing {
-                child_live = child_live.with_routing(policy.clone(), registry.clone(), &decision);
-            }
-            let child_live = child_live
-                .with_identity(suffix, def.name.clone(), parent_id.clone())
-                .with_transcript_store(self.store.clone());
-            let tools = subagents::broker_grants(
-                &def.tools,
                 writes,
-                self.depth + 1 < subagents::MAX_DEPTH && writes,
-            );
-            let inner = match RepoWriteBroker::new(
-                &self.worktree,
-                &tools,
-                &child_task.spec.candidate_paths,
-            )
-            .map_err(|e| e.to_string())
-            .and_then(|inner| {
-                RepoCommandBroker::new(
-                    inner,
-                    &self.worktree,
-                    &tools,
-                    CommandPolicy::from_approved_acceptance(&child_task.spec.acceptance),
-                )
-                .map_err(|e| e.to_string())
-            }) {
-                Ok(inner) => inner
-                    .with_task_timeout(Duration::from_secs(u64::from(
-                        child_task.spec.limits.timeout_seconds,
-                    )))
-                    .with_approval_store(
-                        self.store.clone(),
-                        child_task.run_id.clone(),
-                        child_task.id().clone(),
-                        child_task.attempt,
-                    ),
-                Err(e) => {
-                    live_release(&mut self.live, reserved);
-                    return fail(format!("unavailable: {e}"));
-                }
-            };
-            let start = StartTask {
-                role: "agent".into(),
-                worktree_id: self.worktree_id.clone(),
-                model: ModelRef {
-                    provider: model.provider.clone(),
-                    model_id: model.model_id.clone(),
-                },
-                context_manifest_hash: "subagent".into(),
-                allowed_tools: tools,
-                max_tool_calls: child_task.spec.limits.max_tool_calls,
-                max_model_turns: Some(child_task.spec.limits.max_tool_calls),
-                max_output_tokens: output,
-                timeout_seconds: child_task.spec.limits.timeout_seconds,
-                cost_cap_usd: cap,
-            };
-            let child = Broker {
-                inner,
-                task: child_task,
-                store: self.store.clone(),
-                lease: self.lease.clone(),
-                live: Some(child_live),
-                permissions: self.permissions.clone(),
-                project: self.project.clone(),
-                worktree: self.worktree.clone(),
-                project_memory: self.project_memory.clone(),
-                verify_commands: Vec::new(),
-                failed_rounds: 0,
-                hooks: self.hooks.clone(),
-                hooks_trusted: self.hooks_trusted,
-                stop_blocks: 0,
-                spawn: Some(ctx.clone()),
-                depth: self.depth + 1,
-                subagent: Some(serde_json::json!({
-                    "type": def.name,
-                    "description": spec.description.chars().take(200).collect::<String>(),
-                    "prompt": spec.prompt,
-                    "system": def.system,
-                    "writes": writes,
-                })),
-                read_only: !writes,
-                worktree_id: self.worktree_id.clone(),
-                children: 0,
-            };
-            children.push(run_child(
-                child,
-                start,
-                ctx.python.clone(),
-                ctx.slots.clone(),
-                ctx.cancel.clone(),
+                cap,
+                output,
                 spec.description,
-                def.name.clone(),
-            ));
+                spec.prompt,
+            ) {
+                Ok(child) => children.push(child),
+                Err(reason) => {
+                    live_release(&mut self.live, reserved);
+                    return fail(reason);
+                }
+            }
         }
         let reports = join_all(children).await;
         let used = reports
@@ -1137,6 +1308,11 @@ impl ToolBroker for Broker {
                         live.observe_tool(true, true);
                     }
                     self.failed_rounds = round.failed_rounds;
+                    if round.passed
+                        && let Some(review) = self.review_gate().await
+                    {
+                        return review;
+                    }
                     ToolResponse {
                         ok: true,
                         result: Some(round.result),
@@ -1432,7 +1608,11 @@ impl Execution {
                 model_id: l.model.model_id.clone(),
             },
         );
-        let (permissions, hooks) = crate::permissions::load_settings_with_hooks(
+        let crate::permissions::LoadedSettings {
+            permissions,
+            hooks,
+            review,
+        } = crate::permissions::load_all_settings(
             std::env::var_os("HOME").map(PathBuf::from).as_deref(),
             &self.repo.root,
         )?;
@@ -1479,6 +1659,8 @@ impl Execution {
             read_only: false,
             worktree_id: worktree.branch.clone(),
             children: 0,
+            review,
+            review_rounds: 0,
         };
         let session = broker
             .hook(

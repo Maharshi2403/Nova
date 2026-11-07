@@ -131,3 +131,18 @@ You write concise user documentation...
 
 A child never runs above its parent's current tier. `nova agents list <run>` and
 `nova agents show <run> <agent-id>` print stored agents and transcripts.
+
+## Reviewer stage
+
+After a task's acceptance checks pass, Rust can start a read-only reviewer subagent
+on the uncommitted diff. `"review": "risky"` (the default) reviews medium- and
+high-risk tasks, `"always"` reviews every task, and `"off"` disables the stage. The
+highest-precedence settings file decides.
+- The reviewer runs on the strong tier for high-risk tasks and the main tier
+  otherwise. Its budget is carved from the task like any subagent's.
+- `VERDICT: request_changes` items go back to the coder in the same conversation,
+  for at most two rounds. The checks then run and the reviewer is asked again.
+- A high-risk change that is still not approved after two rounds stops with
+  `review_required` for a human. Lower-risk tasks finish, and the unresolved verdict
+  is recorded.
+- Each verdict is recorded as a `review.verdict` task event.

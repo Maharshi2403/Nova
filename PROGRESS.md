@@ -1599,3 +1599,31 @@ order and validation, subagent mode).
 Gate on macOS arm64: fmt, clippy -D warnings, 406 Rust tests, ruff, mypy, 216 Python
 tests, scripted evals pass_rate 1.0 (mean turns 4.05). The prompt version changed
 (Task tool and the delegation line); evals are unchanged.
+
+## CC-18 — reviewer subagent with change-request rounds (supersedes H-100/H-101)
+
+When `task.verify` passes, the engine's `review_gate` decides whether to review:
+the task agent only, per the `review` setting (default `risky`: medium/high risk),
+and only if the worktree has changes.
+- The reviewer is a read-only `reviewer` subagent, built with the CC-13 constructor
+  (`prepare_child`, extracted from `spawn_batch`). Its prompt holds the task, the
+  acceptance checks, `git status` and the diff against HEAD (capped at 48 KB).
+- Rust chooses its tier: strong for high risk, else main (`review::reviewer_tier`).
+- Its budget is a quarter of the task's remaining budget, settled to measured use.
+- The verdict is parsed from the last `VERDICT:` line. `request_changes` items go
+  back to the coder as `task.verify` feedback in the same transcript, for at most 2
+  rounds.
+- After that, an unresolved or inconclusive review of a high-risk task returns
+  `review_required`. The agent fails with that reason and the task Blocks for a
+  human. Lower-risk tasks proceed.
+- Every verdict is a `review.verdict` event (round, tier, agent id, cost, report
+  tail). Settings gained `review` (`load_all_settings`/`LoadedSettings`).
+- H-102 is not affected.
+Docs: CONFIGURATION.md "Reviewer stage".
+Tests: live_e2e review_request_changes_reenters_coder (feedback reaches round 2 and
+the reviewer approves), review_rounds_bounded (3 reviews, 2 change rounds, then
+final), high_risk_routes_reviewer_strong_and_requires_human (strong tier,
+review_required, no commit); tests/review.rs (verdict parsing, mode precedence).
+Gate on macOS arm64: fmt, clippy -D warnings, 411 Rust tests, ruff, mypy, 216 Python
+tests, scripted evals pass_rate 1.0 (mean turns 4.05; eval tasks are low risk, so
+there is no reviewer spend).

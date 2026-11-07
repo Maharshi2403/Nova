@@ -302,6 +302,12 @@ async def _converse(assignment: StartTask, tool: Tool, emit: Emit) -> Completed 
                     changed_paths=list(state.changed),
                     claimed_tests=[json.dumps(argv, ensure_ascii=False) for argv in acceptance],
                 )
+            if verdict.result.get("review_required"):
+                # CC-18: a risky change the reviewer did not approve waits for a human.
+                return Failed(
+                    reason=str(verdict.result.get("feedback", "review_required"))[:1000],
+                    retryable=False,
+                )
             checks = verdict.result.get("checks") or [{}]
             failing = checks[-1] if isinstance(checks[-1], dict) else {}
             if verdict.result.get("exhausted") or turn_index == max_turns - 1:
