@@ -14,4 +14,5 @@ pub mod protocol;
 pub mod redaction;
 pub mod registry;
 pub mod routing;
+pub mod routing_tiers;
 pub mod state;

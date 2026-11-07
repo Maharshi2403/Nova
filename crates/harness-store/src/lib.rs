@@ -89,6 +89,41 @@ impl Store {
         Ok(())
     }
 
+    /// Append a task-scoped audit event (e.g. `model.routed`).
+    pub async fn record_task_event(
+        &self,
+        run: &harness_core::domain::RunId,
+        task: &harness_core::domain::TaskId,
+        attempt: u32,
+        kind: &str,
+        payload: &serde_json::Value,
+    ) -> Result<(), StoreError> {
+        sqlx::query("INSERT INTO events (run_id, task_id, kind, attempt, payload_json) VALUES (?, ?, ?, ?, ?)")
+            .bind(run.as_str())
+            .bind(task.as_str())
+            .bind(kind)
+            .bind(i64::from(attempt))
+            .bind(payload.to_string())
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Payloads of task events of one kind, oldest first.
+    pub async fn task_events(
+        &self,
+        run: &harness_core::domain::RunId,
+        task: &harness_core::domain::TaskId,
+        kind: &str,
+    ) -> Result<Vec<serde_json::Value>, StoreError> {
+        let rows: Vec<String> = sqlx::query_scalar("SELECT payload_json FROM events WHERE run_id = ? AND task_id = ? AND kind = ? ORDER BY sequence")
+            .bind(run.as_str()).bind(task.as_str()).bind(kind).fetch_all(&self.pool).await?;
+        Ok(rows
+            .iter()
+            .map(|p| serde_json::from_str(p).unwrap_or(serde_json::Value::Null))
+            .collect())
+    }
+
     /// Append a run-level diagnostic event (e.g. main-agent planning outcome).
     pub async fn record_run_event(
         &self,

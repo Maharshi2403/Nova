@@ -20,7 +20,11 @@ use harness_core::{
     messages::{PriceSource, ToolRequest, ToolResponse, Usage},
     protocol::{Envelope, MessageKind, ProtocolVersion},
     registry::{ModelDefinition, ModelRegistry},
-    routing::{RoutingPolicy, route},
+    routing::RoutingPolicy,
+    routing_tiers::{
+        ComplexityAssessment, EscalationSignals, ModelTier, RoutingDecision, raise_assessment,
+        tier_for_role,
+    },
 };
 use serde::{Deserialize, Serialize};
 use std::{path::PathBuf, time::Duration};
@@ -39,18 +43,55 @@ pub struct LiveConfig {
 }
 
 impl LiveConfig {
+    pub fn policy(&self, task: &Task) -> &RoutingPolicy {
+        self.roles.get(&task.spec.use_case).unwrap_or(&self.routing)
+    }
+
     pub fn select(&self, task: &Task) -> Result<ModelDefinition, String> {
+        self.route_task(task, None).map(|(model, _)| model)
+    }
+
+    /// Route a coder from the planner's ratings, raised (never lowered) by measured
+    /// evidence, onto the policy's fast/main/strong tiers (HANDOVER_V3 §4).
+    pub fn route_task(
+        &self,
+        task: &Task,
+        measured: Option<&ComplexityAssessment>,
+    ) -> Result<(ModelDefinition, RoutingDecision), String> {
         self.registry.validate().map_err(|e| e.to_string())?;
-        let selected = route(
-            &self.registry,
-            self.roles.get(&task.spec.use_case).unwrap_or(&self.routing),
-            task.spec.complexity,
-            task.spec.risk,
-        )
-        .map_err(|e| e.to_string())?;
+        let (complexity, risk, score, reason) = match measured {
+            Some(assessment) => {
+                let raised =
+                    raise_assessment(assessment.clone(), task.spec.complexity, task.spec.risk);
+                (
+                    raised.complexity,
+                    raised.risk,
+                    assessment.score,
+                    format!(
+                        "planner {:?}/{:?}, measured {:?}/{:?} ({})",
+                        task.spec.complexity,
+                        task.spec.risk,
+                        assessment.complexity,
+                        assessment.risk,
+                        assessment.reason
+                    ),
+                )
+            }
+            None => (
+                task.spec.complexity,
+                task.spec.risk,
+                0,
+                format!("planner {:?}/{:?}", task.spec.complexity, task.spec.risk),
+            ),
+        };
+        let tier = tier_for_role("coder", complexity, risk, 0);
         let model = self
             .registry
-            .require(&selected.model_id, Some("repo.patch"), true)
+            .require(
+                self.policy(task).model_for_tier(tier),
+                Some("repo.patch"),
+                true,
+            )
             .map_err(|e| e.to_string())?;
         if (!matches!(model.provider.as_str(), "openai" | "anthropic")
             && !self.providers.contains_key(&model.provider))
@@ -61,8 +102,25 @@ impl LiveConfig {
         {
             return Err("invalid live model capabilities or zero budget".into());
         }
-        Ok(model.clone())
+        let decision = RoutingDecision {
+            role: "coder".into(),
+            tier,
+            model: model.id.clone(),
+            reason: format!("{complexity:?}/{risk:?} -> {}: {reason}", tier.as_str()),
+            score,
+        };
+        Ok((model.clone(), decision))
     }
+}
+
+/// Mid-conversation escalation state (HANDOVER_V3 §4.4). Rust decides; the worker
+/// only observes the model that answers.
+struct Routing {
+    policy: RoutingPolicy,
+    registry: ModelRegistry,
+    tier: ModelTier,
+    signals: EscalationSignals,
+    score: u32,
 }
 
 pub struct LiveBroker {
@@ -87,6 +145,10 @@ pub struct LiveBroker {
     tools: Option<Vec<ToolSpec>>,
     transcript_store: Option<harness_store::Store>,
     transcript_loaded: bool,
+    /// The model named in the worker's assignment; escalation may answer with another.
+    assigned: ModelDefinition,
+    routing: Option<Routing>,
+    route_events: Vec<RoutingDecision>,
 }
 impl LiveBroker {
     pub fn new(model: ModelDefinition, task: &Task, python: PathBuf, api_key: String) -> Self {
@@ -132,12 +194,107 @@ impl LiveBroker {
             tools: None,
             transcript_store: None,
             transcript_loaded: false,
+            assigned: model,
+            routing: None,
+            route_events: Vec::new(),
         }
     }
     pub fn with_profile(mut self, profile: crate::provider_config::ProviderProfile) -> Self {
         self.profile = profile;
         self
     }
+    /// Enable tier escalation for this agent, starting from the routed decision.
+    pub fn with_routing(
+        mut self,
+        policy: RoutingPolicy,
+        registry: ModelRegistry,
+        decision: &RoutingDecision,
+    ) -> Self {
+        self.routing = Some(Routing {
+            policy,
+            registry,
+            tier: decision.tier,
+            signals: EscalationSignals::default(),
+            score: decision.score,
+        });
+        self.route_events.push(decision.clone());
+        self
+    }
+
+    /// Record a brokered tool outcome observed by the authority (never worker-reported).
+    pub fn observe_tool(&mut self, failed: bool, acceptance_check: bool) {
+        if let Some(routing) = &mut self.routing {
+            routing.signals.observe_tool(failed, acceptance_check);
+        }
+    }
+
+    /// Routing decisions made since the last call, for the `model.routed` audit.
+    pub fn take_route_events(&mut self) -> Vec<RoutingDecision> {
+        std::mem::take(&mut self.route_events)
+    }
+
+    /// Before a turn: if failure signals are pending, move to the next tier. The switch
+    /// keeps the transcript and stays within the current provider's credentials. A
+    /// stronger tier that the remaining task budget cannot afford stops the task.
+    fn escalate_if_signalled(&mut self, input_bytes: usize, max_output: u32) -> Result<(), String> {
+        let Some(routing) = &mut self.routing else {
+            return Ok(());
+        };
+        let Some(reason) = routing.signals.reason() else {
+            return Ok(());
+        };
+        routing.signals.applied();
+        let Some(next) = routing.tier.next() else {
+            return Ok(()); // Already at the strongest tier.
+        };
+        let candidate = routing
+            .registry
+            .require(
+                routing.policy.model_for_tier(next),
+                Some("repo.patch"),
+                true,
+            )
+            .ok()
+            .filter(|m| m.provider == self.model.provider && m.context_window >= 8192)
+            .cloned();
+        let Some(model) = candidate else {
+            self.route_events.push(RoutingDecision {
+                role: "coder".into(),
+                tier: routing.tier,
+                model: self.model.id.clone(),
+                reason: format!(
+                    "escalation_skipped: {reason}; {} tier has no usable model for provider {}",
+                    next.as_str(),
+                    self.model.provider
+                ),
+                score: routing.score,
+            });
+            return Ok(());
+        };
+        let output = max_output.min(model.max_output_tokens);
+        let estimate = (input_bytes as f64 * model.input_reservation_price()
+            + f64::from(output) * model.output_usd_per_million_tokens)
+            / 1_000_000.0;
+        if !estimate.is_finite() || self.authorized_cost + estimate > self.task_cap {
+            return Err(format!(
+                "escalation to the {} tier ({reason}) is unaffordable: next turn needs up to \
+                 ${estimate:.4}, ${:.4} of the task cap remains",
+                next.as_str(),
+                (self.task_cap - self.authorized_cost).max(0.0)
+            ));
+        }
+        routing.tier = next;
+        self.route_events.push(RoutingDecision {
+            role: "coder".into(),
+            tier: next,
+            model: model.id.clone(),
+            reason: format!("escalated: {reason}"),
+            score: routing.score,
+        });
+        self.model = model;
+        Ok(())
+    }
+
     /// Enable crash-safe transcript/prefix and conservative usage restoration for this
     /// attempt. Identity is derived by Rust, never supplied by the worker.
     pub fn with_transcript_store(mut self, store: harness_store::Store) -> Self {
@@ -492,12 +649,26 @@ impl LiveBroker {
             .or(req.system.clone())
             .unwrap_or_default();
         let tools = self.tools.clone().or(req.tools.clone()).unwrap_or_default();
+        // The worker always names its assigned model; Rust may answer with an escalated
+        // one (HANDOVER_V3 §4.4) without the worker choosing or raising its tier.
+        if req.model_id != self.assigned.model_id && req.model_id != self.model.model_id {
+            return (denied("model grant exceeds policy"), None);
+        }
+        if req.max_output_tokens == 0 || req.max_output_tokens > self.assigned.max_output_tokens {
+            return (denied("model grant exceeds policy"), None);
+        }
+        let estimate_bytes =
+            serde_json::to_vec(&(&system, &tools, &candidate)).map_or(usize::MAX, |v| v.len());
+        if let Err(reason) = self.escalate_if_signalled(estimate_bytes, req.max_output_tokens) {
+            return (denied(&format!("blocked: {reason}")), None);
+        }
+        let max_output = req.max_output_tokens.min(self.model.max_output_tokens);
         let provider_request = ProviderTurnRequest {
-            model_id: req.model_id.clone(),
+            model_id: self.model.model_id.clone(),
             system: system.clone(),
             tools: tools.clone(),
             messages: candidate.clone(),
-            max_output_tokens: req.max_output_tokens,
+            max_output_tokens: max_output,
             timeout_seconds: req.timeout_seconds,
         };
         let Ok(arguments) = serde_json::to_value(&provider_request) else {
@@ -511,12 +682,9 @@ impl LiveBroker {
             );
         }
         if self.calls >= self.max_calls
-            || req.model_id != self.model.model_id
             || !(1..=3).contains(&req.retry_attempt)
-            || req.max_output_tokens == 0
-            || req.max_output_tokens > self.model.max_output_tokens
-            || u64::from(req.max_output_tokens) > self.remaining_output
-            || (input_bytes / BYTES_PER_TOKEN_ESTIMATE) as u64 + u64::from(req.max_output_tokens)
+            || u64::from(max_output) > self.remaining_output
+            || (input_bytes / BYTES_PER_TOKEN_ESTIMATE) as u64 + u64::from(max_output)
                 > u64::from(self.model.context_window)
         {
             return (denied("model grant exceeds policy"), None);
@@ -529,7 +697,7 @@ impl LiveBroker {
         }
         // Worst case: every byte is a token at the highest input rate.
         let reserved = (input_bytes as f64 * self.model.input_reservation_price()
-            + f64::from(req.max_output_tokens) * self.model.output_usd_per_million_tokens)
+            + f64::from(max_output) * self.model.output_usd_per_million_tokens)
             / 1_000_000.0;
         if !reserved.is_finite() || self.authorized_cost + reserved > self.task_cap {
             return (denied("task spend cap exhausted"), None);
@@ -547,7 +715,7 @@ impl LiveBroker {
                     .await
                     .is_err()
                 || store
-                    .reserve_agent_call(&id, reserved, req.max_output_tokens)
+                    .reserve_agent_call(&id, reserved, max_output)
                     .await
                     .is_err()
             {
@@ -564,9 +732,7 @@ impl LiveBroker {
         }
         self.authorized_cost += reserved;
         self.calls += 1;
-        self.remaining_output = self
-            .remaining_output
-            .saturating_sub(u64::from(req.max_output_tokens));
+        self.remaining_output = self.remaining_output.saturating_sub(u64::from(max_output));
 
         let call = ToolRequest {
             tool: "model.turn".into(),
@@ -597,7 +763,7 @@ impl LiveBroker {
         };
         if !response.ok {
             if self
-                .release_failed_output(reserved, req.max_output_tokens)
+                .release_failed_output(reserved, max_output)
                 .await
                 .is_err()
             {
@@ -625,7 +791,7 @@ impl LiveBroker {
             || result.model_id != self.model.model_id
             // Providers add a small tool-use preamble on top of our serialized bytes.
             || input.is_some_and(|n| n > input_bytes as u64 + 8192)
-            || output.is_some_and(|n| n > u64::from(req.max_output_tokens))
+            || output.is_some_and(|n| n > u64::from(max_output))
             || cached
                 .unwrap_or(0)
                 .checked_add(created.unwrap_or(0))
@@ -639,8 +805,13 @@ impl LiveBroker {
                 Some(unknown),
             );
         }
+        if let Some(routing) = &mut self.routing {
+            routing.signals.observe_truncation(
+                result.stop_reason == harness_core::agent::StopReason::MaxTokens,
+            );
+        }
         if let Some(output) = output {
-            self.remaining_output += u64::from(req.max_output_tokens).saturating_sub(output);
+            self.remaining_output += u64::from(max_output).saturating_sub(output);
         }
         let cost = input.zip(output).and_then(|(input, output)| {
             self.model
@@ -657,7 +828,7 @@ impl LiveBroker {
                 .await
                 .is_err()
                 || store
-                    .settle_agent_call(&id, reserved, cost, req.max_output_tokens, output)
+                    .settle_agent_call(&id, reserved, cost, max_output, output)
                     .await
                     .is_err()
             {

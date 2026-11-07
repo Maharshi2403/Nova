@@ -358,6 +358,15 @@ async fn live_coder_completes_dependent_python_tasks_despite_check_artifacts() {
             .unwrap();
         assert!(commit.integration_commit_sha.is_some());
         assert!(commit.diff_paths.iter().all(|p| !p.contains("__pycache__")));
+        // CC-12: every live task records an explainable routing decision.
+        let routed = f
+            .store
+            .task_events(&f.run, &TaskId::new(id).unwrap(), "model.routed")
+            .await
+            .unwrap();
+        assert_eq!(routed.len(), 1, "{routed:?}");
+        assert_eq!(routed[0]["role"], "coder");
+        assert!(routed[0]["reason"].as_str().unwrap().contains("measured"));
     }
     assert!(
         !f.repo.join("greeting.py").exists(),

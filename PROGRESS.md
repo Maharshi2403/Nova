@@ -1408,3 +1408,33 @@ unknown id, exit code, 4-shell cap) and shells_killed_on_agent_exit (shell and i
 grandchild both die); test_agent_loop.py mapping and grant-gated offering.
 Gate: fmt, clippy, 374 Rust tests, ruff, mypy, 209 Python tests, scripted evals
 pass_rate 1.0 (mean turns 4.05, unchanged).
+
+## CC-12 — tiered routing, measured complexity and escalation
+
+`harness_core::routing_tiers`: `ModelTier` (fast/main/strong/plan), `RoutingPolicy`
+accepts `fast`/`main`/`strong` as aliases of `low_model`/`medium_model`/`high_model`
+(legacy config unchanged), role defaults (explore/compaction/classifier/title → fast,
+debugger after 2 fix rounds → strong), a deterministic heuristic score (goal length,
+candidate files, LOC, directory spread, keywords, test presence) that can only raise
+planner ratings, and `EscalationSignals` (2 failed acceptance checks, 3 consecutive
+tool errors, 2 truncated turns, compaction). Coder tiers reproduce the legacy
+`route()` exactly when no evidence raises them.
+`harness_runtime::routing::measure` scores a task's candidate scope in its worktree.
+The engine routes every live task through `LiveConfig::route_task`, observes broker
+outcomes itself (worker claims never count) and records each `model.routed`
+`{role, tier, model, reason, score}` as a task event. Before a turn, `LiveBroker`
+switches to the next tier in the same transcript when a signal is pending; the
+worker keeps naming its assigned model. An unaffordable escalation denies the turn
+with `blocked: escalation ... unaffordable` before dispatch.
+Limits: the fast-tier classifier call for ambiguous scores is not wired yet (the
+`ambiguous` flag is computed and recorded only); escalation only switches within the
+current provider's credentials; the escalated tier is not persisted across a broker
+restart (signals are serializable for a later ticket).
+Tests: routing_tiers unit tests (legacy_low_medium_high_maps_to_tiers,
+heuristic_scores_large_crosscutting_goal_high, classifier_called_only_when_ambiguous,
+plan_cannot_lower_complexity, explore_subagent_uses_fast_tier,
+escalates_after_two_failed_fix_rounds, coder_tiers_match_legacy_route), live_turn.rs
+(routing_event_emitted_with_reason, escalation_respects_budget), live_e2e asserts a
+recorded `model.routed` per task. Gate on macOS arm64: fmt, clippy -D warnings, 377
+Rust tests, ruff, mypy, 209 Python tests, scripted evals pass_rate 1.0 (mean turns
+4.05, unchanged). No paid calls or new dependencies.

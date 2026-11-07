@@ -519,6 +519,27 @@ impl ToolBroker for Broker {
                     error: Some("could not persist observed provider usage".into()),
                 };
             }
+            for decision in live.take_route_events() {
+                let payload = serde_json::to_value(&decision).unwrap_or_default();
+                if self
+                    .store
+                    .record_task_event(
+                        &self.task.run_id,
+                        self.task.id(),
+                        self.task.attempt,
+                        "model.routed",
+                        &payload,
+                    )
+                    .await
+                    .is_err()
+                {
+                    return ToolResponse {
+                        ok: false,
+                        result: None,
+                        error: Some("routing audit failed".into()),
+                    };
+                }
+            }
             if self.store.finish_provider_call(&call_id).await.is_err() {
                 return ToolResponse {
                     ok: false,
@@ -544,22 +565,44 @@ impl ToolBroker for Broker {
             Err(response) => return response,
         };
         let request = &normalized;
+        let argv = (request.tool == "cmd.run")
+            .then(|| {
+                request
+                    .arguments
+                    .get("argv")
+                    .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok())
+            })
+            .flatten();
+        let acceptance = argv.as_ref().is_some_and(|argv| {
+            self.task.spec.acceptance.iter().any(|a| {
+                matches!(a, harness_core::domain::Acceptance::Test { command } if command == argv)
+            })
+        });
         if let Err(reason) = self.permission(request).await {
+            if let Some(live) = &mut self.live {
+                live.observe_tool(true, false);
+            }
             return ToolResponse {
                 ok: false,
                 result: None,
                 error: Some(reason),
             };
         }
-        if request.tool == "cmd.run"
-            && let Some(argv) = request
-                .arguments
-                .get("argv")
-                .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok())
-        {
+        if let Some(argv) = argv {
             self.inner.approve(argv);
         }
-        self.inner.handle(request).await
+        let response = self.inner.handle(request).await;
+        if let Some(live) = &mut self.live {
+            // Rust observes outcomes itself; worker claims never drive escalation.
+            let failed = !response.ok
+                || response
+                    .result
+                    .as_ref()
+                    .and_then(|r| r.get("exit_code"))
+                    .is_some_and(|code| code.as_i64() != Some(0));
+            live.observe_tool(failed, acceptance);
+        }
+        response
     }
     async fn record_usage(&mut self, id: uuid::Uuid, usage: &Usage) -> Result<(), String> {
         if self.live.is_some() {
@@ -633,19 +676,27 @@ impl Execution {
             .live
             .as_ref()
             .map(|(config, connections)| {
-                config.select(&task).and_then(|model| {
-                    let connection = connections
-                        .get(&model.provider)
-                        .ok_or("selected provider is not configured")?;
-                    Ok(crate::live::LiveBroker::new(
-                        model,
-                        &task,
-                        self.python.clone(),
-                        connection.key.clone(),
-                    )
-                    .with_profile(connection.profile.clone())
-                    .with_transcript_store(self.store.clone()))
-                })
+                let measured = crate::routing::measure(&task, &worktree.path);
+                config
+                    .route_task(&task, Some(&measured))
+                    .and_then(|(model, decision)| {
+                        let connection = connections
+                            .get(&model.provider)
+                            .ok_or("selected provider is not configured")?;
+                        Ok(crate::live::LiveBroker::new(
+                            model,
+                            &task,
+                            self.python.clone(),
+                            connection.key.clone(),
+                        )
+                        .with_profile(connection.profile.clone())
+                        .with_routing(
+                            config.policy(&task).clone(),
+                            config.registry.clone(),
+                            &decision,
+                        )
+                        .with_transcript_store(self.store.clone()))
+                    })
             })
             .transpose()?;
         let model = live.as_ref().map_or(

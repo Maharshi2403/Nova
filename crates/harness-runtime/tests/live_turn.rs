@@ -362,3 +362,75 @@ async fn assembled_request_respects_grant() {
         .unwrap();
     assert_eq!(store.load_agent(&id).await.unwrap().messages.len(), 2);
 }
+
+/// CC-12: a broker routed at the main tier, with a pricier strong tier on the same provider.
+fn routed(port: u16, cap: f64, strong_input_price: f64) -> LiveBroker {
+    use harness_core::{
+        registry::ModelRegistry,
+        routing::RoutingPolicy,
+        routing_tiers::{ModelTier, RoutingDecision},
+    };
+    let live = broker(port, cap);
+    let main = live.model.clone();
+    let mut strong = main.clone();
+    strong.id = "fake/strong".into();
+    strong.model_id = "strong".into();
+    strong.input_usd_per_million_tokens = strong_input_price;
+    let registry: ModelRegistry =
+        serde_json::from_value(json!({"models":[main.clone(), strong]})).unwrap();
+    let policy = RoutingPolicy {
+        low_model: main.id.clone(),
+        medium_model: main.id.clone(),
+        high_model: "fake/strong".into(),
+    };
+    let decision = RoutingDecision {
+        role: "coder".into(),
+        tier: ModelTier::Main,
+        model: main.id.clone(),
+        reason: "Medium/Low -> main: planner Medium/Low".into(),
+        score: 3,
+    };
+    live.with_routing(policy, registry, &decision)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn routing_event_emitted_with_reason() {
+    let (port, seen) = fake(text_reply()).await;
+    let mut live = routed(port, 1.0, 3.0);
+    let events = live.take_route_events();
+    assert_eq!(events.len(), 1, "initial choice is explainable");
+    assert_eq!(events[0].tier.as_str(), "main");
+    assert!(live.turn(&turn(first(0, "hi"))).await.0.ok);
+    assert!(live.take_route_events().is_empty(), "no signal, no switch");
+    for _ in 0..3 {
+        live.observe_tool(true, false);
+    }
+    // The worker keeps naming its assigned model; Rust answers with the stronger one.
+    let (r, usage) = live.turn(&turn(next(2, "again"))).await;
+    assert!(r.ok, "{r:?}");
+    assert_eq!(usage.unwrap().model_id, "strong");
+    assert_eq!(seen.lock().unwrap()[1]["model"], "strong");
+    let events = live.take_route_events();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].tier.as_str(), "strong");
+    assert_eq!(events[0].model, "fake/strong");
+    assert_eq!(events[0].reason, "escalated: repeated_tool_errors");
+    assert_eq!(live.transcript().len(), 4, "transcript survives the switch");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn escalation_respects_budget() {
+    let (port, seen) = fake(text_reply()).await;
+    let mut live = routed(port, 0.05, 1_000_000.0);
+    assert!(live.turn(&turn(first(0, "hi"))).await.0.ok);
+    live.observe_tool(true, true);
+    live.observe_tool(true, true);
+    let (r, _) = live.turn(&turn(next(2, "again"))).await;
+    let reason = error(&r);
+    assert!(
+        reason.starts_with("blocked: escalation to the strong tier"),
+        "{reason}"
+    );
+    assert!(reason.contains("two_failed_fix_rounds"), "{reason}");
+    assert_eq!(seen.lock().unwrap().len(), 1, "no dispatch past the budget");
+}

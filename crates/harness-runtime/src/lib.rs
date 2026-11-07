@@ -17,6 +17,7 @@ pub mod priority;
 pub mod provider_config;
 pub mod readiness;
 pub mod recovery;
+pub mod routing;
 pub mod sandbox;
 pub mod scheduler;
 pub mod supervisor;

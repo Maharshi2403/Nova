@@ -6,8 +6,11 @@ use crate::registry::{ModelDefinition, ModelRegistry, RegistryError};
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RoutingPolicy {
+    #[serde(alias = "fast")]
     pub low_model: String,
+    #[serde(alias = "main")]
     pub medium_model: String,
+    #[serde(alias = "strong")]
     pub high_model: String,
 }
 
