@@ -24,6 +24,7 @@ harness-daemon = { path = "../daemon" }
 tokio = { version = "1", features = ["rt-multi-thread", "signal"] }
 harness-runtime = { path = "../../crates/harness-runtime" }
 rpassword = "=7.5.4"
+libc = "0.2"
 harness-core = { path = "../../crates/harness-core" }
 uuid = { version = "1", features = ["v4"] }
 

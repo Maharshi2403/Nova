@@ -5,9 +5,14 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand};
 mod chat;
 mod desktop;
+// Wave 1 of the Claude Code-style input layer; wired into `nova chat` next.
+#[allow(dead_code)]
+mod editor;
 mod providers;
 mod settings;
 mod startup;
+#[allow(dead_code)]
+mod term;
 mod ui;
 
 /// Nova — your local coding agent. Run `nova` in a repository to start chatting.
