@@ -422,7 +422,7 @@ pub fn chat(
         ),
         (None, false) => None,
     };
-    let mut session = ChatSession::open(options, resume.as_deref())?;
+    let mut session = ChatSession::open(options, resume.as_deref()).map_err(setup_hint)?;
     let style = Style {
         color: std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none(),
     };
@@ -526,10 +526,31 @@ pub fn chat(
             Err(e) => println!("{}", ui.style.paint("31", &format!("Error: {e}"))),
         }
     }
+    if session.transcript_len() == 0 {
+        return Ok(String::new());
+    }
     Ok(format!(
-        "Session {} saved. Resume with `nova chat --resume {}`.",
+        "Session {} saved. Resume with `nova chat --resume {}` or `nova chat -c`.",
         session.id, session.id
     ))
+}
+
+/// Turn first-run configuration errors into the command that fixes them.
+fn setup_hint(error: String) -> String {
+    let lower = error.to_ascii_lowercase();
+    if lower.contains("not connected")
+        || lower.contains("no model")
+        || lower.contains("unknown model")
+        || lower.contains("not found in registry")
+        || lower.contains("credential")
+    {
+        format!(
+            "{error}\n\nConnect a model provider first, for example:\n  nova providers add anthropic\n  \
+             nova providers add openai\nthen run `nova` again."
+        )
+    } else {
+        error
+    }
 }
 
 fn mode_name(mode: PermissionMode) -> String {

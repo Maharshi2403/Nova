@@ -1867,3 +1867,15 @@ rules, plan mode), tests/chat.rs (per-site approval flow with recorded Ego Lite
 scripts, untrusted wrapping, headless needs a domain rule, tool hidden when not
 installed). Gate: fmt, clippy -D warnings, 436 Rust tests, 224 Python tests, scripted
 evals pass_rate 1.0.
+
+## Bare `nova` opens chat
+
+Typing `nova` used to start the background service and exit, so no interactive
+screen appeared. On a terminal (stdin and stdout are TTYs), bare `nova` now opens
+`nova chat` in the current repository. Pipes and scripts keep the old behaviour, and
+`nova start` is unchanged; the desktop app and release scripts always pass explicit
+commands. Missing-provider errors now say to run `nova providers add <provider>`. An
+empty session no longer prints a "saved" line.
+The user's `~/.local/bin/nova` (first on PATH) was a stale pre-chat build. It was
+replaced with the current release build; the previous binary was kept beside it as
+`nova.previous-<timestamp>`.

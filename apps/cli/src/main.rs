@@ -10,7 +10,7 @@ mod settings;
 mod startup;
 mod ui;
 
-/// Nova — your local coding-agent harness. Run `nova` to get started.
+/// Nova — your local coding agent. Run `nova` in a repository to start chatting.
 #[derive(Parser, Debug)]
 #[command(name = "nova", version, about)]
 struct Cli {
@@ -247,7 +247,15 @@ struct Client {
 }
 
 fn main() {
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
+    // Bare `nova` in a terminal opens chat, as other coding CLIs do. Scripts and pipes
+    // keep the previous behaviour (start the background service).
+    if cli.command.is_none() && cli.print.is_none() && interactive_terminal() {
+        cli.command = Some(Command::Chat {
+            resume: None,
+            continue_last: false,
+        });
+    }
     if cli.print.is_some() || matches!(cli.command, Some(Command::Chat { .. })) {
         let result = cli
             .daemon_dir
@@ -579,6 +587,11 @@ impl Client {
         }
         Ok(body.to_owned())
     }
+}
+
+fn interactive_terminal() -> bool {
+    use std::io::IsTerminal;
+    std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
 }
 
 fn default_data_dir() -> Result<PathBuf, CliError> {
