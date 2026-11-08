@@ -1,6 +1,7 @@
 //! Bounded scheduling, supervised workers, tool permissions, verification and Git integration.
 
 pub mod broker;
+pub mod browser;
 pub mod budget;
 pub mod committer;
 pub mod compaction;

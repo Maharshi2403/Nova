@@ -75,6 +75,8 @@ pub struct ChatOptions {
     pub model: Option<String>,
     pub interactive: bool,
     pub max_turns: u32,
+    /// `ego-browser` (Ego Lite) for the Browser tool; `None` leaves it out.
+    pub browser: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -99,6 +101,9 @@ pub struct ChatSession {
     interrupted: bool,
     project_memory: String,
     tools: Vec<String>,
+    browser: Option<crate::browser::EgoBrowser>,
+    /// Domain the user approved once for the current page (cleared on navigation away).
+    browser_page_ok: Option<String>,
 }
 
 fn chat_tools() -> Vec<String> {
@@ -262,10 +267,20 @@ impl ChatSession {
             &options.root,
             std::env::var_os("HOME").map(PathBuf::from).as_deref(),
         ));
+        let id = saved
+            .map(|s| s.id)
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let mut tools = tools;
+        let browser = options.browser.map(|program| {
+            tools.push("browser.run".into());
+            crate::browser::EgoBrowser::new(
+                program,
+                format!("nova chat {}", &id[..8.min(id.len())]),
+                options.data_dir.join("screenshots").join(&id),
+            )
+        });
         Ok(Self {
-            id: saved
-                .map(|s| s.id)
-                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+            id,
             root: options.root,
             data_dir: options.data_dir,
             python,
@@ -279,6 +294,8 @@ impl ChatSession {
             interrupted: false,
             project_memory,
             tools,
+            browser,
+            browser_page_ok: None,
         })
     }
 
@@ -522,7 +539,16 @@ impl ChatBroker<'_> {
             PermissionDecision::Allow => Ok(()),
             PermissionDecision::Deny { reason } => Err(format!("permission_denied: {reason}")),
             PermissionDecision::Ask => {
-                let key = if tool == "Bash" {
+                let domain = input
+                    .get("domain")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                if tool == "Browser" && domain.is_some() && domain == self.session.browser_page_ok {
+                    return Ok(());
+                }
+                let key = if tool == "Browser" {
+                    format!("Browser({})", domain.clone().unwrap_or_default())
+                } else if tool == "Bash" {
                     // "always" for a command covers the same program and subcommand.
                     let words: Vec<&str> = argv.iter().take(2).map(String::as_str).collect();
                     format!("Bash({})", words.join(" "))
@@ -538,7 +564,16 @@ impl ChatBroker<'_> {
                          ask for; rerun with --permission-mode acceptEdits or add an allow rule"
                     ));
                 }
-                let question = if tool == "Bash" {
+                let question = if tool == "Browser" {
+                    match input.get("url").and_then(Value::as_str) {
+                        Some(url) => format!("Let the browser (Ego Lite) open {url}?"),
+                        None => format!(
+                            "Let the browser {} on {}?",
+                            input.get("action").and_then(Value::as_str).unwrap_or("act"),
+                            domain.as_deref().unwrap_or("the current page")
+                        ),
+                    }
+                } else if tool == "Bash" {
                     let shown = if argv.len() == 3 && argv[0] == "sh" && argv[1] == "-c" {
                         argv[2].clone()
                     } else {
@@ -556,7 +591,12 @@ impl ChatBroker<'_> {
                     )
                 };
                 match self.ui.ask(&question) {
-                    Approval::Yes => Ok(()),
+                    Approval::Yes => {
+                        if tool == "Browser" {
+                            self.session.browser_page_ok = domain;
+                        }
+                        Ok(())
+                    }
                     Approval::Always => {
                         self.session.always.push(key);
                         Ok(())
@@ -567,6 +607,74 @@ impl ChatBroker<'_> {
                             .into(),
                     ),
                 }
+            }
+        }
+    }
+}
+
+impl ChatBroker<'_> {
+    /// Browser tool (Ego Lite): validate, check the domain permission, run.
+    async fn browser(&mut self, request: &ToolRequest) -> ToolResponse {
+        use crate::browser::Action;
+        let action = match Action::parse(&request.arguments) {
+            Ok(action) => action,
+            Err(e) => {
+                self.ui.tool_result(false, &e);
+                return deny(format!("invalid_arguments: {e}"));
+            }
+        };
+        let Some(browser) = self.session.browser.as_ref() else {
+            return deny("unavailable: Ego Lite (ego-browser) is not installed");
+        };
+        let domain = browser.domain_for(&action);
+        // Looking at tabs or closing the space reaches no site; everything else does.
+        if !matches!(action, Action::Tabs | Action::Close) || domain.is_some() {
+            let mut input = json!({"action": action.name(), "domain": domain});
+            if let Action::Open { url } = &action {
+                input["url"] = url.clone().into();
+            }
+            if domain.is_none() {
+                let reason = "no page is open yet; use action open with a url first";
+                self.ui.tool_result(false, reason);
+                return deny(format!("invalid_arguments: {reason}"));
+            }
+            if let Err(reason) = self.permit("Browser", &input) {
+                self.ui.tool_result(false, &first_line(Some(&reason)));
+                return deny(reason);
+            }
+        }
+        let shown = match &action {
+            Action::Open { url } => url.clone(),
+            other => other.name().to_owned(),
+        };
+        self.ui.tool_started("Browser", &shown);
+        let browser = self.session.browser.as_mut().expect("checked above");
+        let result = browser.run(&action).await;
+        // A once-approval covers only the site it was given for.
+        let now = browser
+            .current_url
+            .as_deref()
+            .and_then(crate::browser::domain_of);
+        if self.session.browser_page_ok.is_some() && now != self.session.browser_page_ok {
+            self.session.browser_page_ok = None;
+        }
+        match result {
+            Ok(text) => {
+                let headline = text
+                    .lines()
+                    .find(|l| l.starts_with("URL: ") || l.starts_with("Screenshot saved"))
+                    .unwrap_or("ok")
+                    .to_owned();
+                self.ui.tool_result(true, &headline);
+                ToolResponse {
+                    ok: true,
+                    result: Some(json!({"output": text})),
+                    error: None,
+                }
+            }
+            Err(e) => {
+                self.ui.tool_result(false, &first_line(Some(&e)));
+                deny(format!("browser_failed: {e}"))
             }
         }
     }
@@ -617,6 +725,7 @@ impl ToolBroker for ChatBroker<'_> {
                 }
                 response
             }
+            "browser.run" => self.browser(request).await,
             "todo.write" => match crate::todos::validate(&request.arguments) {
                 Ok(todos) => {
                     self.ui.todos(&todos);

@@ -54,6 +54,8 @@ fn options(data_dir: &Path, args: &SessionArgs, interactive: bool) -> Result<Cha
         model: args.model.clone(),
         interactive,
         max_turns: args.max_turns.unwrap_or(DEFAULT_MAX_TURNS),
+        // The Browser tool appears only when Ego Lite's `ego-browser` is installed.
+        browser: harness_runtime::browser::find(),
     })
 }
 

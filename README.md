@@ -54,6 +54,16 @@ works, a status line shows what it is doing: the in-progress todo (with `2/5 tas
 or the running tool, plus elapsed time. Todo lists render as a ☐/◼/☒ checklist, and each
 tool call is printed as it runs with its result below it.
 
+**Browser.** If [Ego Lite](https://github.com/citrolabs/ego-lite) is installed (its
+`ego-browser` command on `PATH`, or `NOVA_EGO_BROWSER=/path/to/ego-browser`), chat
+gets a Browser tool. The agent can open pages, read them as text snapshots, click,
+type, scroll and take screenshots, in an isolated Ego Lite task space per session.
+Nova sends Ego Lite only fixed, escaped actions, never model-written JavaScript.
+Opening a new site always asks first: `y` allows that site for the current page,
+and `a` allows the domain for the session. No permission mode auto-allows the
+browser, because it can carry your logins. Headless runs need a rule such as
+`{"permissions":{"allow":["Browser(domain:docs.rs)"]}}`. Plan mode disables it.
+
 In a session: `/help`, `/clear`, `/compact`, `/cost`, `/model`, `/mode [MODE]`,
 `/todos`, `/exit`. Ctrl-C interrupts the running turn, and Ctrl-D exits.
 `--model <registry id>` picks a model; the default is the main tier.

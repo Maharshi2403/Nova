@@ -1827,3 +1827,43 @@ deltas) and short_secrets_do_not_mask_ordinary_text; CLI unit tests for checklis
 rendering, task status labels, call/result pairing and no duplicate streamed text.
 Gate: fmt, clippy -D warnings, 430 Rust tests, ruff, mypy, 224 Python tests, scripted
 evals pass_rate 1.0.
+
+## Chat Browser tool backed by Ego Lite
+
+The user asked that chat use Ego Lite (citrolabs' agent browser) when it needs a
+browser. Interface sources: https://github.com/citrolabs/ego-lite,
+https://github.com/citrolabs/ego-lite/wiki, https://lite.ego.app/document/en/docs/ego-browser.
+Ego Lite runs a JavaScript script on stdin (`ego-browser nodejs`) with helpers such as
+useOrCreateTaskSpace, openOrReuseTab, snapshotText, click, fillInput, pressKey,
+captureScreenshot and cliLog.
+
+`harness_runtime::browser`:
+- Structured actions (open/snapshot/click/type/press/scroll/back/tabs/screenshot/
+  close). The model never supplies JavaScript: Rust generates the script with
+  JSON-escaped values.
+- Only http(s) URLs without embedded credentials. Refs are `@N` or CSS selectors.
+- One Task Space per chat session ("nova chat <id8>"), with a minimal environment
+  passthrough (no API keys), a 90 s timeout and 30k chars of output.
+- Output is redacted and wrapped in `<browser-page>` with an untrusted-data notice.
+  The current URL is tracked from the reported `URL:` line.
+
+Permissions:
+- New tool `Browser` with `domain:` rules (host and subdomains; `WebFetch` uses them
+  too).
+- Browser, WebFetch and WebSearch are never auto-allowed by any mode, including
+  trusted; they need an allow rule or user approval. Plan mode denies them.
+
+Chat:
+- The tool is offered only when `ego-browser` is found (`NOVA_EGO_BROWSER`, PATH,
+  common dirs).
+- "yes" approves the current site until the page leaves it; "always" approves the
+  domain for the session. Headless runs refuse without a rule.
+- Task agents and subagents are not granted the browser.
+
+Ego Lite is not installed on this machine, so the integration was tested against a
+script that stands in for `ego-browser nodejs`, not the real app.
+Tests: tests/browser.rs (URL policy, script injection, never auto-allowed, domain
+rules, plan mode), tests/chat.rs (per-site approval flow with recorded Ego Lite
+scripts, untrusted wrapping, headless needs a domain rule, tool hidden when not
+installed). Gate: fmt, clippy -D warnings, 436 Rust tests, 224 Python tests, scripted
+evals pass_rate 1.0.

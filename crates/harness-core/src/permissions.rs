@@ -56,6 +56,7 @@ enum Matcher {
     Path(GlobMatcher),
     Command { argv: Vec<String>, prefix: bool },
     Exact(String),
+    Domain(String),
 }
 
 impl Rule {
@@ -88,6 +89,7 @@ impl Rule {
                 | "ExitPlanMode"
                 | "WebFetch"
                 | "WebSearch"
+                | "Browser"
         ) {
             return Err("unknown permission tool".into());
         }
@@ -107,6 +109,17 @@ impl Rule {
                         .map_err(|_| "invalid permission glob")?
                         .compile_matcher(),
                 )
+            }
+            Some(spec) if matches!(tool, "Browser" | "WebFetch") && spec.starts_with("domain:") => {
+                let host = spec["domain:".len()..].trim().to_ascii_lowercase();
+                if host.is_empty()
+                    || !host
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+                {
+                    return Err("invalid domain rule".into());
+                }
+                Matcher::Domain(host)
             }
             Some(spec) if tool == "Bash" => {
                 let prefix = spec.ends_with(":*");
@@ -155,6 +168,12 @@ impl Rule {
                 }
             }
             Matcher::Exact(spec) => input.get("specifier").and_then(Value::as_str) == Some(spec),
+            // `domain:example.com` covers the host and its subdomains.
+            Matcher::Domain(host) => input
+                .get("domain")
+                .and_then(Value::as_str)
+                .map(str::to_ascii_lowercase)
+                .is_some_and(|d| d == *host || d.ends_with(&format!(".{host}"))),
         }
     }
 }
@@ -216,6 +235,7 @@ impl PermissionEngine {
                 | "ExitPlanMode"
                 | "WebFetch"
                 | "WebSearch"
+                | "Browser"
         ) {
             return Deny {
                 reason: "unknown permission tool",
@@ -260,6 +280,11 @@ impl PermissionEngine {
             {
                 return Ask;
             }
+        }
+        // Network tools reach the outside world (the browser also carries the user's
+        // logins): no mode auto-allows them; an allow rule or the user must.
+        if matches!(tool, "Browser" | "WebFetch" | "WebSearch") {
+            return Ask;
         }
         if self.mode == PermissionMode::Trusted
             || (self.mode == PermissionMode::AcceptEdits
