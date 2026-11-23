@@ -8,6 +8,25 @@ The plan below was approved by the user on 2026-11-23.
 
 **Commit rule (user):** never add `Co-Authored-By` or any AI attribution to commits or PRs.
 
+## Status (2026-11-23)
+
+Every ticket below was implemented on `agent/cc-10`, one commit each (career J-01..J-06
+in one commit). Each ticket's "Done" note gives the differences from this plan.
+
+| Ticket | State | Notes |
+| --- | --- | --- |
+| T-00, F-01..F-09, F-04a/b | done | F-07 router is keyword-based, not a model call |
+| R-01, R-02 | done | lead writes the report; readable Sources section |
+| E-01 | done | |
+| J-01..J-06 | done | one commit |
+| S-01 | done, partly | plan-scope check not built (PresentPlan has no file list) |
+| S-02 | not built | needs a live eval baseline first, by its own rule |
+
+Never tested live: any provider call, Brave Search, Anthropic native search, live answer
+evals. Next: (1) the user runs `! nova search set brave` and a real research question;
+(2) a live answer-eval baseline (`intelligence/evals/answers.py --mode live`); (3) more eval
+cases (11 now, target 15 per team); (4) S-02 and the PresentPlan file list.
+
 ---
 
 ## 0. Goal
