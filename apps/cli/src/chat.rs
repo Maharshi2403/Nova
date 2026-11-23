@@ -552,6 +552,7 @@ const HELP: &str = "Commands:
   /cost              spend so far in this session
   /model [ID]        show or switch the model
   /team [NAME]       list teams or switch the team
+  /export [FILE]     save the last answer as Markdown
   /resume            pick a saved session of this repository
   /init              write a NOVA.md describing this repository
   /permissions       show the rules in force
@@ -700,6 +701,7 @@ pub fn chat(
                 ("cost", "spend so far"),
                 ("model", "show or switch the model"),
                 ("team", "list teams or switch the team"),
+                ("export", "save the last answer as Markdown"),
                 ("mode", "show or set the permission mode"),
                 ("resume", "pick a saved session"),
                 ("init", "write a NOVA.md for this repository"),
@@ -722,6 +724,7 @@ pub fn chat(
     refresh_commands(&mut editor, &session);
     let stdin = std::io::stdin();
     let mut first = initial;
+    let mut last_answer = String::new();
     loop {
         let line = if let Some(text) = first.take() {
             text
@@ -818,6 +821,10 @@ pub fn chat(
                     let (usd, output) = session.cost();
                     println!("${usd:.4} · {output} output tokens");
                 }
+                "export" => match export_answer(data_dir, &last_answer, rest.trim()) {
+                    Ok(path) => println!("Saved the last answer to {}.", path.display()),
+                    Err(e) => println!("{e}"),
+                },
                 "team" if rest.trim().is_empty() => {
                     let home = std::env::var_os("HOME").map(PathBuf::from);
                     let (teams, _) = harness_runtime::teams::load(&root, home.as_deref());
@@ -959,7 +966,7 @@ pub fn chat(
                         .paint("33", "Interrupted. What should I do instead?")
                 );
             }
-            Ok(_) => {}
+            Ok(summary) => last_answer = summary.text,
             Err(e) => println!("{}", ui.style.paint("31", &format!("Error: {e}"))),
         }
     }
@@ -971,6 +978,50 @@ pub fn chat(
         "Session {} saved. Resume with `nova chat --resume {}` or `nova chat -c`.",
         session.id, session.id
     ))
+}
+
+/// `/export`: write the last answer to `file`, or to `exports/<date>-<slug>.md` in the
+/// data directory.
+fn export_answer(data_dir: &Path, answer: &str, file: &str) -> Result<PathBuf, String> {
+    if answer.trim().is_empty() {
+        return Err("There is no answer to export yet.".into());
+    }
+    let path = if file.is_empty() {
+        let date = time::OffsetDateTime::now_utc().date();
+        let slug: String = answer
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("answer")
+            .to_lowercase()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect::<String>()
+            .split('-')
+            .filter(|w| !w.is_empty())
+            .take(8)
+            .collect::<Vec<_>>()
+            .join("-");
+        data_dir.join("exports").join(format!(
+            "{}-{:02}-{:02}-{}.md",
+            date.year(),
+            u8::from(date.month()),
+            date.day(),
+            if slug.is_empty() {
+                "answer".to_owned()
+            } else {
+                slug
+            }
+        ))
+    } else {
+        PathBuf::from(file)
+    };
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    }
+    std::fs::write(&path, format!("{}\n", answer.trim_end()))
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    Ok(path)
 }
 
 /// Turn first-run configuration errors into the command that fixes them.
@@ -1132,6 +1183,22 @@ pub fn print(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn export_writes_the_last_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(export_answer(dir.path(), "  ", "").is_err());
+        let path = export_answer(dir.path(), "Tokio 2.0: what changed?\nBody", "").unwrap();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.ends_with("-tokio-2-0-what-changed.md"), "{name}");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "Tokio 2.0: what changed?\nBody\n"
+        );
+        let chosen = dir.path().join("out/notes.md");
+        export_answer(dir.path(), "x", chosen.to_str().unwrap()).unwrap();
+        assert_eq!(std::fs::read_to_string(chosen).unwrap(), "x\n");
+    }
 
     fn todos() -> Value {
         json!({"todos":[

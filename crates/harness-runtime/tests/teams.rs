@@ -108,3 +108,22 @@ fn the_router_needs_a_clear_keyword_winner() {
         "outside a repository"
     );
 }
+
+#[test]
+fn the_builtin_research_team_has_its_roles_and_checker() {
+    let dir = tempfile::tempdir().unwrap();
+    let research = teams::find("research", dir.path(), None).unwrap();
+    assert_eq!(research.checker, Checker::Citations);
+    let roles: Vec<&str> = research.roles.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(roles, ["searcher", "critic"]);
+    assert!(research.roles[0].tools.contains(&"WebSearch".to_owned()));
+    assert_eq!(
+        route(
+            "Research the latest vector databases and compare them",
+            &teams::load(dir.path(), None).0,
+            true
+        )
+        .team,
+        "research"
+    );
+}

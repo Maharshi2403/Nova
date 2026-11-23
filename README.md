@@ -54,8 +54,12 @@ works, a status line shows what it is doing: the in-progress todo (with `2/5 tas
 or the running tool, plus elapsed time. Todo lists render as a ☐/◼/☒ checklist, and each
 tool call is printed as it runs with its result below it.
 
-**Teams.** Each session runs as a team: `dev` (software development) is built in, and
-more arrive with later releases. The first message of a new interactive session picks
+**Teams.** Each session runs as a team. Built in: `dev` (software development) and
+`research` (answers from several web sources; it starts parallel searcher subagents for
+bigger questions and a critic for contested ones, and every citation must quote a page
+it fetched: Nova checks each quote against the page and sends the answer back when one
+does not match). Research needs WebFetch approvals and, for searching, `nova search set
+brave`. `/export` saves the last answer as Markdown. The first message of a new interactive session picks
 the team by keyword and says which it chose; `--team NAME` or `/team NAME` choose
 directly, and `/team` lists them. Headless runs use `--team` or `dev`. A team is a
 folder, `.nova/teams/<name>/` in a project or `~/.nova/teams/<name>/`, with a `team.md`

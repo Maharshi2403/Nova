@@ -59,7 +59,23 @@ type Builtin = (
     &'static str,
     &'static [(&'static str, &'static str)],
 );
-const BUILTIN: &[Builtin] = &[("dev", include_str!("../teams/dev/team.md"), &[])];
+const BUILTIN: &[Builtin] = &[
+    ("dev", include_str!("../teams/dev/team.md"), &[]),
+    (
+        "research",
+        include_str!("../teams/research/team.md"),
+        &[
+            (
+                "searcher.md",
+                include_str!("../teams/research/agents/searcher.md"),
+            ),
+            (
+                "critic.md",
+                include_str!("../teams/research/agents/critic.md"),
+            ),
+        ],
+    ),
+];
 
 /// Model-facing tools a team may grant its lead.
 const TEAM_TOOLS: [&str; 14] = [
