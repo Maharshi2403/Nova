@@ -33,6 +33,7 @@ pub mod teams;
 pub mod todos;
 pub mod vault;
 pub mod verifier;
+pub mod web;
 pub mod worker;
 pub mod worktree;
 

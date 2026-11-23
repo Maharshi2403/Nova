@@ -63,6 +63,14 @@ approvals are asked in your terminal, prefixed with its name (`[general#1] Run .
 and "always" answers apply to the whole session. Subagents in chat cannot start their
 own subagents.
 
+**Web pages.** The agent can read a page with WebFetch when it knows the URL. Nova
+fetches it (http/https only, no private or local addresses, at most 5 redirects, 2 MB),
+turns HTML into text, and marks it as untrusted web content. Each new site asks first:
+`y` allows that URL, `a` allows the domain for the session. No mode auto-allows it;
+headless runs need a rule such as `{"permissions":{"allow":["WebFetch(domain:docs.rs)"]}}`.
+Plan mode can read the web with a rule or approval. Fetched pages are kept with the
+session under `sessions/<id>/web/`.
+
 **Browser.** If [Ego Lite](https://github.com/citrolabs/ego-lite) is installed (its
 `ego-browser` command on `PATH`, or `NOVA_EGO_BROWSER=/path/to/ego-browser`), chat
 gets a Browser tool. The agent can open pages, read them as text snapshots, click,

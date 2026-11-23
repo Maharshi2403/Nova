@@ -1939,3 +1939,28 @@ Tests: 5 new in `crates/harness-runtime/tests/chat.rs` (explore on the fast tier
 spend counted, parallel children read-only with both reports returned, a labelled
 approval for a child write, headless child write denied, unknown type lists the
 available ones).
+
+## F-03: WebFetch brokered by Rust
+
+- `harness_runtime::web`: http(s) only, no credentials in URLs. Every hop (first URL
+  and each redirect, at most 5) asks the permission callback for its domain, then
+  resolves DNS and refuses any private, loopback, link-local, CGNAT, multicast or
+  documentation address (IPv4-mapped IPv6 included). The request is pinned to the
+  checked addresses. 30 s timeout, 2 MB body cap, 50k characters of text. HTML becomes
+  text (scripts, styles, nav, footer dropped; headings, list items, `[text](absolute
+  url)` links, entities decoded); PDFs are refused until F-05.
+- Chat grants `web.fetch` (model tool `WebFetch {url}`). Approval asks `Fetch <url>?`;
+  "always" stores `WebFetch(domain:<host>)` for the session (before this, an "always" on
+  any tool other than Bash or Browser was stored as "edits"; WebFetch now has its own
+  key). Pages render as `<web-page url=… fetched_at=…>` with the untrusted-data notice,
+  redacted, and are cached as JSON in `sessions/<id>/web/<sha256(url)>.json`.
+- Plan mode now permits WebFetch and WebSearch (they still need a rule or approval);
+  Browser stays denied in plan mode.
+- New dependencies: reqwest 0.13 (rustls without a bundled provider) and rustls 0.23
+  with ring (ADR-009).
+Tests: `crates/harness-runtime/tests/web.rs` (9: URL policy, public-address checks,
+HTML extraction, a permission asked for every redirect hop, a denied hop never
+requested, private addresses refused, redirect loop, size cap, PDF refusal, untrusted
+wrapping and redaction, plan-mode permission rules) and 3 chat tests (ask, wrap and
+cache; headless needs a domain rule; plan mode with a rule, private address refused
+without the test override).

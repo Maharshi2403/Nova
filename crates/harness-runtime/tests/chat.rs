@@ -150,6 +150,7 @@ fn options(f: &Fixture, interactive: bool, mode: Option<&str>) -> ChatOptions {
         disallowed_tools: Vec::new(),
         append_system: None,
         team: None,
+        allow_private_network: false,
     }
 }
 
@@ -907,4 +908,152 @@ async fn unknown_subagent_type_lists_the_available_ones() {
         result.contains("unknown subagent_type") && result.contains("explore"),
         "{result}"
     );
+}
+
+/// One HTML page on 127.0.0.1 for WebFetch tests.
+async fn page_server(body: &'static str) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let mut chunk = [0u8; 4096];
+                let _ = socket.read(&mut chunk).await;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\
+                     Connection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    port
+}
+
+fn web_options(f: &Fixture, interactive: bool, mode: Option<&str>) -> ChatOptions {
+    let mut opts = options(f, interactive, mode);
+    opts.allow_private_network = true;
+    opts
+}
+
+fn allow_local_web(f: &Fixture) {
+    std::fs::create_dir_all(f.repo.join(".nova")).unwrap();
+    std::fs::write(
+        f.repo.join(".nova/settings.json"),
+        json!({"permissions":{"allow":["WebFetch(domain:127.0.0.1)"]}}).to_string(),
+    )
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn web_fetch_asks_wraps_the_page_and_caches_it() {
+    let web = page_server("<html><title>Docs</title><p>Hello docs</p></html>").await;
+    let url = format!("http://127.0.0.1:{web}/guide");
+    let (port, seen) = fake(vec![
+        (call("WebFetch", json!({"url": url})), 0),
+        (say("The docs say hello."), 0),
+    ])
+    .await;
+    let f = fixture(port, "NOVA_CHAT_KEY_WEB_ASK").await;
+    let mut session = ChatSession::open(web_options(&f, true, None), None).unwrap();
+    let mut ui = Ui {
+        answers: vec![Approval::Yes],
+        ..Ui::default()
+    };
+    let reply = session
+        .send("read the guide", &mut ui, idle())
+        .await
+        .unwrap();
+    assert_eq!(reply.text, "The docs say hello.");
+    assert_eq!(ui.asked, [format!("Fetch {url}?")]);
+    let sent = seen.lock().unwrap()[1]["messages"].to_string();
+    assert!(
+        sent.contains("<web-page url=")
+            && sent.contains("Hello docs")
+            && sent.contains("untrusted"),
+        "{sent}"
+    );
+    let cached: Vec<_> = std::fs::read_dir(session.web_cache_dir())
+        .unwrap()
+        .flatten()
+        .collect();
+    assert_eq!(cached.len(), 1);
+    let page: harness_runtime::web::Page =
+        serde_json::from_slice(&std::fs::read(cached[0].path()).unwrap()).unwrap();
+    assert_eq!(page.url, url);
+    assert!(page.text.contains("Hello docs"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn headless_web_fetch_needs_a_domain_rule() {
+    let web = page_server("<p>Rule page</p>").await;
+    let url = format!("http://127.0.0.1:{web}/");
+    let script = || vec![(call("WebFetch", json!({"url": url})), 0), (say("done"), 0)];
+    let (port, seen) = fake(script()).await;
+    let f = fixture(port, "NOVA_CHAT_KEY_WEB_HEADLESS").await;
+    let mut session = ChatSession::open(web_options(&f, false, None), None).unwrap();
+    session
+        .send("fetch", &mut Ui::default(), idle())
+        .await
+        .unwrap();
+    let denied = seen.lock().unwrap()[1]["messages"].to_string();
+    assert!(
+        denied.contains("headless") && !denied.contains("Rule page"),
+        "{denied}"
+    );
+
+    let (port, seen) = fake(script()).await;
+    let f = fixture(port, "NOVA_CHAT_KEY_WEB_RULE").await;
+    allow_local_web(&f);
+    let mut session = ChatSession::open(web_options(&f, false, None), None).unwrap();
+    session
+        .send("fetch", &mut Ui::default(), idle())
+        .await
+        .unwrap();
+    assert!(
+        seen.lock().unwrap()[1]["messages"]
+            .to_string()
+            .contains("Rule page")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn plan_mode_can_read_the_web_but_private_addresses_stay_refused() {
+    let web = page_server("<p>Planning input</p>").await;
+    let url = format!("http://127.0.0.1:{web}/");
+    let (port, seen) = fake(vec![
+        (call("WebFetch", json!({"url": url})), 0),
+        (say("noted"), 0),
+    ])
+    .await;
+    let f = fixture(port, "NOVA_CHAT_KEY_WEB_PLAN").await;
+    allow_local_web(&f);
+    let mut session = ChatSession::open(web_options(&f, false, Some("plan")), None).unwrap();
+    session
+        .send("research", &mut Ui::default(), idle())
+        .await
+        .unwrap();
+    assert!(
+        seen.lock().unwrap()[1]["messages"]
+            .to_string()
+            .contains("Planning input")
+    );
+
+    // Without the test-only override, the same local address is refused.
+    let (port, seen) = fake(vec![
+        (call("WebFetch", json!({"url": url})), 0),
+        (say("noted"), 0),
+    ])
+    .await;
+    let f = fixture(port, "NOVA_CHAT_KEY_WEB_PRIVATE").await;
+    allow_local_web(&f);
+    let mut session = ChatSession::open(options(&f, false, None), None).unwrap();
+    session
+        .send("research", &mut Ui::default(), idle())
+        .await
+        .unwrap();
+    let sent = seen.lock().unwrap()[1]["messages"].to_string();
+    assert!(sent.contains("private or local address"), "{sent}");
 }

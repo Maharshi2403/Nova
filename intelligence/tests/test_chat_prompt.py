@@ -24,3 +24,11 @@ def test_base_chat_prompt_is_not_coding_specific() -> None:
     text = chat_system_prompt("/r", tool_specs([]))
     assert "coding agent" not in text
     assert "Working directory: /r" in text
+
+
+def test_web_fetch_is_offered_only_with_its_broker_grant() -> None:
+    names = [spec.name for spec in tool_specs(["web.fetch"])]
+    assert "WebFetch" in names
+    assert "WebFetch" not in [spec.name for spec in tool_specs(["repo.read"])]
+    spec = next(s for s in tool_specs(["web.fetch"]) if s.name == "WebFetch")
+    assert spec.input_schema["required"] == ["url"]

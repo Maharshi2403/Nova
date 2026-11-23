@@ -93,6 +93,8 @@ pub struct ChatOptions {
     pub append_system: Option<String>,
     /// Team name; defaults to the saved session's team, then [`crate::teams::DEFAULT_TEAM`].
     pub team: Option<String>,
+    /// Tests only: let WebFetch reach loopback and private addresses.
+    pub allow_private_network: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -134,6 +136,7 @@ pub struct ChatSession {
     /// Provider settings, and connections read so far (each read can prompt the vault).
     live_config: crate::live::LiveConfig,
     connections: std::collections::BTreeMap<String, crate::provider_config::Connection>,
+    allow_private_network: bool,
 }
 
 /// Times a Stop hook may send the agent back to work for one user message.
@@ -153,6 +156,7 @@ fn chat_tools() -> Vec<String> {
         "model.compact",
         "todo.write",
         "agent.spawn",
+        "web.fetch",
     ]
     .iter()
     .map(|t| (*t).to_owned())
@@ -405,6 +409,7 @@ impl ChatSession {
             agents,
             connections: [(model_provider, connection)].into_iter().collect(),
             live_config,
+            allow_private_network: options.allow_private_network,
         })
     }
 
@@ -420,6 +425,21 @@ impl ChatSession {
             self.connections.insert(provider.to_owned(), connection);
         }
         Ok(&self.connections[provider])
+    }
+
+    /// Directory of pages fetched in this session (read by citation checks).
+    pub fn web_cache_dir(&self) -> PathBuf {
+        sessions_dir(&self.data_dir).join(&self.id).join("web")
+    }
+
+    fn cache_page(&self, page: &crate::web::Page) -> Result<(), String> {
+        use sha2::Digest;
+        let dir = self.web_cache_dir();
+        std::fs::create_dir_all(&dir).map_err(|e| format!("web cache: {e}"))?;
+        let name = format!("{:x}", sha2::Sha256::digest(page.url.as_bytes()));
+        let bytes = serde_json::to_vec(page).map_err(|e| e.to_string())?;
+        std::fs::write(dir.join(format!("{name}.json")), bytes)
+            .map_err(|e| format!("web cache: {e}"))
     }
 
     pub fn model_name(&self) -> &str {
@@ -831,8 +851,8 @@ fn permit_in(
             if tool == "Browser" && domain.is_some() && domain == session.browser_page_ok {
                 return Ok(());
             }
-            let key = if tool == "Browser" {
-                format!("Browser({})", domain.clone().unwrap_or_default())
+            let key = if tool == "Browser" || tool == "WebFetch" {
+                format!("{tool}(domain:{})", domain.clone().unwrap_or_default())
             } else if tool == "Bash" {
                 // "always" covers the same program and subcommand, except for shell
                 // scripts and risky commands, where it covers only this exact command.
@@ -853,7 +873,15 @@ fn permit_in(
                      ask for; rerun with --permission-mode acceptEdits or add an allow rule"
                 ));
             }
-            let question = if tool == "Browser" {
+            let question = if tool == "WebFetch" {
+                format!(
+                    "Fetch {}?",
+                    input
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .unwrap_or("a web page")
+                )
+            } else if tool == "Browser" {
                 match input.get("url").and_then(Value::as_str) {
                     Some(url) => format!("Let the browser (Ego Lite) open {url}?"),
                     None => format!(
@@ -906,6 +934,52 @@ fn permit_in(
 }
 
 impl ChatBroker<'_> {
+    /// WebFetch: every hop asks for its domain; the page is cached for the session.
+    async fn web_fetch(&mut self, request: &ToolRequest) -> ToolResponse {
+        let Some(raw) = request.arguments.get("url").and_then(Value::as_str) else {
+            return deny("invalid_arguments: url is required");
+        };
+        let raw = raw.to_owned();
+        let allow_private = self.session.allow_private_network;
+        let session = &mut *self.session;
+        let ui = &mut *self.ui;
+        let mut permit = |url: &url::Url| {
+            let input = json!({"url": url.as_str(), "domain": crate::web::domain(url)});
+            permit_in(session, &mut *ui, "WebFetch", &input, None)
+        };
+        let result = crate::web::fetch(&raw, allow_private, &mut permit).await;
+        match result {
+            Ok(page) => {
+                self.ui.tool_started("WebFetch", &page.final_url);
+                if let Err(e) = self.session.cache_page(&page) {
+                    self.ui.tool_result(false, &e);
+                }
+                let mut summary = format!("{} characters", page.text.chars().count());
+                if page.status >= 400 {
+                    summary = format!("HTTP {}, {summary}", page.status);
+                }
+                self.ui.tool_result(page.status < 400, &summary);
+                ToolResponse {
+                    ok: true,
+                    result: Some(json!({
+                        "output": crate::web::render(&page),
+                        "url": page.final_url,
+                        "status": page.status,
+                    })),
+                    error: None,
+                }
+            }
+            Err(e) => {
+                self.ui.tool_result(false, &first_line(Some(&e)));
+                deny(if e.starts_with("permission_denied") {
+                    e
+                } else {
+                    format!("fetch_failed: {e}")
+                })
+            }
+        }
+    }
+
     /// Browser tool (Ego Lite): validate, check the domain permission, run.
     async fn browser(&mut self, request: &ToolRequest) -> ToolResponse {
         use crate::browser::Action;
@@ -1026,6 +1100,7 @@ impl ToolBroker for ChatBroker<'_> {
                 response
             }
             "browser.run" => self.browser(request).await,
+            "web.fetch" => self.web_fetch(request).await,
             "agent.spawn" => {
                 task::spawn(
                     &mut *self.session,

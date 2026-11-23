@@ -74,6 +74,7 @@ fn options(
         disallowed_tools: args.disallowed_tools.clone(),
         append_system: args.append_system.clone(),
         team: None,
+        allow_private_network: false,
     })
 }
 

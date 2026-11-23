@@ -468,9 +468,14 @@ impl PermissionEngine {
             };
         }
         let readonly = matches!(tool, "Read" | "Glob" | "Grep");
+        // Reading the web changes nothing locally, so plan mode permits it; it still
+        // needs an allow rule or the user's approval below.
         if self.mode == PermissionMode::Plan
             && !readonly
-            && !matches!(tool, "TodoWrite" | "ExitPlanMode" | "Task")
+            && !matches!(
+                tool,
+                "TodoWrite" | "ExitPlanMode" | "Task" | "WebFetch" | "WebSearch"
+            )
         {
             return Deny {
                 reason: "plan mode forbids mutations",

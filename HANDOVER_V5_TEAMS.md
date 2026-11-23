@@ -177,6 +177,9 @@ in CI; leave it unless the user asks.
 - Tests (local `tokio` test server, no internet): HTML extraction, size cap, redirect to
   127.0.0.1 refused, redirect to an unapproved domain asks again, cache file written,
   prompt-injection text arrives wrapped.
+- **Done** (see PROGRESS.md and ADR-009). Differences: the input is `{url}` only (no
+  `prompt`); PDFs are refused until F-05; subagents are not granted WebFetch until F-07
+  roles ask for it; `ChatOptions::allow_private_network` is a test-only override.
 
 **F-04 WebSearch.** Depends F-03.
 Default chosen in planning: **native search on Anthropic models, a Brave broker
