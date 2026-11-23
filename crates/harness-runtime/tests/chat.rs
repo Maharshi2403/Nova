@@ -1446,3 +1446,40 @@ async fn exhausted_checks_mark_the_answer_unverified() {
         ui.lines
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn research_answers_must_quote_fetched_pages() {
+    let web =
+        page_server("<p>Tokio 2.0 was released in March 2026 with a new scheduler.</p>").await;
+    let url = format!("http://127.0.0.1:{web}/news");
+    let wrong = format!(
+        "Tokio 2.0 is out [1].\n\n## Sources\n[1] {url} — \"Tokio 2.0 was released in January 2026\""
+    );
+    let right = format!(
+        "Tokio 2.0 is out [1].\n\n## Sources\n[1] {url} — \"Tokio 2.0 was released in March 2026\""
+    );
+    let (port, seen) = fake(vec![
+        (call("WebFetch", json!({"url": url})), 0),
+        (say(&wrong), 0),
+        (say(&right), 0),
+    ])
+    .await;
+    let f = fixture(port, "NOVA_CHAT_KEY_RESEARCH").await;
+    allow_local_web(&f);
+    let mut opts = web_options(&f, true, None);
+    opts.team = Some("research".into());
+    let mut session = ChatSession::open(opts, None).unwrap();
+    let reply = session
+        .send("what is new in tokio?", &mut Ui::default(), idle())
+        .await
+        .unwrap();
+    assert_eq!(reply.text, right);
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 3);
+    let feedback = seen[2]["messages"].to_string();
+    assert!(
+        feedback.contains("Citation check failed") && feedback.contains("does not appear"),
+        "{feedback}"
+    );
+    assert!(system_of(&seen[0]).contains("# Team: research"));
+}

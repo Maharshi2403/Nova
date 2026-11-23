@@ -500,14 +500,52 @@ impl ChatSession {
     }
 
     /// The team's checker on the lead's final answer for this message.
-    fn check(&self, _answer: &str) -> crate::checks::Verdict {
+    fn check(&self, answer: &str) -> crate::checks::Verdict {
         use crate::{checks, teams::Checker};
         match self.team.checker {
             Checker::None => checks::Verdict::Pass,
             Checker::Tests => checks::tests(&self.activity),
-            // Citations (R-02) and grounding (J-04) land with their teams.
-            Checker::Citations | Checker::Grounding => checks::Verdict::Pass,
+            Checker::Citations => {
+                let used_web = self
+                    .activity
+                    .iter()
+                    .any(|a| matches!(a, checks::Activity::Web { .. }));
+                let date = time::OffsetDateTime::now_utc().date();
+                checks::citations(
+                    answer,
+                    &self.fetched_pages(),
+                    used_web,
+                    (
+                        date.year(),
+                        u32::from(u8::from(date.month())),
+                        u32::from(date.day()),
+                    ),
+                )
+            }
+            // Grounding lands with the career team (J-04).
+            Checker::Grounding => checks::Verdict::Pass,
         }
+    }
+
+    /// Text of every page fetched in this session, by requested and final URL.
+    pub fn fetched_pages(&self) -> std::collections::BTreeMap<String, String> {
+        let mut pages = std::collections::BTreeMap::new();
+        let Ok(entries) = std::fs::read_dir(self.web_cache_dir()) else {
+            return pages;
+        };
+        for entry in entries.flatten() {
+            if entry.file_name().to_string_lossy().starts_with("search-") {
+                continue;
+            }
+            if let Some(page) = std::fs::read(entry.path())
+                .ok()
+                .and_then(|b| serde_json::from_slice::<crate::web::Page>(&b).ok())
+            {
+                pages.insert(page.final_url.clone(), page.text.clone());
+                pages.insert(page.url, page.text);
+            }
+        }
+        pages
     }
 
     /// Note an edit or command for the team's checker.
@@ -1082,6 +1120,9 @@ impl ChatBroker<'_> {
             permit_in(session, &mut *ui, "WebFetch", &input, None)
         };
         let result = crate::web::fetch(&raw, allow_private, &mut permit).await;
+        self.session
+            .activity
+            .push(crate::checks::Activity::Web { url: raw.clone() });
         match result {
             Ok(page) => {
                 self.ui.tool_started("WebFetch", &page.final_url);
@@ -1212,6 +1253,9 @@ impl ChatBroker<'_> {
             }
         };
         self.ui.tool_started("WebSearch", &query);
+        self.session.activity.push(crate::checks::Activity::Web {
+            url: format!("search:{query}"),
+        });
         match crate::search::brave(&key, config.endpoint.as_deref(), &query, count).await {
             Ok(hits) => {
                 if let Err(e) = self.session.cache_search(&query, &hits) {

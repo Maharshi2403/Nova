@@ -24,6 +24,8 @@ pub enum Activity {
         argv: Vec<String>,
         exit_code: Option<i64>,
     },
+    /// A web search or page fetch.
+    Web { url: String },
 }
 
 /// Words that mark a command as a test, build or check run.
@@ -57,7 +59,7 @@ pub fn tests(activity: &[Activity]) -> Verdict {
         .iter()
         .filter_map(|a| match a {
             Activity::Edit { path } => Some(path.as_str()),
-            Activity::Command { .. } => None,
+            _ => None,
         })
         .collect();
     edited.sort_unstable();
@@ -86,4 +88,194 @@ pub fn tests(activity: &[Activity]) -> Verdict {
 /// The section appended to an answer whose checks still fail.
 pub fn unverified_section(feedback: &str) -> String {
     format!("\n\n⚠ Unverified: Nova's checks still fail for this answer.\n{feedback}")
+}
+
+/// One line of an answer's `## Sources` section.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Source {
+    pub id: u32,
+    pub url: String,
+    pub quote: String,
+    pub date: Option<String>,
+}
+
+/// Lowercase words for quote matching (quotes, dashes and punctuation ignored).
+fn words(text: &str) -> Vec<String> {
+    text.to_lowercase()
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Whether `quote` appears in `page`: exactly after normalising, or with at least 90%
+/// of its words in order-free overlap inside one window of the same length.
+pub fn quote_found(quote: &str, page: &str) -> bool {
+    let quote = words(quote);
+    let page = words(page);
+    if quote.is_empty() || page.len() < quote.len() {
+        return false;
+    }
+    if page.windows(quote.len()).any(|w| w == quote.as_slice()) {
+        return true;
+    }
+    let need = (quote.len() as f64 * 0.9).ceil() as usize;
+    page.windows(quote.len()).any(|window| {
+        let mut pool: Vec<&String> = window.iter().collect();
+        let mut hits = 0;
+        for word in &quote {
+            if let Some(i) = pool.iter().position(|w| *w == word) {
+                pool.swap_remove(i);
+                hits += 1;
+            }
+        }
+        hits >= need
+    })
+}
+
+/// Split an answer into its body and the parsed `## Sources` lines. Lines that look like
+/// sources but do not parse are returned as errors.
+pub fn parse_sources(answer: &str) -> (String, Vec<Source>, Vec<String>) {
+    let line_re = regex::Regex::new(
+        r#"^\s*\[(\d+)\]\s+(https?://\S+)\s+(?:—|–|-)+\s+["“](.+?)["”](?:\s+\(([^)]*)\))?\s*$"#,
+    )
+    .expect("regex");
+    let mut lines = answer.lines();
+    let mut body = Vec::new();
+    for line in lines.by_ref() {
+        let trimmed = line
+            .trim()
+            .trim_start_matches('#')
+            .trim()
+            .trim_end_matches(':');
+        if trimmed.eq_ignore_ascii_case("sources") {
+            break;
+        }
+        body.push(line);
+    }
+    let mut sources = Vec::new();
+    let mut errors = Vec::new();
+    for line in lines {
+        if line.trim().is_empty() {
+            continue;
+        }
+        match line_re.captures(line) {
+            Some(c) => sources.push(Source {
+                id: c[1].parse().unwrap_or(0),
+                url: c[2].trim_end_matches(['.', ',', ')']).to_owned(),
+                quote: c[3].to_owned(),
+                date: c
+                    .get(4)
+                    .map(|d| d.as_str().trim().to_owned())
+                    .filter(|d| !d.is_empty()),
+            }),
+            None if line.trim_start().starts_with('[') => {
+                errors.push(format!("cannot read the source line `{}`", line.trim()))
+            }
+            None => {}
+        }
+    }
+    (body.join("\n"), sources, errors)
+}
+
+/// Citation markers like `[1]` or `[2][3]` in the body (not links like `[text](url)`).
+fn markers(body: &str) -> Vec<u32> {
+    let re = regex::Regex::new(r"\[(\d{1,3})\](?:[^(]|$)").expect("regex");
+    let mut found: Vec<u32> = Vec::new();
+    for line in body.lines() {
+        let line = format!("{line} ");
+        let mut at = 0;
+        while let Some(c) = re.captures_at(&line, at) {
+            let m = c.get(1).expect("group");
+            found.push(m.as_str().parse().unwrap_or(0));
+            at = m.end();
+        }
+    }
+    found.sort_unstable();
+    found.dedup();
+    found
+}
+
+fn future_date(date: &str, today: (i32, u32, u32)) -> bool {
+    let parts: Vec<&str> = date.split('-').collect();
+    let num = |i: usize| parts.get(i).and_then(|p| p.trim().parse::<u32>().ok());
+    let Some(year) = parts.first().and_then(|y| y.trim().parse::<i32>().ok()) else {
+        return false;
+    };
+    let given = (year, num(1).unwrap_or(1), num(2).unwrap_or(1));
+    given > today
+}
+
+/// `citations`: every marker listed, every source cited, each source a page fetched in
+/// this session whose text contains its quote, and no future dates. `pages` maps fetched
+/// URLs (requested and final) to their text. An answer with no citations passes unless
+/// the web was used during the message.
+pub fn citations(
+    answer: &str,
+    pages: &std::collections::BTreeMap<String, String>,
+    used_web: bool,
+    today: (i32, u32, u32),
+) -> Verdict {
+    let (body, sources, mut problems) = parse_sources(answer);
+    let cited = markers(&body);
+    if sources.is_empty() && problems.is_empty() {
+        if cited.is_empty() && !used_web {
+            return Verdict::Pass;
+        }
+        return Verdict::Fail(
+            "Your answer uses web material but has no `## Sources` section. End it with one \
+             line per cited source: [n] URL — \"exact quote from the fetched page\" (date)."
+                .into(),
+        );
+    }
+    for id in &cited {
+        if !sources.iter().any(|s| s.id == *id) {
+            problems.push(format!("[{id}] is cited but not listed under Sources"));
+        }
+    }
+    for source in &sources {
+        let n = source.id;
+        if !cited.contains(&n) {
+            problems.push(format!(
+                "source [{n}] is listed but never cited in the text"
+            ));
+        }
+        let page = pages
+            .get(&source.url)
+            .or_else(|| pages.get(source.url.trim_end_matches('/')))
+            .or_else(|| pages.get(&format!("{}/", source.url)));
+        match page {
+            None => problems.push(format!(
+                "source [{n}] {} was not fetched in this conversation; WebFetch it and quote it, \
+                 or remove the claim",
+                source.url
+            )),
+            Some(_) if words(&source.quote).len() < 4 => problems.push(format!(
+                "source [{n}]'s quote is shorter than four words; copy a full supporting sentence"
+            )),
+            Some(text) if !quote_found(&source.quote, text) => problems.push(format!(
+                "source [{n}]'s quote \"{}\" does not appear on {}; copy the supporting text \
+                 exactly from the fetched page",
+                source.quote.chars().take(200).collect::<String>(),
+                source.url
+            )),
+            Some(_) => {}
+        }
+        if let Some(date) = &source.date
+            && future_date(date, today)
+        {
+            problems.push(format!("source [{n}] has a date in the future ({date})"));
+        }
+    }
+    if problems.is_empty() {
+        Verdict::Pass
+    } else {
+        Verdict::Fail(format!(
+            "Citation check failed:\n- {}\nFix each item: keep only claims you can support \
+             with an exact quote from a fetched page.",
+            problems.join("\n- ")
+        ))
+    }
 }

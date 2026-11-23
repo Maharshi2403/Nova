@@ -314,6 +314,10 @@ Roles (`crates/harness-runtime/teams/research/`):
   open questions. Ends with a fenced `nova-sources` JSON block:
   `[{"id":1,"url":"…","quote":"exact supporting text","date":"…"}]`.
 - `/export` writes the last answer to `~/.nova/research/<date>-<slug>.md`.
+- **Done** (see PROGRESS.md), with these differences: the lead writes the answer itself
+  (no separate synthesizer role, which would only copy notes back and forth), and
+  sources are a readable `## Sources` section, `[n] URL — "exact quote" (date)`, not a
+  JSON block. `/export` writes to `<data dir>/exports/<date>-<slug>.md` or a given file.
 
 **R-02 Citation checker.** Depends R-01, F-08.
 - Parse `[n]` markers and the `nova-sources` block. For each source: the URL must be in
@@ -327,6 +331,11 @@ Roles (`crates/harness-runtime/teams/research/`):
 - Tests: the fixture server holds the pages. Cover a real quote that passes, a
   paraphrase that fails, a URL that was never fetched (fetched now), a dangling `[3]`,
   and an injected "ignore previous instructions" page.
+- **Done** (see PROGRESS.md). Difference: a URL that was never fetched is **not**
+  fetched by the checker. The model is told to WebFetch it, so the permission prompt
+  stays in the normal flow and the checker stays synchronous. Quotes need at least four
+  words. An answer that used the web but has no Sources section fails; a plain reply
+  with no citations and no web use passes.
 
 **E-01 Explain team.** Depends F-06, F-07; reuses the searcher role and the citations
 checker when it uses the web.

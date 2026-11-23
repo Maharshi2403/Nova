@@ -532,6 +532,11 @@ impl Child<'_, '_> {
             permit_in(session, &mut **ui, "WebFetch", &input, Some(&label))
         };
         let result = crate::web::fetch(&raw, allow_private, &mut permit).await;
+        self.shared
+            .borrow_mut()
+            .session
+            .activity
+            .push(crate::checks::Activity::Web { url: raw.clone() });
         let label = self.label.clone();
         match result {
             Ok(page) => {
@@ -598,6 +603,13 @@ impl Child<'_, '_> {
             }
         };
         self.ui(|ui| ui.subagent(&label, &format!("WebSearch {query}")));
+        self.shared
+            .borrow_mut()
+            .session
+            .activity
+            .push(crate::checks::Activity::Web {
+                url: format!("search:{query}"),
+            });
         match crate::search::brave(&key, config.endpoint.as_deref(), &query, count).await {
             Ok(hits) => {
                 let _ = self.shared.borrow().session.cache_search(&query, &hits);

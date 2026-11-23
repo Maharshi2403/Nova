@@ -2057,3 +2057,32 @@ them).
 - README: teams can declare `checker: tests`.
 Tests: `crates/harness-runtime/tests/checks.rs` (2) and 2 chat tests (a fix round that
 runs a check passes; exhausted rounds mark the answer unverified).
+
+## R-01: Research team
+
+- Built-in team `research` (`crates/harness-runtime/teams/research/`): tools Read,
+  Glob, Grep, TodoWrite, Task, WebFetch, WebSearch; checker `citations`; $1.00 per
+  message; router keywords such as research, compare, latest, sources, pros and cons.
+  The lead sizes the effort (1-3 searches alone for a fact, 2-3 searchers for a
+  comparison, 4-5 for a survey), briefs parallel searchers, asks a critic about
+  important or contested findings, prefers primary and dated sources, and answers
+  with the answer first, findings with [n] markers, disagreements, confidence, and a
+  `## Sources` section of `[n] URL — "exact quote" (date)` lines.
+- Roles: `searcher` (fast; WebSearch, WebFetch; notes with exact quotes and a
+  "Not found" list) and `critic` (main; WebFetch; staleness, credibility, duplicates,
+  contradictions, unsupported quotes, gaps).
+- CLI `/export [FILE]` saves the last answer (default `<data dir>/exports/`).
+
+## R-02: Citation checker
+
+- `checks::citations`: parses the Sources section and the [n] markers (Markdown links
+  excluded). Every marker must be listed and every source cited. Each source must be a
+  page fetched in this session (`ChatSession::fetched_pages` reads the web cache, by
+  requested and final URL). Its quote, at least four words, must appear in the page
+  text: exactly after normalising case, punctuation and quote marks, or with 90% of
+  its words inside one window of the same length. Dates must not be in the future. An
+  answer that used the web (new `Activity::Web`) without a Sources section fails. Each
+  failure names the source and what to do.
+Tests: 3 checker tests (exact quotes pass; every problem named; web use without
+sources), the built-in research team and its routing, a chat test where a wrong quote
+is sent back and the corrected answer passes, and a CLI test for `/export`.
