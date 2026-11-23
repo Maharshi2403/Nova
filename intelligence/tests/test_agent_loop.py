@@ -666,3 +666,50 @@ def test_planner_without_exit_plan_mode_is_nudged_then_fails() -> None:
     events = run(broker, extra_tools=("plan.exit",))
     assert events[-1][0] == "failed" and "without submitting a plan" in events[-1][1]["reason"]
     assert len(broker.turn_requests) == 3
+
+
+class PausingBroker(FakeBroker):
+    """Like Rust: a resumed turn (nothing appended) joins the paused assistant message."""
+
+    def turn(self, args: dict[str, Any]) -> ToolResponse:
+        if args["append"] or not self.transcript or self.transcript[-1].role != "assistant":
+            return super().turn(args)
+        self.turn_requests.append(json.loads(json.dumps(args)))
+        content = [
+            {
+                "type": "server_tool",
+                "block": {"type": "web_search_tool_result", "tool_use_id": "srv1", "content": []},
+            },
+            text("Done after searching."),
+        ]
+        self.transcript[-1].content.extend(
+            AgentMessage.model_validate({"role": "assistant", "content": content}).content
+        )
+        return ToolResponse(
+            ok=True,
+            result={
+                "content": content,
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 100, "output_tokens": 20, "server_tool_requests": 1},
+                "seq": len(self.transcript),
+            },
+        )
+
+
+def test_pause_turn_resumes_without_a_new_user_message() -> None:
+    paused = [
+        {
+            "type": "server_tool",
+            "block": {
+                "type": "server_tool_use",
+                "id": "srv1",
+                "name": "web_search",
+                "input": {"query": "tokio release"},
+            },
+        }
+    ]
+    broker = PausingBroker([paused], stop_reasons={0: "pause_turn"})
+    events = run(broker)
+    assert broker.turn_requests[1]["append"] == []
+    assert any(kind == "completed" for kind, _ in events), events[-1]
+    assert sum(1 for m in broker.transcript if m.role == "assistant") >= 1

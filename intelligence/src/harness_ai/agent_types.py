@@ -53,7 +53,20 @@ class ToolResultBlock(_Strict):
     is_error: bool = False
 
 
-ContentBlock = Annotated[TextBlock | ToolUseBlock | ToolResultBlock, Field(discriminator="type")]
+class ServerToolBlock(_Strict):
+    """A block the provider ran itself (Anthropic web search); replayed unchanged."""
+
+    type: Literal["server_tool"] = "server_tool"
+    block: dict[str, Any]
+
+
+ContentBlock = Annotated[
+    TextBlock | ToolUseBlock | ToolResultBlock | ServerToolBlock, Field(discriminator="type")
+]
+SERVER_BLOCK_TYPES = ("server_tool_use", "web_search_tool_result")
+NATIVE_SEARCH_MARKER = "x-nova-native"
+NATIVE_SEARCH_TOOL = "web_search_20250305"
+NATIVE_SEARCH_MAX_USES = 5
 
 
 class AgentMessage(_Strict):
@@ -72,6 +85,7 @@ class TurnUsage(_Strict):
     output_tokens: int | None = Field(default=None, ge=0)
     cached_input_tokens: int | None = Field(default=None, ge=0)
     cache_creation_input_tokens: int | None = Field(default=None, ge=0)
+    server_tool_requests: int | None = Field(default=None, ge=0)
 
 
 class TurnRequest(_Strict):
@@ -109,7 +123,9 @@ class ProviderTurnResult(_Strict):
     model_id: str
 
 
-def _check_block(index: int, role: str, block: TextBlock | ToolUseBlock | ToolResultBlock) -> None:
+def _check_block(
+    index: int, role: str, block: TextBlock | ToolUseBlock | ToolResultBlock | ServerToolBlock
+) -> None:
     def fail(why: str) -> ContractError:
         return ContractError(f"message {index}: {why}")
 
@@ -125,6 +141,13 @@ def _check_block(index: int, role: str, block: TextBlock | ToolUseBlock | ToolRe
             raise fail("invalid tool name")
         if len(json.dumps(block.input).encode()) > MAX_INPUT_BYTES:
             raise fail("tool input too large")
+    elif isinstance(block, ServerToolBlock):
+        if role != "assistant":
+            raise fail("user cannot send server tool blocks")
+        if block.block.get("type") not in SERVER_BLOCK_TYPES:
+            raise fail("unknown server tool block")
+        if len(json.dumps(block.block).encode()) > MAX_BLOCK_BYTES:
+            raise fail("server tool block too large")
     else:
         if role != "user":
             raise fail("assistant cannot send tool_result")

@@ -160,3 +160,35 @@ fn trailing_unanswered_tool_use_is_allowed_until_answered() {
     .unwrap();
     assert!(validate_transcript(&transcript).is_ok());
 }
+
+#[test]
+fn server_tool_blocks_are_assistant_only_and_typed() {
+    use harness_core::agent::{AgentMessage, ContentBlock, Role, validate_transcript};
+    let server = |kind: &str| ContentBlock::ServerTool {
+        block: serde_json::json!({"type": kind, "id": "srv1"})
+            .as_object()
+            .unwrap()
+            .clone(),
+    };
+    let user = AgentMessage {
+        role: Role::User,
+        content: vec![ContentBlock::Text { text: "hi".into() }],
+    };
+    let assistant = |block| AgentMessage {
+        role: Role::Assistant,
+        content: vec![block],
+    };
+    assert!(validate_transcript(&[user.clone(), assistant(server("server_tool_use"))]).is_ok());
+    assert!(
+        validate_transcript(&[user.clone(), assistant(server("web_search_tool_result"))]).is_ok()
+    );
+    assert!(validate_transcript(&[user.clone(), assistant(server("code_execution"))]).is_err());
+    let from_user = AgentMessage {
+        role: Role::User,
+        content: vec![server("server_tool_use")],
+    };
+    assert!(validate_transcript(&[from_user]).is_err());
+    let json = serde_json::to_value(server("server_tool_use")).unwrap();
+    assert_eq!(json["type"], "server_tool");
+    assert_eq!(json["block"]["type"], "server_tool_use");
+}

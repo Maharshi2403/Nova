@@ -139,3 +139,11 @@ under `search:brave` and writes `search.json` (backend, optional Brave-compatibl
 `endpoint`, optional `key_env`) to the data directory; it holds no secrets. The key can
 also come from `NOVA_BRAVE_API_KEY`. Search requests are not routed through model
 providers, and no paid search call is made by tests.
+
+`nova search set native` switches to Anthropic's server-side web search
+(`web_search_20250305`, at most 5 searches per turn). Nova replays the provider's
+`server_tool_use` and `web_search_tool_result` blocks unchanged, resumes `pause_turn`
+responses into the same assistant message, reserves $0.05 per turn and charges $0.01
+per reported search. It is offered only with an Anthropic model, to teams without
+profile access, and not when a `WebSearch` deny rule applies. Daemon task runs never
+use it.

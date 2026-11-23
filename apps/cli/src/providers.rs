@@ -30,7 +30,8 @@ pub enum ProviderCommand {
 pub enum SearchCommand {
     /// Save a search API key (prompted, hidden) in the OS credential vault.
     Set {
-        /// Search backend; only `brave` (Brave Search API) is supported.
+        /// `brave` (Brave Search API, screened by Nova) or `native` (the model
+        /// provider's own search; Anthropic models, teams without profile access).
         backend: String,
     },
     /// Show whether web search is set up.
@@ -42,9 +43,25 @@ pub enum SearchCommand {
 pub fn search(root: &Path, command: SearchCommand) -> Result<String, String> {
     use harness_runtime::search;
     match command {
+        SearchCommand::Set { backend } if backend == "native" => {
+            search::save(
+                root,
+                &search::SearchConfig {
+                    backend,
+                    endpoint: None,
+                    key_env: None,
+                },
+            )?;
+            Ok(
+                "Native web search is on for Anthropic models in teams that do not read your \
+                profile. The provider runs those searches, so Nova cannot screen their \
+                queries; each search costs about $0.01."
+                    .into(),
+            )
+        }
         SearchCommand::Set { backend } => {
             if backend != "brave" {
-                return Err("only the brave backend is supported".into());
+                return Err("use `brave` or `native`".into());
             }
             let key = rpassword::prompt_password(
                 "Brave Search API key (hidden, saved in your OS credential vault): ",

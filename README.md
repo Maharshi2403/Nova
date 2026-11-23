@@ -117,6 +117,11 @@ session under `sessions/<id>/web/`.
 refuses queries that contain a secret, and asks before the first search (`a` allows
 searching for the session). Headless runs need `{"permissions":{"allow":["WebSearch"]}}`.
 `nova search status` and `nova search remove` show or forget the setup.
+Alternatively `nova search set native` uses Anthropic's own web search (no extra key,
+about $0.01 per search, charged to the session budget). The provider writes and runs
+those queries, so Nova cannot screen them. It is offered only with Anthropic models and
+only to teams that never read your profile (dev, research). Explain and career keep
+using the Brave backend when that is set up.
 
 **Your profile.** Teams that need to know you (career, explain) read a local profile
 in Nova's data directory: `about.md` (who you are; frontmatter `private:` lists names

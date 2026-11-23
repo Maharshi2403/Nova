@@ -210,7 +210,12 @@ everywhere else.** The user may override this.
   set|status|remove`, `search.json` (with optional `endpoint` and `key_env`), the
   secret check now and profile terms later (F-06 passes them to `check_query`), and
   result URLs cached in the session web index as `search-<sha>.json`.
-- **F-04a not started; needs a decision.** With native search, Anthropic's servers
+- **F-04a done** (see PROGRESS.md) as recommended option (1), because the user gave no
+  answer: opt-in `nova search set native`, Anthropic models only, teams without profile
+  access only. `allowed_domains` from rules was not built (WebSearch rules have no
+  domain form). Never run against the real API: the endpoint is pinned to
+  api.anthropic.com, so tests use a seeded transcript and fixture parsing.
+- *(Previous note)* **F-04a not started; needs a decision.** With native search, Anthropic's servers
   write and run the queries inside the model turn, so Rust never sees a query before it
   is sent. That breaks principle 5's privacy check, and Career relies on it. Options:
   (1) offer native search only for teams whose `profile:` is empty (research, dev), with

@@ -618,3 +618,67 @@ async fn compaction_persists_across_broker_restart() {
     );
     assert_eq!(snapshot.calls, 7, "six turns plus the summary call");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paused_provider_turn_resumes_into_the_same_message() {
+    use harness_core::agent::{AgentMessage, ContentBlock, Role};
+    let (port, _) = fake(text_reply()).await;
+    let paused = AgentMessage {
+        role: Role::Assistant,
+        content: vec![ContentBlock::ServerTool {
+            block: json!({"type":"server_tool_use","id":"srvtoolu_1","name":"web_search",
+                "input":{"query":"tokio"}})
+            .as_object()
+            .unwrap()
+            .clone(),
+        }],
+    };
+    let user = AgentMessage {
+        role: Role::User,
+        content: vec![ContentBlock::Text {
+            text: "what is tokio?".into(),
+        }],
+    };
+    let mut live = broker(port, 1.0).with_seed(vec![user.clone(), paused.clone()]);
+    let mut resume = first(2, "unused");
+    resume["append"] = json!([]);
+    let (r, _) = live.turn(&turn(resume)).await;
+    assert!(r.ok, "{r:?}");
+    assert_eq!(r.result.as_ref().unwrap()["seq"], 2, "no new message");
+    assert_eq!(live.transcript().len(), 2);
+    assert_eq!(
+        live.transcript()[1].content.len(),
+        2,
+        "paused block plus the reply"
+    );
+    // Without a paused server block, a turn must still end with a user message.
+    let mut plain = broker(port, 1.0).with_seed(vec![
+        user,
+        AgentMessage {
+            role: Role::Assistant,
+            content: vec![ContentBlock::Text { text: "hi".into() }],
+        },
+    ]);
+    let mut again = first(2, "unused");
+    again["append"] = json!([]);
+    let (r, _) = plain.turn(&turn(again)).await;
+    assert!(error(&r).contains("must end with a user message"), "{r:?}");
+}
+
+#[test]
+fn native_search_reserves_its_search_fees() {
+    use harness_core::agent::ToolSpec;
+    let native = ToolSpec {
+        name: "web_search".into(),
+        description: "Search the web (run by the model provider).".into(),
+        input_schema: json!({"type":"object","x-nova-native":"web_search_20250305"})
+            .as_object()
+            .unwrap()
+            .clone()
+            .into_iter()
+            .collect(),
+    };
+    assert!(harness_runtime::live::native_search_offered(&[native]));
+    assert!(!harness_runtime::live::native_search_offered(&[]));
+    assert_eq!(harness_runtime::live::NATIVE_SEARCH_USD, 0.01);
+}

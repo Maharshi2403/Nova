@@ -46,6 +46,7 @@ Emit = Callable[[str, dict[str, Any]], None]
 MAX_RESPONSE_TOKENS = 32_000  # matches Rust orchestrator::MAX_RESPONSE_TOKENS
 MAX_TRANSIENT_ATTEMPTS = 3
 MAX_TRUNCATIONS = 3
+MAX_PAUSE_CONTINUATIONS = 5
 MAX_VERIFY_NUDGES = 2
 REPEAT_FAILURE_LIMIT = 3
 
@@ -300,6 +301,7 @@ async def _converse(assignment: StartTask, tool: Tool, emit: Emit) -> Completed 
     total_calls = 0
     final_text = ""
 
+    paused = 0
     for turn_index in range(max_turns):
         if turn_index == max_turns - 1:
             pending.append(
@@ -314,12 +316,14 @@ async def _converse(assignment: StartTask, tool: Tool, emit: Emit) -> Completed 
         if needs_compaction and turn_index > 0:
             seq = await _compact(tool, seq, emit)
             needs_compaction = False
+        # After pause_turn the provider continues its own turn: nothing is appended.
+        append = [] if paused and not pending else [AgentMessage(role="user", content=pending)]
         try:
             result = await _turn(
                 tool,
                 assignment,
                 seq=seq,
-                append=[AgentMessage(role="user", content=pending)],
+                append=append,
                 first=turn_index == 0,
                 system=system,
                 tools=tools,
@@ -362,6 +366,13 @@ async def _converse(assignment: StartTask, tool: Tool, emit: Emit) -> Completed 
             final_text = "\n".join(texts)
         calls = [b for b in result.content if isinstance(b, ToolUseBlock)]
 
+        if result.stop_reason == "pause_turn" and not calls:
+            # A provider-run tool (native web search) paused a long turn; resume it.
+            paused += 1
+            if paused > MAX_PAUSE_CONTINUATIONS:
+                return Failed(reason="the provider paused its turn too many times", retryable=True)
+            continue
+        paused = 0
         if result.stop_reason == "refusal":
             return Failed(reason="model refused the task", retryable=False)
         if result.stop_reason == "max_tokens":

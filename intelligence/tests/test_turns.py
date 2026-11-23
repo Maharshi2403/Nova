@@ -540,3 +540,125 @@ def test_chat_dialect_round_trips_gemini_thought_signature() -> None:
     assert _chat_call(first)["extra_content"] == {"google": {"thought_signature": "sig"}}
     assert "extra_content" not in _chat_call(second)
     assert ProviderTurnRequest is not None
+
+
+NATIVE = ToolSpec(
+    name="web_search",
+    description="Search the web (run by the model provider).",
+    input_schema={"type": "object", "x-nova-native": "web_search_20250305"},
+)
+
+
+def test_native_search_is_an_anthropic_server_tool_only() -> None:
+    from harness_ai.agent_types import ServerToolBlock
+
+    used = ServerToolBlock(
+        block={
+            "type": "server_tool_use",
+            "id": "srv1",
+            "name": "web_search",
+            "input": {"query": "q"},
+        }
+    )
+    found = ServerToolBlock(
+        block={"type": "web_search_tool_result", "tool_use_id": "srv1", "content": []}
+    )
+    req = ProviderTurnRequest(
+        model_id="m",
+        system="You are Nova.",
+        tools=[*TOOLS, NATIVE],
+        messages=[
+            AgentMessage(role="user", content=[TextBlock(text="search")]),
+            AgentMessage(role="assistant", content=[used, found, TextBlock(text="found")]),
+            AgentMessage(role="user", content=[TextBlock(text="thanks")]),
+        ],
+        max_output_tokens=100,
+        timeout_seconds=30,
+    )
+    body = anthropic_body(req, cache=True)
+    assert body["tools"][-1] == {"type": "web_search_20250305", "name": "web_search", "max_uses": 5}
+    assert body["messages"][1]["content"][:2] == [used.block, found.block]
+    assert all(t.get("function", {}).get("name") != "web_search" for t in chat_body(req)["tools"])
+    assert all(t.get("name") != "web_search" for t in responses_body(req)["tools"])
+    assert all(i.get("type") != "server_tool_use" for i in responses_body(req)["input"])
+
+
+def test_anthropic_server_blocks_and_search_usage_are_parsed() -> None:
+    from harness_ai.agent_types import ServerToolBlock
+    from harness_ai.providers.turns import parse_anthropic
+
+    content, stop, usage = parse_anthropic(
+        {
+            "stop_reason": "pause_turn",
+            "usage": {
+                "input_tokens": 10,
+                "output_tokens": 5,
+                "server_tool_use": {"web_search_requests": 2},
+            },
+            "content": [
+                {
+                    "type": "server_tool_use",
+                    "id": "srv1",
+                    "name": "web_search",
+                    "input": {"query": "q"},
+                },
+                {"type": "web_search_tool_result", "tool_use_id": "srv1", "content": []},
+                {"type": "text", "text": "partial"},
+            ],
+        }
+    )
+    assert stop == "pause_turn"
+    assert usage.server_tool_requests == 2
+    assert [type(b) for b in content] == [ServerToolBlock, ServerToolBlock, TextBlock]
+
+
+def test_streamed_server_tool_input_is_assembled() -> None:
+    from harness_ai.providers.sse import assemble_anthropic
+
+    events: list[tuple[str, dict[str, Any]]] = [
+        ("message_start", {"type": "message_start", "message": {"usage": {"input_tokens": 3}}}),
+        (
+            "content_block_start",
+            {
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {
+                    "type": "server_tool_use",
+                    "id": "srv1",
+                    "name": "web_search",
+                    "input": {},
+                },
+            },
+        ),
+        (
+            "content_block_delta",
+            {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "input_json_delta", "partial_json": '{"query": "tokio"}'},
+            },
+        ),
+        (
+            "content_block_start",
+            {
+                "type": "content_block_start",
+                "index": 1,
+                "content_block": {
+                    "type": "web_search_tool_result",
+                    "tool_use_id": "srv1",
+                    "content": [],
+                },
+            },
+        ),
+        (
+            "message_delta",
+            {
+                "type": "message_delta",
+                "delta": {"stop_reason": "end_turn"},
+                "usage": {"output_tokens": 4},
+            },
+        ),
+    ]
+    message = assemble_anthropic(events)
+    assert message["content"][0]["input"] == {"query": "tokio"}
+    assert message["content"][1]["type"] == "web_search_tool_result"

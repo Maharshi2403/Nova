@@ -21,12 +21,17 @@ from typing import Any, Literal
 import httpx
 
 from harness_ai.agent_types import (
+    NATIVE_SEARCH_MARKER,
+    NATIVE_SEARCH_MAX_USES,
+    SERVER_BLOCK_TYPES,
     ContentBlock,
     ProviderTurnRequest,
     ProviderTurnResult,
+    ServerToolBlock,
     StopReason,
     TextBlock,
     ToolResultBlock,
+    ToolSpec,
     ToolUseBlock,
     TurnUsage,
     validate_assistant_turn,
@@ -64,6 +69,16 @@ def _omit_empty_tools(body: dict[str, Any]) -> dict[str, Any]:
     return body
 
 
+def _native(tool: ToolSpec) -> str | None:
+    """The provider tool type a spec stands for (F-04a native web search), if any."""
+    value = tool.input_schema.get(NATIVE_SEARCH_MARKER)
+    return value if isinstance(value, str) else None
+
+
+def _function_tools(tools: list[ToolSpec]) -> list[ToolSpec]:
+    return [t for t in tools if _native(t) is None]
+
+
 def anthropic_body(request: ProviderTurnRequest, *, cache: bool) -> dict[str, Any]:
     system: dict[str, Any] = {"type": "text", "text": request.system}
     if cache:
@@ -79,6 +94,8 @@ def anthropic_body(request: ProviderTurnRequest, *, cache: bool) -> dict[str, An
                 blocks.append(
                     {"type": "tool_use", "id": block.id, "name": block.name, "input": block.input}
                 )
+            elif isinstance(block, ServerToolBlock):
+                blocks.append(dict(block.block))
             else:
                 item: dict[str, Any] = {
                     "type": "tool_result",
@@ -89,7 +106,7 @@ def anthropic_body(request: ProviderTurnRequest, *, cache: bool) -> dict[str, An
                     item["is_error"] = True
                 blocks.append(item)
         messages.append({"role": message.role, "content": blocks})
-    if cache and messages:
+    if cache and messages and messages[-1]["content"][-1].get("type") not in SERVER_BLOCK_TYPES:
         # Breakpoint 2 rolls forward with the conversation so each turn reads the
         # previous turn's cache entry.
         messages[-1]["content"][-1]["cache_control"] = EPHEMERAL
@@ -99,7 +116,9 @@ def anthropic_body(request: ProviderTurnRequest, *, cache: bool) -> dict[str, An
             "max_tokens": request.max_output_tokens,
             "system": [system],
             "tools": [
-                {"name": t.name, "description": t.description, "input_schema": t.input_schema}
+                {"type": kind, "name": "web_search", "max_uses": NATIVE_SEARCH_MAX_USES}
+                if (kind := _native(t))
+                else {"name": t.name, "description": t.description, "input_schema": t.input_schema}
                 for t in request.tools
             ],
             "messages": messages,
@@ -123,11 +142,14 @@ def parse_anthropic(data: dict[str, Any]) -> tuple[list[ContentBlock], StopReaso
     cached = raw.get("cache_read_input_tokens") or 0
     created = raw.get("cache_creation_input_tokens") or 0
     base = raw.get("input_tokens")
+    server = raw.get("server_tool_use") or {}
+    searches = server.get("web_search_requests") if isinstance(server, dict) else None
     usage = TurnUsage(
         input_tokens=None if base is None else base + cached + created,
         output_tokens=raw.get("output_tokens"),
         cached_input_tokens=cached,
         cache_creation_input_tokens=created,
+        server_tool_requests=searches if isinstance(searches, int) and searches > 0 else None,
     )
     stop = _ANTHROPIC_STOP.get(str(data.get("stop_reason")))
     if stop is None:
@@ -141,7 +163,10 @@ def parse_anthropic(data: dict[str, Any]) -> tuple[list[ContentBlock], StopReaso
             if not isinstance(block.get("input"), dict):
                 raise InvalidTurnError("tool_use input is not an object")
             content.append(ToolUseBlock(id=block["id"], name=block["name"], input=block["input"]))
-        # Thinking/server-tool blocks are not requested by Nova and are not replayed.
+        elif kind in SERVER_BLOCK_TYPES:
+            # Native web search (F-04a): kept whole so the next request can replay it.
+            content.append(ServerToolBlock(block=dict(block)))
+        # Thinking blocks are not requested by Nova and are not replayed.
     return content, stop, usage
 
 
@@ -202,7 +227,7 @@ def chat_body(request: ProviderTurnRequest) -> dict[str, Any]:
                         "parameters": t.input_schema,
                     },
                 }
-                for t in request.tools
+                for t in _function_tools(request.tools)
             ],
         }
     )
@@ -279,6 +304,8 @@ def responses_body(request: ProviderTurnRequest) -> dict[str, Any]:
                         "arguments": json.dumps(block.input),
                     }
                 )
+            elif isinstance(block, ServerToolBlock):
+                continue  # only Anthropic runs server tools
             else:
                 output = ("[error] " if block.is_error else "") + block.content
                 items.append(
@@ -299,7 +326,7 @@ def responses_body(request: ProviderTurnRequest) -> dict[str, Any]:
                     "parameters": t.input_schema,
                     "strict": False,
                 }
-                for t in request.tools
+                for t in _function_tools(request.tools)
             ],
         }
     )

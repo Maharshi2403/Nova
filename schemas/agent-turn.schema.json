@@ -25,8 +25,17 @@
         "content": {"type": "string"}, "is_error": {"type": "boolean"}
       }
     },
+    "server_tool_block": {
+      "description": "A block the provider ran itself (Anthropic server_tool_use or web_search_tool_result), replayed unchanged. Assistant messages only.",
+      "type": "object", "additionalProperties": false, "required": ["type", "block"],
+      "properties": {
+        "type": {"const": "server_tool"},
+        "block": {"type": "object", "required": ["type"], "properties": {"type": {"enum": ["server_tool_use", "web_search_tool_result"]}}}
+      }
+    },
     "block": {"oneOf": [
-      {"$ref": "#/$defs/text_block"}, {"$ref": "#/$defs/tool_use_block"}, {"$ref": "#/$defs/tool_result_block"}
+      {"$ref": "#/$defs/text_block"}, {"$ref": "#/$defs/tool_use_block"}, {"$ref": "#/$defs/tool_result_block"},
+      {"$ref": "#/$defs/server_tool_block"}
     ]},
     "message": {
       "type": "object", "additionalProperties": false, "required": ["role", "content"],
@@ -49,7 +58,8 @@
         "input_tokens": {"type": ["integer", "null"], "minimum": 0},
         "output_tokens": {"type": ["integer", "null"], "minimum": 0},
         "cached_input_tokens": {"type": ["integer", "null"], "minimum": 0},
-        "cache_creation_input_tokens": {"type": ["integer", "null"], "minimum": 0}
+        "cache_creation_input_tokens": {"type": ["integer", "null"], "minimum": 0},
+        "server_tool_requests": {"type": ["integer", "null"], "minimum": 0}
       }
     },
     "turn_request": {

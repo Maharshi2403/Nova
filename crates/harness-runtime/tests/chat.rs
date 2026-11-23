@@ -1648,3 +1648,83 @@ async fn reviewers_run_on_another_provider_when_one_is_connected() {
         "the reviewer ran on the other provider"
     );
 }
+
+/// Use an Anthropic provider (official endpoint; these tests never send) with native search.
+fn anthropic_native(f: &Fixture) {
+    let path = f.data.join("providers.json");
+    let mut settings: Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    settings["providers"][0]["kind"] = "anthropic".into();
+    settings["providers"][0]["base_url"] = "https://api.anthropic.com/v1".into();
+    std::fs::write(&path, settings.to_string()).unwrap();
+    std::fs::write(
+        f.data.join("search.json"),
+        json!({"backend":"native"}).to_string(),
+    )
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn native_search_is_offered_only_to_teams_without_profile_access() {
+    let f = fixture(1, "NOVA_CHAT_KEY_NATIVE").await;
+    anthropic_native(&f);
+    let dev = ChatSession::open(options(&f, true, None), None).unwrap();
+    assert!(
+        dev.offered_tools()
+            .contains(&"web.search.native".to_owned())
+    );
+    assert!(!dev.offered_tools().contains(&"web.search".to_owned()));
+    let mut opts = options(&f, true, None);
+    opts.team = Some("explain".into());
+    let explain = ChatSession::open(opts, None).unwrap();
+    assert!(
+        !explain
+            .offered_tools()
+            .iter()
+            .any(|t| t.starts_with("web.search"))
+    );
+    assert!(
+        explain
+            .warnings
+            .iter()
+            .any(|w| w.contains("native web search is off for the explain team")),
+        "{:?}",
+        explain.warnings
+    );
+    std::fs::create_dir_all(f.repo.join(".nova")).unwrap();
+    std::fs::write(
+        f.repo.join(".nova/settings.json"),
+        json!({"permissions":{"deny":["WebSearch"]}}).to_string(),
+    )
+    .unwrap();
+    let denied = ChatSession::open(options(&f, true, None), None).unwrap();
+    assert!(
+        !denied
+            .offered_tools()
+            .iter()
+            .any(|t| t.starts_with("web.search"))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn native_search_needs_an_anthropic_model() {
+    let f = fixture(1, "NOVA_CHAT_KEY_NATIVE_COMPAT").await;
+    std::fs::write(
+        f.data.join("search.json"),
+        json!({"backend":"native"}).to_string(),
+    )
+    .unwrap();
+    let session = ChatSession::open(options(&f, true, None), None).unwrap();
+    assert!(
+        !session
+            .offered_tools()
+            .iter()
+            .any(|t| t.starts_with("web.search"))
+    );
+    assert!(
+        session
+            .warnings
+            .iter()
+            .any(|w| w.contains("needs an Anthropic model"))
+    );
+}

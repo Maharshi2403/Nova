@@ -44,7 +44,16 @@ pub enum ContentBlock {
         #[serde(default)]
         is_error: bool,
     },
+    /// A block a provider ran itself (Anthropic `server_tool_use` and
+    /// `web_search_tool_result`). Kept opaque and replayed unchanged; only assistants
+    /// produce it (F-04a).
+    ServerTool {
+        block: Map<String, Value>,
+    },
 }
+
+/// Provider block types that may travel as [`ContentBlock::ServerTool`].
+pub const SERVER_BLOCK_TYPES: [&str; 2] = ["server_tool_use", "web_search_tool_result"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -90,6 +99,9 @@ pub struct TurnUsage {
     pub cached_input_tokens: Option<u64>,
     #[serde(default)]
     pub cache_creation_input_tokens: Option<u64>,
+    /// Searches and other tool calls the provider ran (billed per request).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_tool_requests: Option<u64>,
 }
 
 /// Worker -> Rust, as the arguments of `model.turn`.
@@ -242,6 +254,18 @@ fn check_block(index: usize, role: Role, block: &ContentBlock) -> Result<(), Con
             if content.len() > MAX_BLOCK_BYTES {
                 return fail("tool_result too large");
             }
+        }
+        (Role::Assistant, ContentBlock::ServerTool { block }) => {
+            let kind = block.get("type").and_then(Value::as_str).unwrap_or("");
+            if !SERVER_BLOCK_TYPES.contains(&kind) {
+                return fail("unknown server tool block");
+            }
+            if serde_json::to_vec(block).map_or(true, |v| v.len() > MAX_BLOCK_BYTES) {
+                return fail("server tool block too large");
+            }
+        }
+        (Role::User, ContentBlock::ServerTool { .. }) => {
+            return fail("user cannot send server tool blocks");
         }
         (Role::User, ContentBlock::ToolUse { .. }) => return fail("user cannot send tool_use"),
         (Role::Assistant, ContentBlock::ToolResult { .. }) => {

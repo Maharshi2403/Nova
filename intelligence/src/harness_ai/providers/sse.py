@@ -144,7 +144,7 @@ def assemble_anthropic(events: list[Event]) -> dict[str, Any]:
         elif kind == "content_block_start":
             index = int(payload["index"])
             blocks[index] = dict(payload.get("content_block") or {})
-            if blocks[index].get("type") == "tool_use":
+            if blocks[index].get("type") in ("tool_use", "server_tool_use"):
                 partial[index] = ""
         elif kind == "content_block_delta":
             index = int(payload["index"])

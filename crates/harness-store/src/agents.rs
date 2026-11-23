@@ -164,6 +164,7 @@ async fn insert_messages(
                 ContentBlock::Text { .. } => "text",
                 ContentBlock::ToolUse { .. } => "tool_use",
                 ContentBlock::ToolResult { .. } => "tool_result",
+                ContentBlock::ServerTool { .. } => "server_tool",
             };
             let json = serde_json::to_string(block)?;
             sqlx::query("INSERT INTO transcript_blocks(agent_id,seq,block_index,role,kind,json,bytes) VALUES(?,?,?,?,?,?,?)").bind(id).bind(start + offset as i64).bind(index as i64).bind(role).bind(kind).bind(&json).bind(json.len() as i64).execute(&mut **tx).await?;

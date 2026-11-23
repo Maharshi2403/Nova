@@ -17,7 +17,7 @@ from typing import Any, Literal
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, ValidationError
 
-from harness_ai.agent_types import ToolSpec
+from harness_ai.agent_types import NATIVE_SEARCH_MARKER, NATIVE_SEARCH_TOOL, ToolSpec
 from harness_ai.assignment import ToolResponse
 from harness_ai.broker_stdio import Tool, call_tool
 
@@ -414,11 +414,21 @@ SPECS: dict[str, tuple[str, type[_Input], str]] = {
 
 def tool_specs(allowed_broker_tools: list[str]) -> list[ToolSpec]:
     """Offer only tools whose broker operation Rust granted for this assignment."""
-    return [
+    specs = [
         ToolSpec(name=name, description=description, input_schema=_schema(model))
         for name, (broker, model, description) in SPECS.items()
         if not broker or broker in allowed_broker_tools
     ]
+    if "web.search.native" in allowed_broker_tools:
+        # F-04a: the provider runs this search itself; the adapter sends its own tool type.
+        specs.append(
+            ToolSpec(
+                name="web_search",
+                description="Search the web (run by the model provider).",
+                input_schema={"type": "object", NATIVE_SEARCH_MARKER: NATIVE_SEARCH_TOOL},
+            )
+        )
+    return specs
 
 
 @dataclass

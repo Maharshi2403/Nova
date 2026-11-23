@@ -2158,3 +2158,28 @@ where the reviewer runs on a second provider.
 - CLI: `NOVA_ALLOW_PRIVATE_NETWORK_FOR_TESTS=1` lets WebFetch reach loopback fixtures
   (test-only).
 Result: scripted pass rate 1.0 (11/11). Tests: 3 Python tests of the runner.
+
+## F-04a: Native Anthropic web search (opt-in)
+
+- Contract: new `ContentBlock::ServerTool { block }` (assistant only; `server_tool_use`
+  or `web_search_tool_result`) in Rust, Python and `schemas/agent-turn.schema.json`, and
+  `TurnUsage.server_tool_requests`. Store migration 0015 allows the `server_tool` kind.
+  Compaction renders these blocks.
+- Python: a granted `web.search.native` adds a marked `web_search` spec, which the
+  Anthropic body sends as `{"type":"web_search_20250305","name":"web_search","max_uses":5}`.
+  Chat Completions and Responses drop it and any server blocks. Responses and streams
+  keep server blocks whole, `server_tool_use` input is assembled from deltas, and the
+  search count is read from usage. The loop resumes `pause_turn` with nothing appended
+  (at most 5 times).
+- Rust: a turn with nothing appended may continue a paused assistant message that holds
+  a server block; the new content joins that message. Stored (daemon) transcripts
+  refuse this. Turns offering native search reserve 5 × $0.01; each reported search
+  costs $0.01.
+- Chat offers it only when `search.json` says `native`, the model's provider is
+  Anthropic, the team reads no profile, the team allows WebSearch and no deny rule
+  blocks it; otherwise a warning says why. Provider searches count as web use for the
+  citation checker and show as `WebSearch(<query> (provider))`.
+- `nova search set native`.
+Not run against the real API (the Anthropic endpoint is pinned to the official URL).
+Tests: contract validation, the seeded continuation, reservation, Python body, parse,
+stream and pause_turn tests, chat gating (team profile, non-Anthropic model, deny rule).

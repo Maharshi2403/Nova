@@ -93,6 +93,18 @@ pub fn render_history(history: &[AgentMessage]) -> String {
                     if *is_error { "error" } else { "result" },
                     clip_middle(content, MAX_RESULT_BYTES)
                 ),
+                ContentBlock::ServerTool { block } => {
+                    match block.get("type").and_then(Value::as_str) {
+                        Some("server_tool_use") => format!(
+                            "[{who} web search] {}",
+                            clip(
+                                &block.get("input").map(Value::to_string).unwrap_or_default(),
+                                1024
+                            )
+                        ),
+                        _ => "[web search results]".to_owned(),
+                    }
+                }
             });
         }
     }
@@ -160,7 +172,7 @@ pub fn facts(history: &[AgentMessage]) -> String {
                         feedback = Some(text);
                     }
                 }
-                ContentBlock::Text { .. } => {}
+                ContentBlock::Text { .. } | ContentBlock::ServerTool { .. } => {}
             }
         }
     }

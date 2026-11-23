@@ -422,8 +422,35 @@ impl ChatSession {
                     .any(|t| crate::teams::broker_names(t).contains(&broker))
             })
         };
-        if search.is_some() && team_allows("web.search") {
-            tools.push("web.search".into());
+        match &search {
+            // Native search (F-04a): the provider runs the queries, so Rust cannot screen
+            // them. Only for Anthropic models, and only for teams that read no profile.
+            Some(config) if config.backend == "native" => {
+                let anthropic = live_config.providers.get(&model_provider)
+                    == Some(&crate::provider_config::ProviderKind::Anthropic);
+                let denied =
+                    matches!(
+                        PermissionEngine::new(permissions.clone(), true)
+                            .map(|e| e.decide_with_grant("WebSearch", &json!({}), false)),
+                        Ok(PermissionDecision::Deny { .. })
+                    );
+                if !team_allows("web.search") || denied {
+                } else if !anthropic {
+                    warnings.push(
+                        "native web search needs an Anthropic model; WebSearch is off".into(),
+                    );
+                } else if !team.profile.is_empty() {
+                    warnings.push(format!(
+                        "native web search is off for the {} team because it reads your \
+                         profile; use `nova search set brave` for screened searches",
+                        team.name
+                    ));
+                } else {
+                    tools.push("web.search.native".into());
+                }
+            }
+            Some(_) if team_allows("web.search") => tools.push("web.search".into()),
+            _ => {}
         }
         if !team.profile.is_empty() {
             tools.extend(["profile.read".to_owned(), "profile.update".to_owned()]);
@@ -783,6 +810,11 @@ impl ChatSession {
             .map_err(|e| e.to_string())?;
         std::fs::write(dir.join(format!("{name}.json")), bytes)
             .map_err(|e| format!("web cache: {e}"))
+    }
+
+    /// Broker tools this session offers the agent.
+    pub fn offered_tools(&self) -> &[String] {
+        &self.tools
     }
 
     pub fn model_name(&self) -> &str {
@@ -1598,6 +1630,14 @@ impl ToolBroker for ChatBroker<'_> {
                     .filter(|_| request.tool == "model.turn")
                     .and_then(|r| serde_json::from_value::<TurnResult>(r.clone()).ok())
                 {
+                    if turn.content.iter().any(|b| {
+                        matches!(b, ContentBlock::ServerTool { block }
+                            if block.get("type").and_then(Value::as_str) == Some("server_tool_use"))
+                    }) {
+                        self.session.activity.push(crate::checks::Activity::Web {
+                            url: "search:native".into(),
+                        });
+                    }
                     for block in &turn.content {
                         match block {
                             ContentBlock::Text { text } if !text.trim().is_empty() => {
@@ -1605,6 +1645,18 @@ impl ToolBroker for ChatBroker<'_> {
                             }
                             ContentBlock::ToolUse { name, input, .. } => {
                                 self.ui.tool_call(name, &summarize_call(name, input))
+                            }
+                            ContentBlock::ServerTool { block }
+                                if block.get("type").and_then(Value::as_str)
+                                    == Some("server_tool_use") =>
+                            {
+                                let query = block
+                                    .get("input")
+                                    .and_then(|i| i.get("query"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("");
+                                self.ui
+                                    .tool_call("WebSearch", &format!("{query} (provider)"));
                             }
                             _ => {}
                         }

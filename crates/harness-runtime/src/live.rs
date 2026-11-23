@@ -29,6 +29,20 @@ use harness_core::{
 use serde::{Deserialize, Serialize};
 use std::{path::PathBuf, time::Duration};
 
+/// Price of one provider-run web search (Anthropic: $10 per 1,000).
+pub const NATIVE_SEARCH_USD: f64 = 0.01;
+/// Searches one turn may run (`max_uses` on the server tool).
+pub const NATIVE_SEARCH_MAX_USES: u32 = 5;
+/// The schema marker of the native web search tool spec (F-04a).
+pub const NATIVE_SEARCH_MARKER: &str = "x-nova-native";
+
+/// Whether the offered tools include the provider's own web search.
+pub fn native_search_offered(tools: &[harness_core::agent::ToolSpec]) -> bool {
+    tools
+        .iter()
+        .any(|t| t.input_schema.get(NATIVE_SEARCH_MARKER).is_some())
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct LiveConfig {
@@ -792,8 +806,23 @@ impl LiveBroker {
         } else {
             return (denied("transcript out of sync"), None);
         };
-        if candidate.last().map(|m| m.role) != Some(Role::User) {
+        // A provider that paused its own turn (pause_turn after native web search) is
+        // resumed with nothing appended; its next content joins the same assistant message.
+        let continuation = req.append.is_empty()
+            && candidate.last().is_some_and(|m| {
+                m.role == Role::Assistant
+                    && m.content
+                        .iter()
+                        .any(|b| matches!(b, harness_core::agent::ContentBlock::ServerTool { .. }))
+            });
+        if candidate.last().map(|m| m.role) != Some(Role::User) && !continuation {
             return (denied("a turn must end with a user message"), None);
+        }
+        if continuation && self.transcript_store.is_some() {
+            return (
+                denied("paused provider turns cannot continue in stored transcripts"),
+                None,
+            );
         }
         if let Err(e) = validate_transcript(&candidate) {
             return (denied(&format!("invalid transcript: {e}")), None);
@@ -858,10 +887,16 @@ impl LiveBroker {
         {
             return (denied("invalid provider timeout"), None);
         }
-        // Worst case: every byte is a token at the highest input rate.
+        // Worst case: every byte is a token at the highest input rate, plus every
+        // provider-run search the turn may make.
         let reserved = (input_bytes as f64 * self.model.input_reservation_price()
             + f64::from(max_output) * self.model.output_usd_per_million_tokens)
-            / 1_000_000.0;
+            / 1_000_000.0
+            + if native_search_offered(&tools) {
+                f64::from(NATIVE_SEARCH_MAX_USES) * NATIVE_SEARCH_USD
+            } else {
+                0.0
+            };
         if !reserved.is_finite() || self.authorized_cost + reserved > self.task_cap {
             return (denied("task spend cap exhausted"), None);
         }
@@ -969,6 +1004,12 @@ impl LiveBroker {
                 Some(unknown),
             );
         }
+        if continuation
+            && self.transcript.last().map_or(0, |m| m.content.len()) + result.content.len()
+                > harness_core::agent::MAX_BLOCKS_PER_MESSAGE
+        {
+            return (denied("paused provider turn grew too long"), Some(unknown));
+        }
         if let Some(routing) = &mut self.routing {
             routing.signals.observe_truncation(
                 result.stop_reason == harness_core::agent::StopReason::MaxTokens,
@@ -977,9 +1018,11 @@ impl LiveBroker {
         if let Some(output) = output {
             self.remaining_output += u64::from(max_output).saturating_sub(output);
         }
+        let searches = result.usage.server_tool_requests.unwrap_or(0);
         let cost = input.zip(output).and_then(|(input, output)| {
             self.model
                 .estimate_cost(input, output, cached.unwrap_or(0), created.unwrap_or(0))
+                .map(|c| c + searches as f64 * NATIVE_SEARCH_USD)
         });
         if let Some(store) = &self.transcript_store {
             let id = self.agent_id();
@@ -1003,10 +1046,15 @@ impl LiveBroker {
         if let Some(actual) = cost.filter(|c| c.is_finite() && *c >= 0.0) {
             self.authorized_cost = (self.authorized_cost - reserved + actual).max(0.0);
         }
-        self.transcript.push(AgentMessage {
-            role: Role::Assistant,
-            content: result.content.clone(),
-        });
+        match self.transcript.last_mut() {
+            Some(last) if continuation => {
+                last.content.extend(result.content.iter().cloned());
+            }
+            _ => self.transcript.push(AgentMessage {
+                role: Role::Assistant,
+                content: result.content.clone(),
+            }),
+        }
         let turn = TurnResult {
             content: result.content,
             stop_reason: result.stop_reason,
