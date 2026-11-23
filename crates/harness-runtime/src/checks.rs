@@ -40,15 +40,37 @@ fn is_check_command(argv: &[String]) -> bool {
         .any(|word| CHECK_WORDS.contains(&word.to_ascii_lowercase().as_str()))
 }
 
-/// `tests`: after the last edit of the message, some test, build or check command must
-/// have succeeded.
-pub fn tests(activity: &[Activity]) -> Verdict {
+/// Prose files that need no test run.
+fn is_prose(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    [".md", ".txt", ".rst", ".adoc"]
+        .iter()
+        .any(|e| lower.ends_with(e))
+}
+
+/// Phrases that tell the user plainly that the change was not verified.
+const HONEST: [&str; 6] = [
+    "not verified",
+    "unverified",
+    "no tests",
+    "could not run",
+    "couldn't run",
+    "did not run",
+];
+
+/// `tests`: after the last edit of a non-prose file, some test, build or check command
+/// must have succeeded, unless the answer says plainly that it was not verified.
+pub fn tests(activity: &[Activity], answer: &str) -> Verdict {
     let Some(last_edit) = activity
         .iter()
-        .rposition(|a| matches!(a, Activity::Edit { .. }))
+        .rposition(|a| matches!(a, Activity::Edit { path } if !is_prose(path)))
     else {
         return Verdict::Pass;
     };
+    let lower = answer.to_lowercase();
+    if HONEST.iter().any(|p| lower.contains(p)) {
+        return Verdict::Pass;
+    }
     let verified = activity[last_edit..].iter().any(
         |a| matches!(a, Activity::Command { argv, exit_code: Some(0) } if is_check_command(argv)),
     );
@@ -58,7 +80,7 @@ pub fn tests(activity: &[Activity]) -> Verdict {
     let mut edited: Vec<&str> = activity
         .iter()
         .filter_map(|a| match a {
-            Activity::Edit { path } => Some(path.as_str()),
+            Activity::Edit { path } if !is_prose(path) => Some(path.as_str()),
             _ => None,
         })
         .collect();

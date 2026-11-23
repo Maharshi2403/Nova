@@ -2124,3 +2124,21 @@ where the learning profile reaches the model and an approved update is saved.
   made the next turn fail after ResumeSave or ProfileUpdate changed the profile.
 Tests: `crates/harness-runtime/tests/career.rs` (5) and 2 chat tests (the whole flow with
 a computed 75/100 and a rejected invented number; career tools stay with the career team).
+
+## S-01: Dev team upgrades
+
+- The dev team now has checker `tests`, and its prompt asks it to reproduce bugs with a
+  failing test first, to run the tests after code changes or say plainly that the
+  change is unverified, and to use reviewers for non-trivial and security-relevant
+  changes.
+- New dev roles: `test-writer` (writes and runs tests in the project's style, no
+  non-test changes) and `security-reviewer` (strong tier, read-only, VERDICT line).
+- `checks::tests` ignores prose files (md, txt, rst, adoc) and passes an answer that says
+  plainly that the change was not verified.
+- Cross-provider review: `reviewer` and `security-reviewer` subagents in chat run on the
+  connected model from another provider whose output price is closest to the tier's
+  model, when one exists; the routing reason says so.
+- Not done: the plan-scope check (PresentPlan has no file list) and S-02's repo map
+  (needs a live eval baseline first). See the handover.
+Tests: checker prose and honesty cases, the dev team's roles and checker, a chat test
+where the reviewer runs on a second provider.

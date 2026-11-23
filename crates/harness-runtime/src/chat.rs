@@ -518,7 +518,7 @@ impl ChatSession {
         use crate::{checks, teams::Checker};
         match self.team.checker {
             Checker::None => checks::Verdict::Pass,
-            Checker::Tests => checks::tests(&self.activity),
+            Checker::Tests => checks::tests(&self.activity, answer),
             Checker::Citations => {
                 let used_web = self
                     .activity

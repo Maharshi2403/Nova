@@ -1393,11 +1393,11 @@ fn checked_team(f: &Fixture) -> ChatOptions {
 async fn the_tests_checker_sends_the_agent_back_until_a_check_passes() {
     let (port, seen) = fake(vec![
         (
-            call("Write", json!({"file_path":"NOTE.md","content":"hi\n"})),
+            call("Write", json!({"file_path":"note.py","content":"hi\n"})),
             0,
         ),
         (say("done"), 0),
-        (call("Bash", json!({"command":"test -f NOTE.md"})), 0),
+        (call("Bash", json!({"command":"test -f note.py"})), 0),
         (say("verified"), 0),
     ])
     .await;
@@ -1413,7 +1413,7 @@ async fn the_tests_checker_sends_the_agent_back_until_a_check_passes() {
     let feedback = seen[2]["messages"].to_string();
     assert!(
         feedback.contains("Nova checked your answer (round 1 of 2)")
-            && feedback.contains("NOTE.md"),
+            && feedback.contains("note.py"),
         "{feedback}"
     );
 }
@@ -1422,7 +1422,7 @@ async fn the_tests_checker_sends_the_agent_back_until_a_check_passes() {
 async fn exhausted_checks_mark_the_answer_unverified() {
     let (port, seen) = fake(vec![
         (
-            call("Write", json!({"file_path":"NOTE.md","content":"hi\n"})),
+            call("Write", json!({"file_path":"note.py","content":"hi\n"})),
             0,
         ),
         (say("done"), 0),
@@ -1605,5 +1605,46 @@ async fn career_tools_belong_to_the_career_team() {
     assert!(
         !tools.iter().any(|t| t == "MatchScore" || t == "ResumeSave"),
         "{tools:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reviewers_run_on_another_provider_when_one_is_connected() {
+    let (port, seen) = fake(vec![
+        (
+            call(
+                "Task",
+                json!({"description":"review","prompt":"Review the change in a.txt","subagent_type":"reviewer"}),
+            ),
+            0,
+        ),
+        (say("VERDICT: approve"), 0),
+        (say("Reviewed."), 0),
+    ])
+    .await;
+    let f = fixture(port, "NOVA_CHAT_KEY_CROSS_REVIEW").await;
+    let path = f.data.join("providers.json");
+    let mut settings: Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    settings["providers"].as_array_mut().unwrap().push(json!({
+        "id":"other","kind":"compatible","base_url":format!("http://127.0.0.1:{port}/v1"),
+        "credential":{"source":"environment","variable":"NOVA_CHAT_KEY_CROSS_REVIEW"}}));
+    settings["models"].as_array_mut().unwrap().push(json!({
+        "id":"other/peer","provider":"other","model_id":"peer","display_name":"peer",
+        "context_window":64000,"max_output_tokens":4000,"input_usd_per_million_tokens":1.0,
+        "output_usd_per_million_tokens":2.0,"structured_output":true,"tier":"medium",
+        "metadata_source":"test"}));
+    std::fs::write(&path, settings.to_string()).unwrap();
+    let mut session = ChatSession::open(options(&f, true, None), None).unwrap();
+    let reply = session
+        .send("review my change", &mut Ui::default(), idle())
+        .await
+        .unwrap();
+    assert_eq!(reply.text, "Reviewed.");
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen[0]["model"], "mid");
+    assert_eq!(
+        seen[1]["model"], "peer",
+        "the reviewer ran on the other provider"
     );
 }

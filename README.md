@@ -54,7 +54,10 @@ works, a status line shows what it is doing: the in-progress todo (with `2/5 tas
 or the running tool, plus elapsed time. Todo lists render as a ☐/◼/☒ checklist, and each
 tool call is printed as it runs with its result below it.
 
-**Teams.** Each session runs as a team. Built in: `dev` (software development) and
+**Teams.** Each session runs as a team. Built in: `dev` (software development: it reproduces bugs with a failing test first,
+must pass a test, build or check run after changing code unless it says plainly the change
+is unverified, and has `reviewer`, `security-reviewer` and `test-writer` subagents;
+reviewers run on another connected provider's model when there is one) and
 `research` (answers from several web sources; it starts parallel searcher subagents for
 bigger questions and a critic for contested ones, and every citation must quote a page
 it fetched: Nova checks each quote against the page and sends the answer back when one

@@ -431,10 +431,22 @@ the next turn after ResumeSave or ProfileUpdate.
 - Chat scope check: after a PresentPlan is approved, edits outside the plan's files ask
   again, reusing the daemon's `diff_gate` logic.
 
+**S-01 status: done** (see PROGRESS.md). Differences: the planner stays the built-in
+plan mode rather than a role. "Test-first" is in the dev prompt; the checker cannot
+prove after the fact that a test failed before the fix, so it enforces a passing check
+after the last code edit. It ignores prose files and accepts an answer that says
+plainly the change was not verified. The plan-scope check in chat was not built:
+PresentPlan carries only markdown, not a file list. Adding `files` to PresentPlan is
+the follow-up. Cross-provider review picks the connected model from another provider
+whose output price is closest to the tier's model.
+
 **S-02 Repo map (measure first).** Depends S-01, F-09.
 - `RepoMap` tool: file tree plus top-level symbols per file (regex per language; no
   tree-sitter at first), cached by git tree hash, ≤ 8k tokens. Ship it only if the dev
   evals show fewer turns or tokens at an equal pass rate.
+- **Status: not built, on purpose.** Its own acceptance rule needs live dev evals that
+  show a gain, and live evals need the user's authorization and paid calls. Do it after
+  a live baseline exists (`intelligence/evals/answers.py --mode live`).
 
 ## 5. Model and cost defaults
 

@@ -17,7 +17,9 @@ fn the_builtin_dev_team_loads() {
     assert!(warnings.is_empty(), "{warnings:?}");
     let dev = teams.iter().find(|t| t.name == "dev").unwrap();
     assert_eq!(dev.source, "built-in");
-    assert_eq!(dev.checker, Checker::None);
+    assert_eq!(dev.checker, Checker::Tests);
+    let roles: Vec<&str> = dev.roles.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(roles, ["test-writer", "security-reviewer"]);
     assert!(dev.prompt.contains("software development team"));
     assert!(dev.keywords.contains(&"bug".to_owned()));
 }

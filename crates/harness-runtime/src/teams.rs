@@ -60,7 +60,20 @@ type Builtin = (
     &'static [(&'static str, &'static str)],
 );
 const BUILTIN: &[Builtin] = &[
-    ("dev", include_str!("../teams/dev/team.md"), &[]),
+    (
+        "dev",
+        include_str!("../teams/dev/team.md"),
+        &[
+            (
+                "test-writer.md",
+                include_str!("../teams/dev/agents/test-writer.md"),
+            ),
+            (
+                "security-reviewer.md",
+                include_str!("../teams/dev/agents/security-reviewer.md"),
+            ),
+        ],
+    ),
     (
         "research",
         include_str!("../teams/research/team.md"),

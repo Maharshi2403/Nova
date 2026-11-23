@@ -292,6 +292,15 @@ fn prepare(
         })
         .filter(|m| session.connection_for(&m.provider).is_ok())
         .unwrap_or(parent_model);
+    // Reviewers run on another provider's model when one is connected, so a change is
+    // not judged by the model family that wrote it.
+    let cross = if matches!(def.name.as_str(), "reviewer" | "security-reviewer") {
+        cross_provider(session, &model)
+    } else {
+        None
+    };
+    let reviewed_elsewhere = cross.is_some();
+    let model = cross.unwrap_or(model);
     let connection = session.connection_for(&model.provider)?;
     let (key, profile) = (connection.key.clone(), connection.profile.clone());
     let mut task = session_task(cap, session.team.use_case)?;
@@ -303,10 +312,15 @@ fn prepare(
         tier,
         model: model.id.clone(),
         reason: format!(
-            "subagent {} at the {} tier (parent {})",
+            "subagent {} at the {} tier (parent {}){}",
             def.name,
             tier.as_str(),
-            parent_tier.as_str()
+            parent_tier.as_str(),
+            if reviewed_elsewhere {
+                ", on another provider for an independent review"
+            } else {
+                ""
+            }
         ),
         score: 0,
     };
@@ -361,6 +375,36 @@ fn prepare(
         inner,
         start,
     })
+}
+
+/// A connected model from a different provider whose output price is closest to
+/// `model`'s (a proxy for its capability class).
+fn cross_provider(
+    session: &mut ChatSession,
+    model: &harness_core::registry::ModelDefinition,
+) -> Option<harness_core::registry::ModelDefinition> {
+    let candidates: Vec<harness_core::registry::ModelDefinition> = session
+        .live
+        .routing_policy()?
+        .1
+        .models
+        .iter()
+        .filter(|m| m.provider != model.provider && m.available && m.structured_output)
+        .cloned()
+        .collect();
+    let mut best: Option<harness_core::registry::ModelDefinition> = None;
+    for candidate in candidates {
+        if session.connection_for(&candidate.provider).is_err() {
+            continue;
+        }
+        let gap = |m: &harness_core::registry::ModelDefinition| {
+            (m.output_usd_per_million_tokens - model.output_usd_per_million_tokens).abs()
+        };
+        if best.as_ref().is_none_or(|b| gap(&candidate) < gap(b)) {
+            best = Some(candidate);
+        }
+    }
+    best
 }
 
 /// Run one child agent to completion in its own worker process.
