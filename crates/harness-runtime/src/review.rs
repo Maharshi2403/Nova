@@ -1,4 +1,4 @@
-//! Reviewer stage (HANDOVER_V3 CC-18). After acceptance checks pass, Rust starts a
+//! Reviewer stage (CC-18). After acceptance checks pass, Rust starts a
 //! read-only reviewer subagent on the diff. Requested changes go back into the
 //! coder's transcript for at most [`MAX_CHANGE_ROUNDS`] rounds; risky diffs that stay
 //! unresolved need a human (`review_required`).
@@ -31,7 +31,7 @@ impl ReviewMode {
     }
 }
 
-/// The reviewer's tier: strong for high-risk diffs (HANDOVER_V3 §4 role table).
+/// The reviewer's tier: strong for high-risk diffs.
 pub fn reviewer_tier(risk: Risk) -> harness_core::routing_tiers::ModelTier {
     use harness_core::routing_tiers::ModelTier;
     if risk == Risk::High {

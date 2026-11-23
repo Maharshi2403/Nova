@@ -5,20 +5,20 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand};
 mod chat;
 mod desktop;
-// Wave 1 of the Claude Code-style input layer; wired into `nova chat` next.
-#[allow(dead_code)]
 mod editor;
 mod providers;
 mod settings;
 mod startup;
-#[allow(dead_code)]
 mod term;
 mod ui;
 
 /// Nova — your local coding agent. Run `nova` in a repository to start chatting.
 #[derive(Parser, Debug)]
-#[command(name = "nova", version, about)]
+#[command(name = "nova", version, about, subcommand_precedence_over_arg = true)]
 struct Cli {
+    /// Start chat with this message (with `-p`, the headless prompt).
+    #[arg(value_name = "PROMPT")]
+    prompt: Option<String>,
     /// Print the API response as stable JSON.
     #[arg(long)]
     json: bool,
@@ -27,7 +27,7 @@ struct Cli {
     daemon_dir: Option<PathBuf>,
     /// Run one prompt headlessly in the current repository and print the result
     /// (`-` reads the prompt from stdin).
-    #[arg(short = 'p', long = "print", value_name = "PROMPT")]
+    #[arg(short = 'p', long = "print", value_name = "PROMPT", num_args = 0..=1, default_missing_value = "-")]
     print: Option<String>,
     /// Output of `-p`: text, json, or stream-json (one JSON event per line).
     #[arg(long, value_enum, default_value = "text")]
@@ -41,9 +41,34 @@ struct Cli {
     /// Registry model id, e.g. anthropic/claude-sonnet-5-5 (`-p` and `chat`).
     #[arg(long, global = true)]
     model: Option<String>,
-    /// Continue a saved session (`-p`).
-    #[arg(long)]
+    /// Resume a saved session; with no id, pick one.
+    #[arg(short = 'r', long, num_args = 0..=1, default_missing_value = "")]
     resume: Option<String>,
+    /// Continue the most recent session in this repository.
+    #[arg(short = 'c', long = "continue")]
+    continue_last: bool,
+    /// Tool rules to allow without asking, e.g. "Bash(git *),Edit".
+    #[arg(
+        long = "allowedTools",
+        alias = "allowed-tools",
+        global = true,
+        value_delimiter = ','
+    )]
+    allowed_tools: Vec<String>,
+    /// Tool rules to deny, e.g. "Bash(rm *)".
+    #[arg(
+        long = "disallowedTools",
+        alias = "disallowed-tools",
+        global = true,
+        value_delimiter = ','
+    )]
+    disallowed_tools: Vec<String>,
+    /// Extra instructions added to the system prompt.
+    #[arg(long, global = true)]
+    append_system_prompt: Option<String>,
+    /// Same as `--permission-mode trusted`; risky commands still need approval.
+    #[arg(long, global = true)]
+    dangerously_skip_permissions: bool,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -255,11 +280,15 @@ fn main() {
     let mut cli = Cli::parse();
     // Bare `nova` in a terminal opens chat, as other coding CLIs do. Scripts and pipes
     // keep the previous behaviour (start the background service).
-    if cli.command.is_none() && cli.print.is_none() && interactive_terminal() {
+    let wants_chat = cli.prompt.is_some() || cli.resume.is_some() || cli.continue_last;
+    if cli.command.is_none() && cli.print.is_none() && (wants_chat || interactive_terminal()) {
         cli.command = Some(Command::Chat {
-            resume: None,
-            continue_last: false,
+            resume: cli.resume.clone(),
+            continue_last: cli.continue_last,
         });
+    }
+    if cli.dangerously_skip_permissions && cli.permission_mode.is_none() {
+        cli.permission_mode = Some("trusted".into());
     }
     if cli.print.is_some() || matches!(cli.command, Some(Command::Chat { .. })) {
         let result = cli
@@ -273,22 +302,34 @@ fn main() {
                     permission_mode: cli.permission_mode.clone(),
                     model: cli.model.clone(),
                     max_turns: cli.max_turns,
+                    allowed_tools: cli.allowed_tools.clone(),
+                    disallowed_tools: cli.disallowed_tools.clone(),
+                    append_system: cli.append_system_prompt.clone(),
                 };
                 match (&cli.print, cli.command) {
-                    (Some(prompt), _) => chat::print(
-                        &data_dir,
-                        prompt,
-                        args,
-                        cli.output_format,
-                        cli.resume.clone(),
-                    ),
+                    (Some(flag_prompt), _) => {
+                        let prompt = match (flag_prompt.as_str(), &cli.prompt) {
+                            ("-", Some(positional)) => positional.as_str(),
+                            _ => flag_prompt.as_str(),
+                        };
+                        let resume = match (cli.resume.clone(), cli.continue_last) {
+                            (Some(id), _) if !id.is_empty() => Some(id),
+                            (Some(_), _) => {
+                                return Err("-p needs an explicit session id for --resume".into());
+                            }
+                            (None, true) => chat::latest_for_cwd(&data_dir),
+                            (None, false) => None,
+                        };
+                        chat::print(&data_dir, prompt, args, cli.output_format, resume)
+                    }
                     (
                         None,
                         Some(Command::Chat {
                             resume,
                             continue_last,
                         }),
-                    ) => chat::chat(&data_dir, args, resume, continue_last).map(|m| (m, false)),
+                    ) => chat::chat(&data_dir, args, resume, continue_last, cli.prompt.clone())
+                        .map(|m| (m, false)),
                     _ => unreachable!("guarded above"),
                 }
             });

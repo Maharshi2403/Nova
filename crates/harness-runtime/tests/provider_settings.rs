@@ -234,3 +234,28 @@ fn permission_settings_precedence_and_invalid_rules() {
     .unwrap();
     assert!(load_settings(Some(&user), &repo).is_err());
 }
+
+#[test]
+fn gemini_ids_lose_their_prefix_and_only_known_models_are_ready() {
+    use harness_runtime::provider_config::{
+        CredentialRef, GEMINI_BASE_URL, ProviderKind, ProviderProfile, provider_preset,
+    };
+    assert_eq!(provider_preset("gemini").unwrap().0, GEMINI_BASE_URL);
+    assert!(provider_preset("ollama").unwrap().1);
+    let profile = ProviderProfile {
+        id: "gemini".into(),
+        kind: ProviderKind::Compatible,
+        base_url: GEMINI_BASE_URL.into(),
+        credential: CredentialRef::Environment {
+            variable: "GEMINI_API_KEY".into(),
+        },
+    };
+    profile.validate().unwrap();
+    let row = serde_json::json!({"id": "models/gemini-3-flash-preview"});
+    let known = harness_runtime::catalog::normalize(&profile, &row).unwrap();
+    assert_eq!(known.id, "gemini/gemini-3-flash-preview");
+    assert!(known.ready());
+    let row = serde_json::json!({"id": "models/some-new-model"});
+    let unknown = harness_runtime::catalog::normalize(&profile, &row).unwrap();
+    assert!(!unknown.ready(), "an unpriced model is never free");
+}

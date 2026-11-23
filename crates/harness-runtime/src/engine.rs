@@ -1655,6 +1655,7 @@ impl Execution {
             permissions,
             hooks,
             review,
+            ..
         } = crate::permissions::load_all_settings(
             std::env::var_os("HOME").map(PathBuf::from).as_deref(),
             &self.repo.root,

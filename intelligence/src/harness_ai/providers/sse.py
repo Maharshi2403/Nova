@@ -1,4 +1,4 @@
-"""Server-sent-event transport for native tool-use turns (HANDOVER_V3 CC-03b).
+"""Server-sent-event transport for native tool-use turns (CC-03b).
 
 Anthropic Messages and OpenAI Responses stream their turns. A stream that sends no
 bytes for `idle_timeout` seconds is a transient failure, so a stalled connection is

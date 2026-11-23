@@ -130,11 +130,6 @@ impl Keys {
         }))
     }
 
-    /// Return a key so the next reader sees it first.
-    pub fn push_back(&mut self, key: Key) {
-        self.pending.push_front(key);
-    }
-
     fn byte(&self, wait: Duration) -> Option<u8> {
         self.bytes.recv_timeout(wait).ok()
     }

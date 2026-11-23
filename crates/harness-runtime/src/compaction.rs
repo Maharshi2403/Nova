@@ -1,4 +1,4 @@
-//! Model-summarised context compaction (HANDOVER_V3 §3.3, D3, CC-08). Pure helpers;
+//! Model-summarised context compaction (CC-08). Pure helpers;
 //! `LiveBroker::compact` performs the budgeted summary call and persists the result.
 //!
 //! The summary replaces everything before the last [`KEEP_TURNS`] assistant turns.
@@ -119,7 +119,9 @@ pub fn facts(history: &[AgentMessage]) -> String {
     for message in history {
         for block in &message.content {
             match block {
-                ContentBlock::ToolUse { id, name, input } => {
+                ContentBlock::ToolUse {
+                    id, name, input, ..
+                } => {
                     calls.insert(id, (name, input));
                 }
                 ContentBlock::ToolResult {

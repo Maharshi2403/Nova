@@ -98,6 +98,7 @@ fn headless_json_schema_stable() {
             ])
             .current_dir(&repo)
             .env("NOVA_HEADLESS_KEY", "fixture-key")
+            .env("NOVA_IGNORE_CLAUDE_CONFIG", "1")
             .output()
             .unwrap()
     };
@@ -114,13 +115,17 @@ fn headless_json_schema_stable() {
         keys,
         [
             "cost_usd",
+            "duration_ms",
             "error",
             "is_error",
             "num_turns",
             "output_tokens",
             "result",
             "session_id",
-            "type"
+            "subtype",
+            "total_cost_usd",
+            "type",
+            "usage"
         ]
     );
     assert_eq!(report["type"], "result");
@@ -143,8 +148,11 @@ fn headless_json_schema_stable() {
         .iter()
         .map(|l| l["type"].as_str().unwrap().to_owned())
         .collect();
-    assert_eq!(kinds, ["tool_use", "tool_result", "assistant", "result"]);
-    assert_eq!(lines[0]["summary"], "README.md");
+    assert_eq!(
+        kinds,
+        ["system", "assistant", "user", "assistant", "result"]
+    );
+    assert_eq!(lines[1]["summary"], "README.md");
     // text: just the answer.
     let output = run("text");
     assert_eq!(

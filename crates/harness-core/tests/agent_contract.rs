@@ -114,12 +114,14 @@ fn read_tool() -> Vec<ToolSpec> {
 #[test]
 fn assistant_turn_cannot_call_tools_that_were_not_offered() {
     let content = vec![ContentBlock::ToolUse {
+        thought_signature: None,
         id: "a".into(),
         name: "Bash".into(),
         input: Default::default(),
     }];
     assert!(validate_assistant_turn(&content, StopReason::ToolUse, &read_tool()).is_err());
     let content = vec![ContentBlock::ToolUse {
+        thought_signature: None,
         id: "a".into(),
         name: "Read".into(),
         input: Default::default(),

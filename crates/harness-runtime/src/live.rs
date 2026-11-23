@@ -52,7 +52,7 @@ impl LiveConfig {
     }
 
     /// Route a coder from the planner's ratings, raised (never lowered) by measured
-    /// evidence, onto the policy's fast/main/strong tiers (HANDOVER_V3 §4).
+    /// evidence, onto the policy's fast/main/strong tiers.
     pub fn route_task(
         &self,
         task: &Task,
@@ -113,7 +113,7 @@ impl LiveConfig {
     }
 }
 
-/// Mid-conversation escalation state (HANDOVER_V3 §4.4). Rust decides; the worker
+/// Mid-conversation escalation state. Rust decides; the worker
 /// only observes the model that answers.
 struct Routing {
     policy: RoutingPolicy,
@@ -805,7 +805,7 @@ impl LiveBroker {
             .unwrap_or_default();
         let tools = self.tools.clone().or(req.tools.clone()).unwrap_or_default();
         // The worker always names its assigned model; Rust may answer with an escalated
-        // one (HANDOVER_V3 §4.4) without the worker choosing or raising its tier.
+        // one without the worker choosing or raising its tier.
         if req.model_id != self.assigned.model_id && req.model_id != self.model.model_id {
             return (denied("model grant exceeds policy"), None);
         }

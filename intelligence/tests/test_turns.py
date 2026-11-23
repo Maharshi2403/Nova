@@ -510,3 +510,33 @@ def test_live_text_deltas_reach_the_callback() -> None:
     )
     assert seen == ["Read", "ing."], "tool-input JSON is never shown as text"
     assert result.content[0] == TextBlock(text="Reading.")
+
+
+def test_chat_dialect_round_trips_gemini_thought_signature() -> None:
+    from harness_ai.agent_types import ProviderTurnRequest, ToolUseBlock
+    from harness_ai.providers.turns import _chat_call, parse_chat
+
+    data = {
+        "choices": [
+            {
+                "finish_reason": "tool_calls",
+                "message": {
+                    "tool_calls": [
+                        {
+                            "id": "c1",
+                            "function": {"name": "Read", "arguments": "{}"},
+                            "extra_content": {"google": {"thought_signature": "sig"}},
+                        },
+                        {"id": "c2", "function": {"name": "Read", "arguments": "{}"}},
+                    ]
+                },
+            }
+        ]
+    }
+    content, _, _ = parse_chat(data)
+    first, second = content
+    assert isinstance(first, ToolUseBlock) and first.thought_signature == "sig"
+    assert isinstance(second, ToolUseBlock) and second.thought_signature is None
+    assert _chat_call(first)["extra_content"] == {"google": {"thought_signature": "sig"}}
+    assert "extra_content" not in _chat_call(second)
+    assert ProviderTurnRequest is not None

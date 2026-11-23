@@ -22,6 +22,8 @@ pub struct LoadedSettings {
     pub permissions: PermissionSettings,
     pub hooks: harness_core::hooks::HooksConfig,
     pub review: crate::review::ReviewMode,
+    /// Parts of `.claude` files Nova could not use.
+    pub warnings: Vec<String>,
 }
 
 pub fn load_settings(user: Option<&Path>, repo: &Path) -> Result<PermissionSettings, String> {
@@ -37,42 +39,97 @@ pub fn load_settings_with_hooks(
 }
 
 /// All settings layers: permissions and hooks accumulate; `review` is overridden.
+///
+/// Used by daemon task runs, which read only Nova's own files: Claude Code hooks written
+/// for a person's terminal should not fire inside isolated background worktrees.
 pub fn load_all_settings(user: Option<&Path>, repo: &Path) -> Result<LoadedSettings, String> {
+    load_layers(user, repo, true, false)
+}
+
+fn read_bounded(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err("cannot read permission settings".into()),
+    };
+    let mut bytes = Vec::new();
+    file.take(128 * 1024 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "cannot read permission settings")?;
+    if bytes.len() > 128 * 1024 {
+        return Err("permission settings exceed 128 KiB".into());
+    }
+    Ok(Some(bytes))
+}
+
+/// Like [`load_all_settings`], but when `project_trusted` is false the project's files
+/// only restrict: their deny and ask rules apply, while hooks, allow rules and mode do not.
+pub fn load_gated(
+    user: Option<&Path>,
+    repo: &Path,
+    project_trusted: bool,
+) -> Result<LoadedSettings, String> {
+    load_layers(user, repo, project_trusted, crate::claude_compat::enabled())
+}
+
+fn load_layers(
+    user: Option<&Path>,
+    repo: &Path,
+    project_trusted: bool,
+    claude: bool,
+) -> Result<LoadedSettings, String> {
+    use crate::claude_compat::{self, PROJECT_FILES};
     let mut settings = PermissionSettings::default();
     let mut hooks = harness_core::hooks::HooksConfig::new();
     let mut review = None;
-    let paths = user
-        .into_iter()
-        .map(|p| p.join(".nova/settings.json"))
-        .chain([
-            repo.join(".nova/settings.json"),
-            repo.join(".nova/settings.local.json"),
-        ]);
-    for path in paths {
-        let file = match std::fs::File::open(&path) {
-            Ok(file) => file,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) => return Err("cannot read permission settings".into()),
-        };
-        let mut bytes = Vec::new();
-        file.take(128 * 1024 + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|_| "cannot read permission settings")?;
-        if bytes.len() > 128 * 1024 {
-            return Err("permission settings exceed 128 KiB".into());
+    let mut warnings = Vec::new();
+    let mut layers: Vec<(std::path::PathBuf, bool, bool)> = Vec::new();
+    if let Some(user) = user {
+        if claude {
+            layers.push((user.join(".claude/settings.json"), true, false));
         }
-        let parsed: SettingsFile =
-            serde_json::from_slice(&bytes).map_err(|_| "invalid permission settings")?;
-        harness_core::hooks::overlay(&mut hooks, parsed.hooks);
-        review = parsed.review.or(review);
-        settings.overlay(parsed.permissions);
+        layers.push((user.join(".nova/settings.json"), false, false));
+    }
+    for (path, is_claude) in PROJECT_FILES {
+        if claude || !is_claude {
+            layers.push((repo.join(path), is_claude, true));
+        }
+    }
+    for (path, is_claude, project) in layers {
+        let Some(bytes) = read_bounded(&path)? else {
+            continue;
+        };
+        let (mut permissions, mut layer_hooks) = if is_claude {
+            let label = path.to_string_lossy();
+            match claude_compat::convert(&bytes, &label, repo, &mut warnings) {
+                Some(converted) => converted,
+                None => continue,
+            }
+        } else {
+            let parsed: SettingsFile =
+                serde_json::from_slice(&bytes).map_err(|_| "invalid permission settings")?;
+            review = parsed.review.or(review);
+            (parsed.permissions, parsed.hooks)
+        };
+        if project && !project_trusted {
+            permissions.mode = None;
+            permissions.allow.clear();
+            layer_hooks.clear();
+        }
+        harness_core::hooks::overlay(&mut hooks, layer_hooks);
+        settings.overlay(permissions);
     }
     // Validate every rule before starting a worker, including rules in unused modes.
     PermissionEngine::new(settings.clone(), true)?;
     harness_core::hooks::validate(&hooks)?;
     // A worker may not raise its privileges by editing the files the authority loads.
     for tool in ["Edit", "Write"] {
-        for path in [".nova/settings.json", ".nova/settings.local.json"] {
+        for path in [
+            ".nova/settings.json",
+            ".nova/settings.local.json",
+            ".claude/settings.json",
+            ".claude/settings.local.json",
+        ] {
             settings.deny.push(format!("{tool}({path})"));
         }
     }
@@ -80,5 +137,6 @@ pub fn load_all_settings(user: Option<&Path>, repo: &Path) -> Result<LoadedSetti
         permissions: settings,
         hooks,
         review: review.unwrap_or_default(),
+        warnings,
     })
 }

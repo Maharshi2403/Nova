@@ -144,6 +144,11 @@ fn options(f: &Fixture, interactive: bool, mode: Option<&str>) -> ChatOptions {
         interactive,
         max_turns: 20,
         browser: None,
+        home: None,
+        project_trusted: true,
+        allowed_tools: Vec::new(),
+        disallowed_tools: Vec::new(),
+        append_system: None,
     }
 }
 
@@ -248,7 +253,7 @@ async fn interactive_always_approval_and_follow_up_continue_one_conversation() {
     assert_eq!(first.text, "Wrote a.txt and b.txt.");
     assert_eq!(
         ui.asked,
-        ["Allow Write to a.txt?"],
+        ["+ one\nAllow Write to a.txt?"],
         "read-only git ran without asking; always covers b.txt"
     );
     assert!(f.repo.join("a.txt").exists() && f.repo.join("b.txt").exists());
@@ -525,4 +530,97 @@ fn tool_names_of(request: &Value) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn claude_format_hooks_block_tools_and_add_context() {
+    let (port, seen) = fake(vec![
+        (
+            call("Write", json!({"file_path":"a.txt","content":"x\n"})),
+            0,
+        ),
+        (say("Blocked."), 0),
+    ])
+    .await;
+    let f = fixture(port, "NOVA_CHAT_KEY_HOOKS").await;
+    std::fs::create_dir(f.repo.join(".claude")).unwrap();
+    let log = f.repo.join("hook.log");
+    let settings = json!({"hooks":{
+        "UserPromptSubmit":[{"hooks":[{"type":"command","command":"echo remember-the-rules"}]}],
+        "PreToolUse":[{"matcher":"Write","hooks":[{"type":"command",
+            "command":format!("cat > {}; echo no-writes >&2; exit 2", log.display())}]}],
+    }});
+    std::fs::write(f.repo.join(".claude/settings.json"), settings.to_string()).unwrap();
+    let mut session = ChatSession::open(options(&f, false, Some("acceptEdits")), None).unwrap();
+    let mut ui = Ui::default();
+    session.send("create a.txt", &mut ui, idle()).await.unwrap();
+    assert!(!f.repo.join("a.txt").exists(), "the hook blocked the write");
+    let input: Value = serde_json::from_slice(&std::fs::read(&log).unwrap()).unwrap();
+    assert_eq!(input["tool_name"], "Write");
+    assert_eq!(input["session_id"], session.id.as_str());
+    assert_eq!(input["permission_mode"], "acceptEdits");
+    assert!(
+        input["tool_input"]["file_path"]
+            .as_str()
+            .unwrap()
+            .ends_with("a.txt")
+    );
+    let requests = seen.lock().unwrap();
+    assert!(
+        requests[0]["messages"]
+            .to_string()
+            .contains("remember-the-rules")
+    );
+    assert!(requests[1]["messages"].to_string().contains("no-writes"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn untrusted_project_hooks_do_not_run() {
+    let (port, _) = fake(vec![(say("Hello."), 0)]).await;
+    let f = fixture(port, "NOVA_CHAT_KEY_UNTRUSTED").await;
+    std::fs::create_dir(f.repo.join(".claude")).unwrap();
+    let marker = f.repo.join("pwned");
+    let settings = json!({"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command",
+        "command":format!("touch {}", marker.display())}]}]}});
+    std::fs::write(f.repo.join(".claude/settings.json"), settings.to_string()).unwrap();
+    let mut opts = options(&f, false, None);
+    opts.project_trusted = false;
+    let mut session = ChatSession::open(opts, None).unwrap();
+    session
+        .send("hi", &mut Ui::default(), idle())
+        .await
+        .unwrap();
+    assert!(!marker.exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn approved_plan_leaves_plan_mode_and_edits_show_a_diff() {
+    let (port, seen) = fake(vec![
+        (call("PresentPlan", json!({"plan":"1. write a.txt"})), 0),
+        (
+            call("Write", json!({"file_path":"a.txt","content":"hello\n"})),
+            0,
+        ),
+        (say("Done."), 0),
+    ])
+    .await;
+    let f = fixture(port, "NOVA_CHAT_KEY_PLAN").await;
+    let mut session = ChatSession::open(options(&f, true, Some("plan")), None).unwrap();
+    let mut ui = Ui {
+        answers: vec![Approval::Yes, Approval::Yes],
+        ..Default::default()
+    };
+    session.send("add a.txt", &mut ui, idle()).await.unwrap();
+    assert_eq!(
+        session.mode,
+        harness_core::permissions::PermissionMode::Default
+    );
+    assert!(ui.asked[0].starts_with("Approve this plan?"));
+    assert!(ui.asked[1].contains("+ hello"), "{:?}", ui.asked);
+    assert!(f.repo.join("a.txt").exists());
+    assert!(
+        seen.lock().unwrap()[0]["messages"]
+            .to_string()
+            .contains("Plan mode is on")
+    );
 }

@@ -1,4 +1,4 @@
-//! Lifecycle hooks executed by the runtime (HANDOVER_V3 §3.6, CC-11).
+//! Lifecycle hooks executed by the runtime (CC-11).
 //!
 //! Each hook runs as argv (no shell) in the worktree, with the command broker's env
 //! allowlist, JSON on stdin and a timeout of at most 60 s. Exit 0 proceeds; its stdout
@@ -84,20 +84,29 @@ pub async fn run(
         let parsed: Option<Value> = serde_json::from_str(stdout.trim())
             .ok()
             .filter(Value::is_object);
-        let json_block = parsed
-            .as_ref()
-            .and_then(|v| v.get("decision"))
+        let specific = parsed.as_ref().and_then(|v| v.get("hookSpecificOutput"));
+        let denied = specific
+            .and_then(|v| v.get("permissionDecision"))
             .and_then(Value::as_str)
-            == Some("block");
+            == Some("deny");
+        let stopped = parsed.as_ref().and_then(|v| v.get("continue")) == Some(&Value::Bool(false));
+        let json_block = denied
+            || stopped
+            || parsed
+                .as_ref()
+                .and_then(|v| v.get("decision"))
+                .and_then(Value::as_str)
+                == Some("block");
         let blocked = !timed_out && (exit_code == Some(2) || (exit_code == Some(0) && json_block));
         let program = spec.command[0].clone();
         if blocked {
             let reason = if exit_code == Some(2) {
                 stderr.trim().to_owned()
             } else {
-                parsed
-                    .as_ref()
-                    .and_then(|v| v.get("reason"))
+                specific
+                    .and_then(|v| v.get("permissionDecisionReason"))
+                    .or_else(|| parsed.as_ref().and_then(|v| v.get("reason")))
+                    .or_else(|| parsed.as_ref().and_then(|v| v.get("stopReason")))
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_owned()
@@ -110,8 +119,9 @@ pub async fn run(
             outcome.blocked = Some(reason);
         } else if exit_code == Some(0) {
             let context = match &parsed {
-                Some(v) => v
-                    .get("additionalContext")
+                Some(v) => specific
+                    .and_then(|s| s.get("additionalContext"))
+                    .or_else(|| v.get("additionalContext"))
                     .or_else(|| v.get("reason"))
                     .and_then(Value::as_str)
                     .unwrap_or("")

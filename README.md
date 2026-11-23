@@ -64,8 +64,19 @@ and `a` allows the domain for the session. No permission mode auto-allows the
 browser, because it can carry your logins. Headless runs need a rule such as
 `{"permissions":{"allow":["Browser(domain:docs.rs)"]}}`. Plan mode disables it.
 
-In a session: `/help`, `/clear`, `/compact`, `/cost`, `/model`, `/mode [MODE]`,
-`/todos`, `/exit`. Ctrl-C interrupts the running turn, and Ctrl-D exits.
+In a session: `/help`, `/clear`, `/compact`, `/cost`, `/model [ID]`, `/mode [MODE]`,
+`/resume`, `/init`, `/permissions`, `/todos`, `/exit`. `!cmd` runs a shell command,
+`# note` saves a note to project memory, and Shift+Tab cycles permission modes.
+Ctrl-C interrupts the running turn, and Ctrl-D exits.
+
+**Claude Code configuration.** Chat also reads `.claude/settings.json`,
+`.claude/settings.local.json`, `~/.claude/settings.json`, `CLAUDE.md` (with `@imports`
+inside the project), `CLAUDE.local.md`, `.claude/agents`, `.claude/commands` and
+`.claude/skills`. `.nova` files win when both exist, and what Nova cannot use is shown
+as a warning. A project's hooks, allow rules and permission mode apply only after you
+trust that folder, and any change to them asks again; its deny and ask rules always
+apply. Set `NOVA_IGNORE_CLAUDE_CONFIG=1` to skip all of this. Background task runs
+read only `.nova` settings.
 `--model <registry id>` picks a model; the default is the main tier.
 `--output-format stream-json` prints one JSON event per line.
 

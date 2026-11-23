@@ -145,7 +145,7 @@ pub fn raise_assessment(
     }
     assessment
 }
-/// Role defaults from HANDOVER_V3 §4. Coder/main routing matches [`crate::routing::route`]
+/// Role defaults. Coder/main routing matches [`crate::routing::route`]
 /// exactly, so measured evidence changes a model only by raising complexity or risk.
 pub fn tier_for_role(role: &str, complexity: Complexity, risk: Risk, fix_rounds: u32) -> ModelTier {
     if matches!(role, "explore" | "compaction" | "classifier" | "title") {

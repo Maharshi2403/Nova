@@ -1,4 +1,4 @@
-//! Measured complexity evidence for routing (HANDOVER_V3 §4.3a). No model calls.
+//! Measured complexity evidence for routing. No model calls.
 
 use globset::{GlobBuilder, GlobSetBuilder};
 use harness_core::{

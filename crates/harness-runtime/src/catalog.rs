@@ -39,7 +39,14 @@ pub async fn discover(
         .collect())
 }
 pub fn normalize(profile: &ProviderProfile, row: &Value) -> Option<SavedModel> {
+    let gemini = profile.base_url == crate::provider_config::GEMINI_BASE_URL;
     let id = row["id"].as_str()?;
+    // Gemini's OpenAI-compatible catalog lists `models/<id>`; requests take either form.
+    let id = if gemini {
+        id.strip_prefix("models/").unwrap_or(id)
+    } else {
+        id
+    };
     let known = match (profile.kind, id) {
         (ProviderKind::Openai, "gpt-6-astra") => Some((10., 50., 1_050_000, 128_000, "high")),
         (ProviderKind::Openai, "gpt-6.1-sol") => Some((2., 10., 1_050_000, 128_000, "medium")),
@@ -106,6 +113,23 @@ pub fn normalize(profile: &ProviderProfile, row: &Value) -> Option<SavedModel> {
             model.input_usd_per_million_tokens = None;
         }
         model.metadata_source = "provider catalog; estimated pricing".into();
+    }
+    // The catalog carries no limits or prices. These two agree across third-party price
+    // lists; Pro uses its higher long-context rate for every call. Others stay unready.
+    let gemini_known = match id {
+        "gemini-3.1-pro-preview" if gemini => Some((4., 18., "high")),
+        "gemini-3-flash-preview" if gemini => Some((0.5, 3., "medium")),
+        _ => None,
+    };
+    if let Some((input, output, tier)) = gemini_known {
+        model.context_window = Some(1_000_000);
+        model.max_output_tokens = Some(64_000);
+        model.input_usd_per_million_tokens = Some(input);
+        model.output_usd_per_million_tokens = Some(output);
+        model.structured_output = true;
+        model.tier = tier.into();
+        model.metadata_source =
+            "third-party price lists 2026-11; estimated, verify before relying on it".into();
     }
     Some(model)
 }

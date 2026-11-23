@@ -9,6 +9,9 @@ API credentials/billing. Models must support Nova's structured action schema.
 nova providers add openai
 nova providers add anthropic
 nova providers add openrouter
+nova providers add gemini      # also: groq, deepseek, mistral, xai, together,
+                               # fireworks, cerebras
+nova providers add ollama      # local, no key; also: lmstudio
 nova models list
 nova routes set coding openai/gpt-6.1-sol
 nova routes set review anthropic/claude-sonnet-5-5
@@ -119,3 +122,9 @@ Configure per-million-token cache prices with `nova models configure` using
 and output prices. For observed nonzero cache buckets, an absent required price
 leaves the cost unknown. Total input includes normal, cached-read and
 cache-creation tokens; the buckets are priced separately without double counting.
+
+Gemini uses Google's OpenAI-compatible endpoint, and Nova keeps the thought signatures
+Gemini 3 requires on tool calls. Its catalog has no prices or limits, so only
+`gemini-3.1-pro-preview` and `gemini-3-flash-preview` are ready out of the box, using
+estimates from third-party price lists. Give any other model verified numbers with
+`nova models configure`; unpriced models are never treated as free.

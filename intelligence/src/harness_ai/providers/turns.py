@@ -148,20 +148,31 @@ def parse_anthropic(data: dict[str, Any]) -> tuple[list[ContentBlock], StopReaso
 # ------------------------------------------------------------- OpenAI chat (compatible)
 
 
+def _chat_call(block: ToolUseBlock) -> dict[str, Any]:
+    call: dict[str, Any] = {
+        "id": block.id,
+        "type": "function",
+        "function": {"name": block.name, "arguments": json.dumps(block.input)},
+    }
+    if block.thought_signature:
+        # Gemini 3 rejects a replayed call whose signature is missing.
+        call["extra_content"] = {"google": {"thought_signature": block.thought_signature}}
+    return call
+
+
+def _thought_signature(call: dict[str, Any]) -> str | None:
+    extra = call.get("extra_content")
+    google = extra.get("google") if isinstance(extra, dict) else None
+    signature = google.get("thought_signature") if isinstance(google, dict) else None
+    return signature if isinstance(signature, str) and len(signature) <= 65536 else None
+
+
 def chat_body(request: ProviderTurnRequest) -> dict[str, Any]:
     messages: list[dict[str, Any]] = [{"role": "system", "content": request.system}]
     for message in request.messages:
         texts = [b.text for b in message.content if isinstance(b, TextBlock)]
         if message.role == "assistant":
-            calls = [
-                {
-                    "id": b.id,
-                    "type": "function",
-                    "function": {"name": b.name, "arguments": json.dumps(b.input)},
-                }
-                for b in message.content
-                if isinstance(b, ToolUseBlock)
-            ]
+            calls = [_chat_call(b) for b in message.content if isinstance(b, ToolUseBlock)]
             item: dict[str, Any] = {"role": "assistant", "content": "\n".join(texts) or None}
             if calls:
                 item["tool_calls"] = calls
@@ -229,6 +240,7 @@ def parse_chat(data: dict[str, Any]) -> tuple[list[ContentBlock], StopReason, Tu
                 id=call.get("id") or "",
                 name=function.get("name") or "",
                 input=_arguments(function.get("arguments")),
+                thought_signature=_thought_signature(call),
             )
         )
     finish = choice.get("finish_reason")

@@ -1,4 +1,4 @@
-//! Closed-loop verification (HANDOVER_V3 CC-14). When the agent ends its turn, Rust
+//! Closed-loop verification (CC-14). When the agent ends its turn, Rust
 //! runs the acceptance checks itself and, on failure, returns the failing argv, exit
 //! code and output tail so the agent can fix them in the same transcript. Rounds are
 //! bounded and every round is recorded as evidence. A model's claim never counts:

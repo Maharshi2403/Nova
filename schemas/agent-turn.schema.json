@@ -14,7 +14,8 @@
       "type": "object", "additionalProperties": false, "required": ["type", "id", "name", "input"],
       "properties": {
         "type": {"const": "tool_use"}, "id": {"$ref": "#/$defs/id"},
-        "name": {"$ref": "#/$defs/name"}, "input": {"type": "object"}
+        "name": {"$ref": "#/$defs/name"}, "input": {"type": "object"},
+        "thought_signature": {"type": ["string", "null"], "maxLength": 65536}
       }
     },
     "tool_result_block": {

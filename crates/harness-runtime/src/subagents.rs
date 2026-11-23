@@ -1,4 +1,4 @@
-//! Subagent definitions and limits for the Task tool (HANDOVER_V3 §3.4, CC-13).
+//! Subagent definitions and limits for the Task tool (CC-13).
 //!
 //! Rust decides every spawn: depth ≤ [`MAX_DEPTH`], a budget carved from the parent's
 //! remaining cap (never additive), a tool subset per type, and a model tier that never
@@ -105,6 +105,12 @@ pub fn builtin(name: &str) -> Option<AgentDefinition> {
 /// `description`, optional `tools` (comma list) and `model`
 /// (`fast|main|strong|inherit`), then the system prompt body.
 pub fn parse_definition(text: &str) -> Result<AgentDefinition, String> {
+    parse_with(text, false)
+}
+
+/// `claude`: a Claude Code definition. Extra frontmatter is ignored, model aliases map to
+/// tiers, and tools Nova lacks are dropped.
+fn parse_with(text: &str, claude: bool) -> Result<AgentDefinition, String> {
     let rest = text
         .strip_prefix("---")
         .ok_or("agent definition must start with --- frontmatter")?;
@@ -112,7 +118,6 @@ pub fn parse_definition(text: &str) -> Result<AgentDefinition, String> {
         .split_once("\n---")
         .ok_or("agent definition frontmatter is not closed")?;
     #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
     struct Front {
         name: String,
         description: String,
@@ -120,6 +125,18 @@ pub fn parse_definition(text: &str) -> Result<AgentDefinition, String> {
         tools: Option<String>,
         #[serde(default)]
         model: Option<String>,
+    }
+    if !claude {
+        // Nova's own definitions stay strict so typos are reported.
+        let keys: serde_yaml_ng::Mapping =
+            serde_yaml_ng::from_str(front).map_err(|e| format!("invalid frontmatter: {e}"))?;
+        if let Some(key) = keys
+            .keys()
+            .filter_map(|k| k.as_str())
+            .find(|k| !matches!(*k, "name" | "description" | "tools" | "model"))
+        {
+            return Err(format!("invalid frontmatter: unknown field {key}"));
+        }
     }
     let front: Front =
         serde_yaml_ng::from_str(front).map_err(|e| format!("invalid frontmatter: {e}"))?;
@@ -143,13 +160,27 @@ pub fn parse_definition(text: &str) -> Result<AgentDefinition, String> {
                 .map(|t| t.trim().to_owned())
                 .filter(|t| !t.is_empty())
                 .collect();
+            let tools: Vec<String> = if claude {
+                tools
+                    .into_iter()
+                    .filter(|t| WRITE_TOOLS.contains(&t.as_str()))
+                    .collect()
+            } else {
+                tools
+            };
             if let Some(bad) = tools.iter().find(|t| !WRITE_TOOLS.contains(&t.as_str())) {
                 return Err(format!("unknown or unavailable tool {bad:?}"));
             }
             tools
         }
     };
-    let tier = match front.model.as_deref() {
+    let model = front.model.as_deref().map(|m| match (claude, m) {
+        (true, "haiku") => "fast",
+        (true, "sonnet") => "main",
+        (true, "opus") => "strong",
+        (_, other) => other,
+    });
+    let tier = match model {
         None | Some("main") => TierChoice::Fixed(ModelTier::Main),
         Some("fast") => TierChoice::Fixed(ModelTier::Fast),
         Some("strong") => TierChoice::Fixed(ModelTier::Strong),
@@ -178,8 +209,16 @@ pub fn parse_definition(text: &str) -> Result<AgentDefinition, String> {
 pub fn load_custom(root: &Path) -> (Vec<AgentDefinition>, Vec<String>) {
     let mut defs = Vec::new();
     let mut errors = Vec::new();
-    let Ok(entries) = std::fs::read_dir(root.join(".nova").join("agents")) else {
-        return (defs, errors);
+    load_dir(&root.join(".nova/agents"), false, &mut defs, &mut errors);
+    if crate::claude_compat::enabled() {
+        load_dir(&root.join(".claude/agents"), true, &mut defs, &mut errors);
+    }
+    (defs, errors)
+}
+
+fn load_dir(dir: &Path, claude: bool, defs: &mut Vec<AgentDefinition>, errors: &mut Vec<String>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
     };
     let mut paths: Vec<_> = entries
         .flatten()
@@ -187,7 +226,10 @@ pub fn load_custom(root: &Path) -> (Vec<AgentDefinition>, Vec<String>) {
         .filter(|p| p.extension().is_some_and(|e| e == "md"))
         .collect();
     paths.sort();
-    for path in paths.into_iter().take(MAX_CUSTOM_AGENTS) {
+    for path in paths
+        .into_iter()
+        .take(MAX_CUSTOM_AGENTS.saturating_sub(defs.len()))
+    {
         let name = path
             .file_name()
             .unwrap_or_default()
@@ -202,8 +244,10 @@ pub fn load_custom(root: &Path) -> (Vec<AgentDefinition>, Vec<String>) {
         }
         match std::fs::read_to_string(&path)
             .map_err(|e| e.to_string())
-            .and_then(|t| parse_definition(&t))
+            .and_then(|t| parse_with(&t, claude))
         {
+            // A `.nova` definition silently takes precedence over a `.claude` one.
+            Ok(def) if claude && defs.iter().any(|d: &AgentDefinition| d.name == def.name) => {}
             Ok(def) if defs.iter().any(|d: &AgentDefinition| d.name == def.name) => {
                 errors.push(format!("{name}: duplicate agent name {}", def.name));
             }
@@ -211,7 +255,6 @@ pub fn load_custom(root: &Path) -> (Vec<AgentDefinition>, Vec<String>) {
             Err(e) => errors.push(format!("{name}: {e}")),
         }
     }
-    (defs, errors)
 }
 
 /// Resolve a subagent type: built-ins first, then custom definitions.

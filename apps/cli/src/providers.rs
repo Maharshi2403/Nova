@@ -78,20 +78,26 @@ pub fn providers(root: &Path, command: ProviderCommand) -> Result<String, String
             if store.load()?.providers.iter().any(|p| p.id == name) {
                 return Err("provider already exists; remove it before reconnecting".into());
             }
+            let preset = provider_preset(&name);
             let kind = match kind.as_deref().unwrap_or(&name) {
                 "openai" => ProviderKind::Openai,
                 "anthropic" | "claude" => ProviderKind::Anthropic,
-                "compatible" | "openrouter" => ProviderKind::Compatible,
-                _ => return Err("use --kind openai, anthropic or compatible".into()),
+                "compatible" => ProviderKind::Compatible,
+                _ if preset.is_some() => ProviderKind::Compatible,
+                _ => {
+                    let names: Vec<&str> = PROVIDER_PRESETS.iter().map(|p| p.0).collect();
+                    return Err(format!(
+                        "unknown provider {name:?}; use openai, anthropic, {}, or \
+                         --kind compatible --base-url URL",
+                        names.join(", ")
+                    ));
+                }
             };
             let base_url = base_url.unwrap_or_else(|| {
                 match kind {
                     ProviderKind::Openai => "https://api.openai.com/v1",
                     ProviderKind::Anthropic => "https://api.anthropic.com/v1",
-                    ProviderKind::Compatible if name == "openrouter" => {
-                        "https://openrouter.ai/api/v1"
-                    }
-                    _ => "",
+                    ProviderKind::Compatible => preset.map_or("", |(base, _)| base),
                 }
                 .into()
             });
@@ -110,6 +116,8 @@ pub fn providers(root: &Path, command: ProviderCommand) -> Result<String, String
             let key = match &profile.credential {
                 CredentialRef::Environment { variable } => std::env::var(variable)
                     .map_err(|_| "credential environment variable is not set")?,
+                // Local servers ignore the key, but the adapter requires one.
+                _ if preset.is_some_and(|(_, local)| local) => "local".to_owned(),
                 _ => rpassword::prompt_password(
                     "API key (hidden, saved in your OS credential vault): ",
                 )

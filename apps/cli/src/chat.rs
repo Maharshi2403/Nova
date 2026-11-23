@@ -1,6 +1,10 @@
 //! `nova chat` (interactive) and `nova -p` (headless) on top of
-//! `harness_runtime::chat` (HANDOVER_V3 CC-16).
+//! `harness_runtime::chat` (CC-16).
 
+use crate::{
+    editor::{Editor, Input},
+    term::{Keys, RawMode, SharedKeys},
+};
 use harness_core::permissions::PermissionMode;
 use harness_runtime::chat::{Approval, ChatOptions, ChatSession, ChatUi, DEFAULT_MAX_TURNS};
 use serde_json::{Value, json};
@@ -22,6 +26,9 @@ pub struct SessionArgs {
     pub permission_mode: Option<String>,
     pub model: Option<String>,
     pub max_turns: Option<u32>,
+    pub allowed_tools: Vec<String>,
+    pub disallowed_tools: Vec<String>,
+    pub append_system: Option<String>,
 }
 
 fn parse_mode(mode: Option<&str>) -> Result<Option<PermissionMode>, String> {
@@ -46,7 +53,12 @@ fn project_root() -> Result<PathBuf, String> {
     top.unwrap_or(cwd).canonicalize().map_err(|e| e.to_string())
 }
 
-fn options(data_dir: &Path, args: &SessionArgs, interactive: bool) -> Result<ChatOptions, String> {
+fn options(
+    data_dir: &Path,
+    args: &SessionArgs,
+    interactive: bool,
+    project_trusted: bool,
+) -> Result<ChatOptions, String> {
     Ok(ChatOptions {
         data_dir: data_dir.to_path_buf(),
         root: project_root()?,
@@ -56,6 +68,11 @@ fn options(data_dir: &Path, args: &SessionArgs, interactive: bool) -> Result<Cha
         max_turns: args.max_turns.unwrap_or(DEFAULT_MAX_TURNS),
         // The Browser tool appears only when Ego Lite's `ego-browser` is installed.
         browser: harness_runtime::browser::find(),
+        home: std::env::var_os("HOME").map(PathBuf::from),
+        project_trusted,
+        allowed_tools: args.allowed_tools.clone(),
+        disallowed_tools: args.disallowed_tools.clone(),
+        append_system: args.append_system.clone(),
     })
 }
 
@@ -94,6 +111,58 @@ struct Screen {
     queued: std::collections::VecDeque<(String, String)>,
     /// Header of the running call, printed but not yet followed by its result.
     running: bool,
+    /// Streamed text waiting for the end of its line, to render it as markdown.
+    pending: String,
+    in_code: bool,
+}
+
+/// Terminal styling for one line of markdown.
+fn render_markdown_line(style: &Style, line: &str, in_code: &mut bool) -> String {
+    if !style.color {
+        return line.to_owned();
+    }
+    if line.trim_start().starts_with("```") {
+        *in_code = !*in_code;
+        return style.paint("2", line);
+    }
+    if *in_code {
+        return style.paint("36", line);
+    }
+    let trimmed = line.trim_start();
+    if trimmed.starts_with('#') && trimmed.trim_start_matches('#').starts_with(' ') {
+        return style.paint("1;4", trimmed.trim_start_matches('#').trim_start());
+    }
+    let indent = &line[..line.len() - trimmed.len()];
+    let (bullet, rest) = match trimmed.strip_prefix("- ").or(trimmed.strip_prefix("* ")) {
+        Some(rest) => ("• ", rest),
+        None => ("", trimmed),
+    };
+    format!("{indent}{bullet}{}", render_inline(style, rest))
+}
+
+/// `**bold**` and `` `code` `` spans; unbalanced markers are left as written.
+fn render_inline(style: &Style, text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    loop {
+        let bold = rest.find("**");
+        let code = rest.find('`');
+        let (at, marker, ansi) = match (bold, code) {
+            (Some(b), Some(c)) if b < c => (b, "**", "1"),
+            (_, Some(c)) => (c, "`", "36"),
+            (Some(b), None) => (b, "**", "1"),
+            (None, None) => break,
+        };
+        let after = &rest[at + marker.len()..];
+        let Some(end) = after.find(marker).filter(|e| *e > 0) else {
+            break;
+        };
+        out.push_str(&rest[..at]);
+        out.push_str(&style.paint(ansi, &after[..end]));
+        rest = &after[end + marker.len()..];
+    }
+    out.push_str(rest);
+    out
 }
 
 impl Screen {
@@ -106,8 +175,16 @@ impl Screen {
     fn end_stream(&mut self) {
         self.clear_status();
         if self.streaming {
+            let rest = std::mem::take(&mut self.pending);
+            if !rest.is_empty() {
+                print!(
+                    "{}",
+                    render_markdown_line(&self.style, &rest, &mut self.in_code)
+                );
+            }
             println!();
             self.streaming = false;
+            self.in_code = false;
         }
     }
     /// Print whole lines, ending any streamed text first.
@@ -123,7 +200,20 @@ impl Screen {
             self.streaming = true;
             self.streamed_turn = true;
         }
-        print!("{text}");
+        if !self.style.color {
+            print!("{text}");
+        } else {
+            self.pending.push_str(text);
+            while let Some(end) = self.pending.find('\n') {
+                let line: String = self.pending.drain(..=end).collect();
+                let rendered = render_markdown_line(
+                    &self.style,
+                    line.trim_end_matches('\n'),
+                    &mut self.in_code,
+                );
+                println!("{rendered}");
+            }
+        }
         let _ = std::io::stdout().flush();
     }
     /// What the agent is doing now: the in-progress todo when there is one.
@@ -169,6 +259,8 @@ impl Screen {
 struct TerminalUi {
     screen: Arc<Mutex<Screen>>,
     style: Style,
+    /// Keyboard reader when on a terminal; approvals then use a menu.
+    keys: Option<SharedKeys>,
 }
 
 impl TerminalUi {
@@ -186,6 +278,8 @@ impl TerminalUi {
             todos: Value::Null,
             queued: Default::default(),
             running: false,
+            pending: String::new(),
+            in_code: false,
         }));
         if live {
             let weak = Arc::downgrade(&screen);
@@ -200,7 +294,11 @@ impl TerminalUi {
                 }
             });
         }
-        Self { screen, style }
+        Self {
+            screen,
+            style,
+            keys: None,
+        }
     }
     fn screen(&self) -> std::sync::MutexGuard<'_, Screen> {
         self.screen.lock().unwrap_or_else(|e| e.into_inner())
@@ -241,7 +339,13 @@ impl ChatUi for TerminalUi {
             // Already on screen as it streamed; just finish the line.
             screen.end_stream();
         } else {
-            screen.line(&format!("\n{}", text.trim_end()));
+            let mut in_code = false;
+            let body: Vec<String> = text
+                .trim_end()
+                .lines()
+                .map(|l| render_markdown_line(&self.style, l, &mut in_code))
+                .collect();
+            screen.line(&format!("\n{}", body.join("\n")));
         }
     }
     fn tool_call(&mut self, name: &str, summary: &str) {
@@ -309,6 +413,42 @@ impl ChatUi for TerminalUi {
             let mut screen = self.screen();
             screen.busy = false;
             screen.end_stream();
+        }
+        // A multi-line question is a diff followed by the question itself.
+        let (preview, question) = question.rsplit_once('\n').unwrap_or(("", question));
+        for line in preview.lines() {
+            let code = match line.as_bytes().first() {
+                Some(b'-') => "31",
+                Some(b'+') => "32",
+                _ => "2",
+            };
+            println!("{}", self.style.paint(code, line));
+        }
+        if let Some(keys) = self.keys.clone() {
+            let raw = crate::term::RawMode::enable();
+            // Keys typed while the agent worked must not answer this.
+            while keys
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .next(std::time::Duration::ZERO)
+                .is_some()
+            {}
+            let choice = crate::editor::choose(
+                &keys,
+                &[question.to_owned()],
+                &[
+                    "Yes".to_owned(),
+                    "Yes, and don't ask again this session".to_owned(),
+                    "No".to_owned(),
+                ],
+            );
+            drop(raw);
+            self.screen().busy = true;
+            return match choice {
+                Some(0) => Approval::Yes,
+                Some(1) => Approval::Always,
+                _ => Approval::No,
+            };
         }
         let answer = loop {
             print!(
@@ -399,22 +539,98 @@ const HELP: &str = "Commands:
   /clear             start a new conversation
   /compact           summarise older history to free context
   /cost              spend so far in this session
-  /model             show the model
+  /model [ID]        show or switch the model
+  /resume            pick a saved session of this repository
+  /init              write a NOVA.md describing this repository
+  /permissions       show the rules in force
   /mode [MODE]       show or set permissions: default, acceptEdits, plan, trusted
   /todos             show the current todo list
+Custom commands load from .nova/commands, .claude/commands and .claude/skills.
+!command runs a shell command; \"# note\" saves a note to project memory.
 Ctrl-C interrupts a running turn. Resume later with `nova chat --continue` or
 `nova chat --resume <session-id>`.";
+
+const INIT_PROMPT: &str = "Study this repository and write a concise NOVA.md at its root for \
+future agents: how to build, test and lint it, its architecture, and conventions that are not \
+obvious from the code. If NOVA.md or CLAUDE.md already exists, improve it instead.";
+
+fn next_mode(mode: PermissionMode) -> PermissionMode {
+    match mode {
+        PermissionMode::Default => PermissionMode::AcceptEdits,
+        PermissionMode::AcceptEdits => PermissionMode::Plan,
+        _ => PermissionMode::Default,
+    }
+}
+
+/// Ask whether this project's hooks and allow rules may apply; remembers a yes.
+fn resolve_trust(data_dir: &Path, root: &Path, keys: Option<&SharedKeys>) -> Result<bool, String> {
+    use harness_runtime::claude_compat as compat;
+    if compat::is_trusted(data_dir, root) {
+        return Ok(true);
+    }
+    let Some(keys) = keys else {
+        eprintln!(
+            "Note: ignoring this project's hooks, allow rules and permission mode because \
+             the folder is not trusted. Run `nova` here interactively to trust it."
+        );
+        return Ok(false);
+    };
+    println!("This project's configuration can run commands or widen permissions:");
+    for line in compat::trust_request(root).iter().take(30) {
+        let line: String = line.chars().take(160).collect();
+        println!("  {line}");
+    }
+    let raw = RawMode::enable();
+    let choice = crate::editor::choose(
+        keys,
+        &[format!("Trust {}?", root.display())],
+        &[
+            "Yes, apply this configuration".to_owned(),
+            "No, keep only its restrictions".to_owned(),
+        ],
+    );
+    drop(raw);
+    let trusted = choice == Some(0);
+    if trusted {
+        compat::remember_trust(data_dir, root)?;
+    }
+    Ok(trusted)
+}
+
+fn pick_session(data_dir: &Path, root: &Path, keys: Option<&SharedKeys>) -> Option<String> {
+    let sessions = harness_runtime::chat::list_sessions(data_dir, root);
+    let keys = keys?;
+    let shown: Vec<_> = sessions.iter().take(9).collect();
+    if shown.is_empty() {
+        println!("No saved sessions for this repository.");
+        return None;
+    }
+    let labels: Vec<String> = shown
+        .iter()
+        .map(|(id, _, first)| format!("{}  {first}", &id[..8.min(id.len())]))
+        .collect();
+    let raw = RawMode::enable();
+    let choice = crate::editor::choose(keys, &["Resume which session?".to_owned()], &labels);
+    drop(raw);
+    choice.map(|i| shown[i].0.clone())
+}
 
 /// `nova chat`: an interactive session in the current repository.
 pub fn chat(
     data_dir: &Path,
-    args: SessionArgs,
+    mut args: SessionArgs,
     resume: Option<String>,
     continue_last: bool,
+    initial: Option<String>,
 ) -> Result<String, String> {
     let runtime = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
-    let options = options(data_dir, &args, true)?;
+    let tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    let keys = tty.then(Keys::start);
+    let root = project_root()?;
+    let trusted = resolve_trust(data_dir, &root, keys.as_ref())?;
+    let options = options(data_dir, &args, true, trusted)?;
     let resume = match (resume, continue_last) {
+        (Some(id), _) if id.is_empty() => pick_session(data_dir, &root, keys.as_ref()),
         (Some(id), _) => Some(id),
         (None, true) => Some(
             harness_runtime::chat::latest_session(data_dir, &options.root)
@@ -441,6 +657,9 @@ pub fn chat(
         ),
         style.paint("2", "Type a message, /help for commands, Ctrl-D to exit."),
     );
+    for warning in &session.warnings {
+        println!("{}", style.paint("33", &format!("warning: {warning}")));
+    }
     if resume.is_some() {
         println!(
             "{}",
@@ -455,31 +674,122 @@ pub fn chat(
         );
     }
     let mut ui = TerminalUi::new(style, std::io::stdout().is_terminal());
-    let stdin = std::io::stdin();
-    loop {
-        print!("\n{} ", ui.style.paint("36", ">"));
-        let _ = std::io::stdout().flush();
-        let mut line = String::new();
-        if stdin
-            .lock()
-            .read_line(&mut line)
-            .map_err(|e| e.to_string())?
-            == 0
-        {
-            println!();
-            break;
+    ui.keys = keys.clone();
+    let mut editor = keys
+        .clone()
+        .map(|keys| Editor::new(keys, data_dir.join("chat_history.jsonl"), root.clone()));
+    let refresh_commands = |editor: &mut Option<Editor>, session: &ChatSession| {
+        if let Some(editor) = editor {
+            let mut list: Vec<(String, String)> = [
+                ("help", "show help"),
+                ("clear", "start a new conversation"),
+                ("compact", "summarise older history"),
+                ("cost", "spend so far"),
+                ("model", "show or switch the model"),
+                ("mode", "show or set the permission mode"),
+                ("resume", "pick a saved session"),
+                ("init", "write a NOVA.md for this repository"),
+                ("permissions", "show the rules in force"),
+                ("todos", "show the todo list"),
+                ("exit", "leave"),
+            ]
+            .iter()
+            .map(|(n, d)| ((*n).to_owned(), (*d).to_owned()))
+            .collect();
+            list.extend(
+                session
+                    .commands
+                    .iter()
+                    .map(|c| (c.name.clone(), c.description.clone())),
+            );
+            editor.commands = list;
         }
-        let message = line.trim();
+    };
+    refresh_commands(&mut editor, &session);
+    let stdin = std::io::stdin();
+    let mut first = initial;
+    loop {
+        let line = if let Some(text) = first.take() {
+            text
+        } else if let Some(editor) = &mut editor {
+            let raw = RawMode::enable();
+            let mode = std::cell::Cell::new(session.mode);
+            let input = editor.read(
+                "",
+                &mut || {
+                    format!(
+                        "permissions: {} (shift+tab to cycle)",
+                        mode_name(mode.get())
+                    )
+                },
+                &mut || mode.set(next_mode(mode.get())),
+            );
+            drop(raw);
+            session.mode = mode.get();
+            match input {
+                Input::Submit(text) => text,
+                Input::Exit => {
+                    println!();
+                    break;
+                }
+            }
+        } else {
+            print!("\n{} ", ui.style.paint("36", ">"));
+            let _ = std::io::stdout().flush();
+            let mut line = String::new();
+            if stdin
+                .lock()
+                .read_line(&mut line)
+                .map_err(|e| e.to_string())?
+                == 0
+            {
+                println!();
+                break;
+            }
+            line
+        };
+        let mut message = line.trim().to_owned();
         if message.is_empty() {
             continue;
         }
-        if let Some(command) = message.strip_prefix('/') {
+        if let Some(command) = message.strip_prefix('!') {
+            let status = std::process::Command::new("sh")
+                .args(["-c", command])
+                .current_dir(&session.root)
+                .status();
+            if let Err(e) = status {
+                println!("{e}");
+            }
+            continue;
+        }
+        if let Some(note) = message.strip_prefix("# ") {
+            let file = ["CLAUDE.md", "NOVA.md"]
+                .iter()
+                .map(|n| session.root.join(n))
+                .find(|p| p.exists())
+                .unwrap_or_else(|| session.root.join("NOVA.md"));
+            let saved = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&file)
+                .and_then(|mut f| writeln!(f, "- {note}"));
+            match saved {
+                Ok(()) => println!(
+                    "Saved to {} (applies from the next session).",
+                    file.display()
+                ),
+                Err(e) => println!("{e}"),
+            }
+            continue;
+        }
+        if let Some(command) = message.clone().strip_prefix('/') {
             let (name, rest) = command.split_once(' ').unwrap_or((command, ""));
+            let mut send = None;
             match name {
                 "exit" | "quit" => break,
                 "help" => println!("{HELP}"),
                 "clear" => {
-                    let options = self::options(data_dir, &args, true)?;
+                    let options = self::options(data_dir, &args, true, trusted)?;
                     let mode = session.mode;
                     session = ChatSession::open(options, None)?;
                     session.mode = mode;
@@ -494,7 +804,46 @@ pub fn chat(
                     let (usd, output) = session.cost();
                     println!("${usd:.4} · {output} output tokens");
                 }
-                "model" => println!("{}", session.model_name()),
+                "model" if rest.trim().is_empty() => println!("{}", session.model_name()),
+                "model" => {
+                    let previous = args.model.replace(rest.trim().to_owned());
+                    let keep = (session.transcript_len() > 0).then(|| session.id.clone());
+                    let reopened = self::options(data_dir, &args, true, trusted)
+                        .and_then(|o| ChatSession::open(o, keep.as_deref()));
+                    match reopened {
+                        Ok(next) => {
+                            let mode = session.mode;
+                            session = next;
+                            session.mode = mode;
+                            println!("model: {}", session.model_name());
+                        }
+                        Err(e) => {
+                            args.model = previous;
+                            println!("{e}");
+                        }
+                    }
+                }
+                "resume" => {
+                    if let Some(id) = pick_session(data_dir, &root, keys.as_ref()) {
+                        let options = self::options(data_dir, &args, true, trusted)?;
+                        match ChatSession::open(options, Some(&id)) {
+                            Ok(next) => {
+                                session = next;
+                                ui.screen().todos = Value::Null;
+                                println!("Resumed ({} messages).", session.transcript_len());
+                            }
+                            Err(e) => println!("{e}"),
+                        }
+                    }
+                }
+                "init" => send = Some(INIT_PROMPT.to_owned()),
+                "permissions" => {
+                    let (allow, ask, deny) = session.rules();
+                    println!(
+                        "mode: {}\nallow: {allow:?}\nask: {ask:?}\ndeny: {deny:?}",
+                        mode_name(session.mode)
+                    );
+                }
                 "mode" if rest.trim().is_empty() => println!("{}", mode_name(session.mode)),
                 "mode" => match parse_mode(Some(rest.trim())) {
                     Ok(Some(mode)) => {
@@ -505,13 +854,20 @@ pub fn chat(
                     Err(e) => println!("{e}"),
                 },
                 "todos" => println!("{}", render_todos(&ui.style, &ui.todos())),
-                _ => println!("Unknown command /{name}. Try /help."),
+                other => match session.commands.iter().find(|c| c.name == other) {
+                    Some(custom) => send = Some(custom.prompt(rest)),
+                    None => println!("Unknown command /{other}. Try /help."),
+                },
             }
-            continue;
+            refresh_commands(&mut editor, &session);
+            match send {
+                Some(text) => message = text,
+                None => continue,
+            }
         }
         let cancel = interrupts.begin();
         ui.begin();
-        let result = runtime.block_on(session.send(message, &mut ui, cancel));
+        let result = runtime.block_on(session.send(&message, &mut ui, cancel));
         ui.end();
         interrupts.end();
         match result {
@@ -526,6 +882,7 @@ pub fn chat(
             Err(e) => println!("{}", ui.style.paint("31", &format!("Error: {e}"))),
         }
     }
+    crate::term::restore();
     if session.transcript_len() == 0 {
         return Ok(String::new());
     }
@@ -575,13 +932,29 @@ impl HeadlessUi {
 }
 impl ChatUi for HeadlessUi {
     fn assistant_text(&mut self, text: &str) {
-        self.emit(json!({"type":"assistant","text":text}));
+        self.emit(json!({
+            "type":"assistant",
+            "message":{"role":"assistant","content":[{"type":"text","text":text}]},
+            "text":text,
+        }));
     }
     fn tool_call(&mut self, name: &str, summary: &str) {
-        self.emit(json!({"type":"tool_use","name":name,"summary":summary}));
+        self.emit(json!({
+            "type":"assistant",
+            "message":{"role":"assistant","content":[
+                {"type":"tool_use","name":name,"input":{"summary":summary}}]},
+            "name":name,
+            "summary":summary,
+        }));
     }
     fn tool_result(&mut self, ok: bool, summary: &str) {
-        self.emit(json!({"type":"tool_result","ok":ok,"summary":summary}));
+        self.emit(json!({
+            "type":"user",
+            "message":{"role":"user","content":[
+                {"type":"tool_result","content":summary,"is_error":!ok}]},
+            "ok":ok,
+            "summary":summary,
+        }));
     }
     fn todos(&mut self, todos: &Value) {
         self.emit(json!({"type":"todos","todos":todos["todos"]}));
@@ -589,6 +962,11 @@ impl ChatUi for HeadlessUi {
     fn ask(&mut self, _question: &str) -> Approval {
         Approval::No
     }
+}
+
+/// Latest session of the repository containing the working directory.
+pub fn latest_for_cwd(data_dir: &Path) -> Option<String> {
+    harness_runtime::chat::latest_session(data_dir, &project_root().ok()?)
 }
 
 /// `nova -p "<prompt>"`: one non-interactive turn; prints the result.
@@ -611,12 +989,27 @@ pub fn print(
         return Err("the prompt is empty".into());
     }
     let runtime = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
-    let mut session = ChatSession::open(options(data_dir, &args, false)?, resume.as_deref())?;
+    let root = project_root()?;
+    let trusted = resolve_trust(data_dir, &root, None)?;
+    let mut session =
+        ChatSession::open(options(data_dir, &args, false, trusted)?, resume.as_deref())?;
+    for warning in &session.warnings {
+        eprintln!("warning: {warning}");
+    }
+    let started = std::time::Instant::now();
     let interrupts = Interrupts::install(&runtime);
     let mut ui = HeadlessUi {
         stream: format == OutputFormat::StreamJson,
         events: Vec::new(),
     };
+    ui.emit(json!({
+        "type":"system",
+        "subtype":"init",
+        "session_id":session.id,
+        "model":session.model_name(),
+        "cwd":session.root,
+        "permissionMode":mode_name(session.mode),
+    }));
     let cancel = interrupts.begin();
     let result = runtime.block_on(session.send(&prompt, &mut ui, cancel));
     interrupts.end();
@@ -630,6 +1023,10 @@ pub fn print(
     };
     let report = json!({
         "type": "result",
+        "subtype": if error.is_some() { "error_during_execution" } else { "success" },
+        "duration_ms": u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        "total_cost_usd": usd,
+        "usage": {"output_tokens": output},
         "session_id": session.id,
         "result": text,
         "is_error": error.is_some(),

@@ -1,4 +1,4 @@
-//! Interactive and headless agent sessions (HANDOVER_V3 CC-16).
+//! Interactive and headless agent sessions (CC-16).
 //!
 //! A session is one Rust-owned conversation in the user's repository. Edits apply to the
 //! checkout directly, as in other terminal coding agents (D5 `--in-place`; chosen as the
@@ -77,6 +77,15 @@ pub struct ChatOptions {
     pub max_turns: u32,
     /// `ego-browser` (Ego Lite) for the Browser tool; `None` leaves it out.
     pub browser: Option<PathBuf>,
+    /// Home directory for user-level settings, memory and commands.
+    pub home: Option<PathBuf>,
+    /// Whether the project's own hooks, allow rules and mode may apply.
+    pub project_trusted: bool,
+    /// `--allowedTools` / `--disallowedTools` rules for this session.
+    pub allowed_tools: Vec<String>,
+    pub disallowed_tools: Vec<String>,
+    /// `--append-system-prompt` text.
+    pub append_system: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -104,7 +113,18 @@ pub struct ChatSession {
     browser: Option<crate::browser::EgoBrowser>,
     /// Domain the user approved once for the current page (cleared on navigation away).
     browser_page_ok: Option<String>,
+    hooks: harness_core::hooks::HooksConfig,
+    /// Parts of the configuration Nova could not use.
+    pub warnings: Vec<String>,
+    /// Custom slash commands and skills.
+    pub commands: Vec<crate::commands::CustomCommand>,
+    resumed: bool,
+    session_started: bool,
+    stop_rounds: u32,
 }
+
+/// Times a Stop hook may send the agent back to work for one user message.
+const MAX_STOP_CONTINUATIONS: u32 = 3;
 
 fn chat_tools() -> Vec<String> {
     [
@@ -173,6 +193,35 @@ fn now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+/// Saved sessions for `root`, newest first: (id, updated, first user message).
+pub fn list_sessions(data_dir: &Path, root: &Path) -> Vec<(String, u64, String)> {
+    let Ok(entries) = std::fs::read_dir(sessions_dir(data_dir)) else {
+        return Vec::new();
+    };
+    let mut found: Vec<(String, u64, String)> = entries
+        .flatten()
+        .filter_map(|e| std::fs::read(e.path()).ok())
+        .filter_map(|b| serde_json::from_slice::<SavedSession>(&b).ok())
+        .filter(|s| s.root == root)
+        .map(|s| {
+            let first = s
+                .messages
+                .iter()
+                .flat_map(|m| m.content.iter())
+                .find_map(|b| match b {
+                    ContentBlock::Text { text } if !text.starts_with("<system-reminder>") => {
+                        Some(text.lines().next().unwrap_or("").to_owned())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_default();
+            (s.id, s.updated, first)
+        })
+        .collect();
+    found.sort_by_key(|s| std::cmp::Reverse(s.1));
+    found
+}
+
 /// Most recent saved session for `root`, if any.
 pub fn latest_session(data_dir: &Path, root: &Path) -> Option<String> {
     let entries = std::fs::read_dir(sessions_dir(data_dir)).ok()?;
@@ -191,7 +240,6 @@ impl ChatSession {
         let store = crate::provider_config::ProviderStore::new(&options.data_dir);
         let live_config = store.load()?.live_config()?;
         let python = store.python(None)?;
-        let connections = store.connections(&live_config)?;
         let saved = match resume {
             Some(id) => {
                 if !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
@@ -222,12 +270,14 @@ impl ChatSession {
             .require(&model_id, Some("repo.patch"), true)
             .map_err(|e| format!("model {model_id}: {e}"))?
             .clone();
-        let connection = connections.get(&model.provider).ok_or_else(|| {
-            format!(
-                "provider {} is not connected; run `nova providers`",
-                model.provider
-            )
-        })?;
+        let connection = store
+            .connection(&live_config, &model.provider)?
+            .ok_or_else(|| {
+                format!(
+                    "provider {} is not connected; run `nova providers`",
+                    model.provider
+                )
+            })?;
         let cap = live_config.run_cap_microdollars as f64 / 1_000_000.0;
         let task = session_task(cap)?;
         let decision = RoutingDecision {
@@ -256,17 +306,36 @@ impl ChatSession {
             })?
             .with_task_timeout(Duration::from_secs(600))
             .without_artifact_cleanup();
-        let crate::permissions::LoadedSettings { permissions, .. } =
-            crate::permissions::load_all_settings(
-                std::env::var_os("HOME").map(PathBuf::from).as_deref(),
-                &options.root,
-            )?;
+        let crate::permissions::LoadedSettings {
+            mut permissions,
+            hooks,
+            mut warnings,
+            ..
+        } = crate::permissions::load_gated(
+            options.home.as_deref(),
+            &options.root,
+            options.project_trusted,
+        )?;
+        permissions.allow.extend(options.allowed_tools);
+        permissions.deny.extend(options.disallowed_tools);
+        PermissionEngine::new(permissions.clone(), true).map_err(|e| format!("tool rule: {e}"))?;
         let mode = options.mode.or(permissions.mode).unwrap_or_default();
-        let project_memory = crate::project_memory::render(&crate::project_memory::load(
+        let cwd = std::env::current_dir()
+            .and_then(|d| d.canonicalize())
+            .unwrap_or_else(|_| options.root.clone());
+        let commands = crate::commands::load(&options.root, options.home.as_deref());
+        let mut sections = vec![crate::project_memory::render(&crate::project_memory::load(
             &options.root,
-            &options.root,
-            std::env::var_os("HOME").map(PathBuf::from).as_deref(),
-        ));
+            &cwd,
+            options.home.as_deref(),
+        ))];
+        sections.push(crate::commands::skills_prompt(&commands));
+        sections.extend(options.append_system);
+        sections.retain(|s| !s.trim().is_empty());
+        let project_memory = sections.join("\n\n");
+        let (_, agent_errors) = crate::subagents::load_custom(&options.root);
+        warnings.extend(agent_errors);
+        let resumed = saved.is_some();
         let id = saved
             .map(|s| s.id)
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
@@ -296,6 +365,12 @@ impl ChatSession {
             tools,
             browser,
             browser_page_ok: None,
+            hooks,
+            warnings,
+            commands,
+            resumed,
+            session_started: false,
+            stop_rounds: 0,
         })
     }
 
@@ -312,6 +387,33 @@ impl ChatSession {
         self.live.transcript().len()
     }
 
+    /// Allow, ask and deny rules in force, for `/permissions`.
+    pub fn rules(&self) -> (&[String], &[String], &[String]) {
+        (
+            &self.permissions.allow,
+            &self.permissions.ask,
+            &self.permissions.deny,
+        )
+    }
+
+    async fn run_hook(
+        &self,
+        event: harness_core::hooks::HookEvent,
+        tool: Option<&str>,
+        payload: Value,
+    ) -> crate::hooks::HookOutcome {
+        let mut input = json!({
+            "session_id": self.id,
+            "transcript_path": sessions_dir(&self.data_dir).join(format!("{}.json", self.id)),
+            "permission_mode": self.mode,
+        });
+        if let (Some(input), Value::Object(extra)) = (input.as_object_mut(), payload) {
+            input.extend(extra);
+        }
+        // Project hooks were already removed at load unless the user trusted them.
+        crate::hooks::run(&self.hooks, true, event, tool, input, &self.root).await
+    }
+
     /// Run one user message to the end of the agent's turn (or until `cancel`).
     pub async fn send(
         &mut self,
@@ -319,7 +421,44 @@ impl ChatSession {
         ui: &mut dyn ChatUi,
         cancel: watch::Receiver<bool>,
     ) -> Result<TurnSummary, String> {
+        use harness_core::hooks::HookEvent;
         let before = self.live.transcript().len();
+        let mut notes = Vec::new();
+        if !self.session_started {
+            self.session_started = true;
+            let source = if self.resumed { "resume" } else { "startup" };
+            let outcome = self
+                .run_hook(HookEvent::SessionStart, None, json!({"source": source}))
+                .await;
+            notes.extend(outcome.context);
+        }
+        if self.stop_rounds == 0 {
+            let outcome = self
+                .run_hook(
+                    HookEvent::UserPromptSubmit,
+                    None,
+                    json!({"prompt": message}),
+                )
+                .await;
+            if let Some(reason) = outcome.blocked {
+                return Err(format!("blocked by a UserPromptSubmit hook: {reason}"));
+            }
+            notes.extend(outcome.context);
+        }
+        let mut message = message.to_owned();
+        for note in notes.iter().rev() {
+            message = format!("<system-reminder>{note}</system-reminder>\n{message}");
+        }
+        let mut allowed_tools = self.tools.clone();
+        if self.mode == PermissionMode::Plan {
+            allowed_tools.push("plan.present".into());
+            message = format!(
+                "<system-reminder>Plan mode is on: you can only read and investigate. When \
+                 you know what to change, call PresentPlan for the user's approval. Do not \
+                 try to edit files or run commands until it is approved.</system-reminder>\n\
+                 {message}"
+            );
+        }
         let start = StartTask {
             role: "agent".into(),
             worktree_id: "chat".into(),
@@ -328,7 +467,7 @@ impl ChatSession {
                 model_id: self.live.model.model_id.clone(),
             },
             context_manifest_hash: "chat".into(),
-            allowed_tools: self.tools.clone(),
+            allowed_tools,
             max_tool_calls: 1000,
             max_model_turns: Some(self.max_turns),
             max_output_tokens: u32::try_from(self.live.remaining().1)
@@ -344,8 +483,8 @@ impl ChatSession {
         self.live.set_delta_sink(ui.delta_sink());
         let mut broker = ChatBroker {
             session: self,
-            ui,
-            message: message.to_owned(),
+            ui: &mut *ui,
+            message,
             interrupted,
             turns: 0,
         };
@@ -402,11 +541,40 @@ impl ChatSession {
             }
         };
         self.save()?;
+        if outcome.as_ref().is_ok_and(|s| !s.interrupted) {
+            let active = self.stop_rounds > 0;
+            let stop = self
+                .run_hook(HookEvent::Stop, None, json!({"stop_hook_active": active}))
+                .await;
+            if let Some(reason) = stop.blocked
+                && self.stop_rounds < MAX_STOP_CONTINUATIONS
+            {
+                self.stop_rounds += 1;
+                let again = format!(
+                    "<system-reminder>A Stop hook asked you to keep working before \
+                     finishing: {reason}</system-reminder>"
+                );
+                let result = Box::pin(self.send(&again, ui, cancel)).await;
+                self.stop_rounds = 0;
+                return result;
+            }
+        }
+        self.stop_rounds = 0;
         outcome
     }
 
     /// `/compact`: summarise older history now.
     pub async fn compact(&mut self) -> Result<String, String> {
+        let hook = self
+            .run_hook(
+                harness_core::hooks::HookEvent::PreCompact,
+                None,
+                json!({"trigger": "manual"}),
+            )
+            .await;
+        if let Some(reason) = hook.blocked {
+            return Err(reason);
+        }
         let (response, _) = self
             .live
             .compact(&ToolRequest {
@@ -498,6 +666,59 @@ pub fn summarize_call(name: &str, input: &serde_json::Map<String, Value>) -> Str
     }
 }
 
+/// Lines of an approval diff shown before asking.
+const MAX_PREVIEW_LINES: usize = 60;
+
+/// `-`/`+` lines describing an edit, or the content of a new file.
+pub fn edit_preview(input: &Value) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    let mut pair = |old: &str, new: &str| {
+        lines.extend(old.lines().map(|l| format!("- {l}")));
+        lines.extend(new.lines().map(|l| format!("+ {l}")));
+    };
+    if let (Some(old), Some(new)) = (
+        input.get("old").and_then(Value::as_str),
+        input.get("new").and_then(Value::as_str),
+    ) {
+        pair(old, new);
+    } else if let Some(edits) = input.get("edits").and_then(Value::as_array) {
+        for edit in edits {
+            pair(
+                edit["old"].as_str().unwrap_or(""),
+                edit["new"].as_str().unwrap_or(""),
+            );
+        }
+    } else if let Some(content) = input.get("content").and_then(Value::as_str) {
+        pair("", content);
+    }
+    if lines.len() > MAX_PREVIEW_LINES {
+        let hidden = lines.len() - MAX_PREVIEW_LINES;
+        lines.truncate(MAX_PREVIEW_LINES);
+        lines.push(format!("… {hidden} more lines"));
+    }
+    lines.join("\n")
+}
+
+/// The tool input as Claude Code hooks expect it, alongside Nova's own fields.
+fn hook_tool_input(root: &Path, tool: &str, input: &Value, shown: &str) -> Value {
+    let mut out = input.clone();
+    let Some(map) = out.as_object_mut() else {
+        return out;
+    };
+    if tool == "Bash" {
+        map.insert("command".into(), shown.into());
+    }
+    if let Some(path) = input.get("path").and_then(Value::as_str) {
+        map.insert("file_path".into(), root.join(path).to_string_lossy().into());
+    }
+    for (from, to) in [("old", "old_string"), ("new", "new_string")] {
+        if let Some(value) = input.get(from) {
+            map.insert(to.into(), value.clone());
+        }
+    }
+    out
+}
+
 struct ChatBroker<'a> {
     session: &'a mut ChatSession,
     ui: &'a mut dyn ChatUi,
@@ -549,8 +770,12 @@ impl ChatBroker<'_> {
                 let key = if tool == "Browser" {
                     format!("Browser({})", domain.clone().unwrap_or_default())
                 } else if tool == "Bash" {
-                    // "always" for a command covers the same program and subcommand.
-                    let words: Vec<&str> = argv.iter().take(2).map(String::as_str).collect();
+                    // "always" covers the same program and subcommand, except for shell
+                    // scripts and risky commands, where it covers only this exact command.
+                    let exact = harness_core::permissions::shell_script(&argv).is_some()
+                        || harness_core::approval::classify(&argv).is_some();
+                    let count = if exact { argv.len() } else { 2 };
+                    let words: Vec<&str> = argv.iter().take(count).map(String::as_str).collect();
                     format!("Bash({})", words.join(" "))
                 } else {
                     "edits".to_owned()
@@ -582,13 +807,14 @@ impl ChatBroker<'_> {
                     };
                     format!("Run `{shown}`?")
                 } else {
-                    format!(
-                        "Allow {tool} to {}?",
-                        input
-                            .get("path")
-                            .and_then(Value::as_str)
-                            .unwrap_or("a file")
-                    )
+                    let path = input
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .unwrap_or("a file");
+                    match edit_preview(input) {
+                        preview if preview.is_empty() => format!("Allow {tool} to {path}?"),
+                        preview => format!("{preview}\nAllow {tool} to {path}?"),
+                    }
                 };
                 match self.ui.ask(&question) {
                     Approval::Yes => {
@@ -726,6 +952,36 @@ impl ToolBroker for ChatBroker<'_> {
                 response
             }
             "browser.run" => self.browser(request).await,
+            "plan.present" => {
+                let plan = request
+                    .arguments
+                    .get("plan")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if !self.session.interactive {
+                    return deny("permission_denied: a headless run cannot approve a plan");
+                }
+                self.ui.assistant_text(plan);
+                let answer = self.ui.ask(
+                    "Approve this plan? [yes: ask before each edit / always: accept edits / no: keep planning]",
+                );
+                let mode = match answer {
+                    Approval::Yes => PermissionMode::Default,
+                    Approval::Always => PermissionMode::AcceptEdits,
+                    Approval::No => {
+                        return deny(
+                            "plan_rejected: the user wants changes to the plan. Ask what \
+                             they would like changed.",
+                        );
+                    }
+                };
+                self.session.mode = mode;
+                ToolResponse {
+                    ok: true,
+                    result: Some(json!({"approved": true})),
+                    error: None,
+                }
+            }
             "todo.write" => match crate::todos::validate(&request.arguments) {
                 Ok(todos) => {
                     self.ui.todos(&todos);
@@ -778,6 +1034,20 @@ impl ToolBroker for ChatBroker<'_> {
                         .unwrap_or("")
                         .to_owned(),
                 };
+                let root = self.session.root.clone();
+                let hook_input = hook_tool_input(&root, tool, &input, &shown);
+                let pre = self
+                    .session
+                    .run_hook(
+                        harness_core::hooks::HookEvent::PreToolUse,
+                        Some(tool),
+                        json!({"tool_input": hook_input}),
+                    )
+                    .await;
+                if let Some(reason) = pre.blocked {
+                    self.ui.tool_result(false, &first_line(Some(&reason)));
+                    return deny(format!("hook_blocked: {reason}"));
+                }
                 self.ui.tool_started(tool, &shown);
                 if tool == "Bash"
                     && let Some(argv) = input
@@ -786,7 +1056,30 @@ impl ToolBroker for ChatBroker<'_> {
                 {
                     self.session.inner.approve(argv);
                 }
-                let response = self.session.inner.handle(&normalized).await;
+                let mut response = self.session.inner.handle(&normalized).await;
+                let post = self
+                    .session
+                    .run_hook(
+                        harness_core::hooks::HookEvent::PostToolUse,
+                        Some(tool),
+                        json!({
+                            "tool_input": hook_input,
+                            "tool_response": {"ok": response.ok, "error": response.error},
+                        }),
+                    )
+                    .await;
+                let mut hook_notes = pre.context;
+                hook_notes.extend(post.context);
+                hook_notes.extend(post.blocked.map(|r| format!("PostToolUse hook: {r}")));
+                if !hook_notes.is_empty() {
+                    match (&mut response.result, &mut response.error) {
+                        (Some(Value::Object(result)), _) => {
+                            result.insert("hook_context".into(), hook_notes.into());
+                        }
+                        (_, Some(error)) => error.push_str(&format!("\n{}", hook_notes.join("\n"))),
+                        _ => {}
+                    }
+                }
                 let summary = if !response.ok {
                     first_line(response.error.as_deref())
                 } else if let Some(code) = response

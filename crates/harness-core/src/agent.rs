@@ -34,6 +34,9 @@ pub enum ContentBlock {
         id: String,
         name: String,
         input: Map<String, Value>,
+        /// Opaque provider token that must be sent back with this call (Gemini).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thought_signature: Option<String>,
     },
     ToolResult {
         tool_use_id: String,
@@ -209,7 +212,12 @@ fn check_block(index: usize, role: Role, block: &ContentBlock) -> Result<(), Con
                 return fail("text block too large");
             }
         }
-        (Role::Assistant, ContentBlock::ToolUse { id, name, input }) => {
+        (
+            Role::Assistant,
+            ContentBlock::ToolUse {
+                id, name, input, ..
+            },
+        ) => {
             if !valid_id(id) {
                 return fail("invalid tool_use id");
             }

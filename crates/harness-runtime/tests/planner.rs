@@ -19,6 +19,7 @@ fn continuation_seed_turns_exit_plan_mode_into_text() {
                 text: "Here is my plan.".into(),
             },
             ContentBlock::ToolUse {
+                thought_signature: None,
                 id: "x".into(),
                 name: "ExitPlanMode".into(),
                 input: json!({"plan":"## Plan\nDo it."})
@@ -27,6 +28,7 @@ fn continuation_seed_turns_exit_plan_mode_into_text() {
                     .clone(),
             },
             ContentBlock::ToolUse {
+                thought_signature: None,
                 id: "y".into(),
                 name: "Read".into(),
                 input: json!({"file_path":"a"}).as_object().unwrap().clone(),

@@ -43,6 +43,7 @@ class ToolUseBlock(_Strict):
     id: str
     name: str
     input: dict[str, Any]
+    thought_signature: str | None = None  # opaque; replayed to the provider (Gemini)
 
 
 class ToolResultBlock(_Strict):

@@ -1879,3 +1879,18 @@ empty session no longer prints a "saved" line.
 The user's `~/.local/bin/nova` (first on PATH) was a stale pre-chat build. It was
 replaced with the current release build; the previous binary was kept beside it as
 `nova.previous-<timestamp>`.
+
+## Claude Code compatibility and more providers
+
+Safety: Bash deny/ask rules and risky-command detection now look inside compound
+commands; "always" on a shell script or risky command covers only that exact command.
+Chat: hooks, a per-folder trust prompt, the input box, edit diffs, markdown, plan
+approval (PresentPlan), custom commands and skills, `/resume`, `/init`, `/model ID`.
+Compatibility: `.claude` settings, hooks, rules, agents and memory; `-p` as a flag, a
+positional prompt, top-level `-c`/`-r`, `--allowedTools`, `--disallowedTools`,
+`--append-system-prompt`; Claude-shaped headless events (fields added, old ones kept,
+except that `tool_use`/`tool_result` events are now `assistant`/`user`).
+Providers: presets for Gemini, Groq, DeepSeek, Mistral, xAI, Together, Fireworks,
+Cerebras, Ollama and LM Studio; Gemini thought signatures persist in transcripts.
+Not done: Task in chat, MCP, WebFetch/WebSearch, images, thinking controls, streaming
+for compatible providers. No live provider call was made for any new preset.

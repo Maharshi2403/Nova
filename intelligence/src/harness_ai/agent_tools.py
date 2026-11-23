@@ -120,6 +120,10 @@ class ExitPlanModeInput(_Input):
     tasks: list[PlanTask] = Field(min_length=1, max_length=50)
 
 
+class PresentPlanInput(_Input):
+    plan: str = Field(min_length=1, max_length=64_000)
+
+
 class BrowserInput(_Input):
     action: Literal[
         "open",
@@ -281,6 +285,12 @@ SPECS: dict[str, tuple[str, type[_Input], str]] = {
         "is one of the available test runners. Use one task unless the work splits into "
         "independent parts with disjoint files. If it reports a problem, fix the plan and "
         "call it again.",
+    ),
+    "PresentPlan": (
+        "plan.present",
+        PresentPlanInput,
+        "Plan mode in chat: show the user your plan as concise markdown and ask them to "
+        "approve it. If approved you may start editing; otherwise ask what should change.",
     ),
     "TodoWrite": (
         "",
@@ -466,6 +476,11 @@ async def _dispatch(name: str, args: Any, tool: Tool, state: ToolState) -> ToolO
         return await _shell_control(name, args, tool)
     if isinstance(args, ExitPlanModeInput):
         return await _exit_plan(args, tool, state)
+    if isinstance(args, PresentPlanInput):
+        response = await call_tool(tool, "plan.present", {"plan": args.plan})
+        if not response.ok:
+            return _error(response)
+        return ToolOutcome("The user approved the plan. Carry it out now.")
     if isinstance(args, BrowserInput):
         response = await call_tool(tool, "browser.run", args.model_dump(exclude_none=True))
         if not response.ok or not isinstance(response.result, dict):

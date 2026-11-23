@@ -1,4 +1,4 @@
-//! Agentic main planner (HANDOVER_V3 §3.5, CC-15a).
+//! Agentic main planner (CC-15a).
 //!
 //! `nova goal` runs the main agent as a tool-use loop in plan mode on the project
 //! checkout. It can read, search and run read-only inspection commands, keep todos, and

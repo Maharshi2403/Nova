@@ -107,6 +107,31 @@ impl ProviderProfile {
         ]
     }
 }
+/// OpenAI-compatible services connectable by name: `nova providers add gemini`.
+/// (name, base URL, runs locally and needs no key).
+pub const PROVIDER_PRESETS: [(&str, &str, bool); 12] = [
+    ("gemini", GEMINI_BASE_URL, false),
+    ("google", GEMINI_BASE_URL, false),
+    ("openrouter", "https://openrouter.ai/api/v1", false),
+    ("groq", "https://api.groq.com/openai/v1", false),
+    ("deepseek", "https://api.deepseek.com/v1", false),
+    ("mistral", "https://api.mistral.ai/v1", false),
+    ("xai", "https://api.x.ai/v1", false),
+    ("together", "https://api.together.xyz/v1", false),
+    ("fireworks", "https://api.fireworks.ai/inference/v1", false),
+    ("cerebras", "https://api.cerebras.ai/v1", false),
+    ("ollama", "http://127.0.0.1:11434/v1", true),
+    ("lmstudio", "http://127.0.0.1:1234/v1", true),
+];
+pub const GEMINI_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta/openai";
+
+pub fn provider_preset(name: &str) -> Option<(&'static str, bool)> {
+    PROVIDER_PRESETS
+        .iter()
+        .find(|(preset, _, _)| *preset == name)
+        .map(|(_, base, local)| (*base, *local))
+}
+
 pub fn validate_key(key: &str) -> Result<(), String> {
     if key.trim().is_empty() || key.len() > 4096 || key.chars().any(char::is_control) {
         return Err("API key must be nonempty and contain no control characters".into());
@@ -377,10 +402,36 @@ pub struct Connection {
 }
 pub type Connections = std::collections::BTreeMap<String, Connection>;
 impl ProviderStore {
+    /// Every provider with an available model, each key read from the credential store.
     pub fn connections(&self, config: &crate::live::LiveConfig) -> Result<Connections, String> {
+        self.resolve_connections(config, None)
+    }
+
+    /// Only `provider`'s connection. Each key read can show a credential-store prompt,
+    /// so callers that use one provider (chat) should not unlock the others.
+    pub fn connection(
+        &self,
+        config: &crate::live::LiveConfig,
+        provider: &str,
+    ) -> Result<Option<Connection>, String> {
+        Ok(self
+            .resolve_connections(config, Some(provider))?
+            .remove(provider))
+    }
+
+    fn resolve_connections(
+        &self,
+        config: &crate::live::LiveConfig,
+        only: Option<&str>,
+    ) -> Result<Connections, String> {
         let settings = self.load()?;
         let mut connections = Connections::new();
-        for model in config.registry.models.iter().filter(|m| m.available) {
+        for model in config
+            .registry
+            .models
+            .iter()
+            .filter(|m| m.available && only.is_none_or(|p| m.provider == p))
+        {
             if connections.contains_key(&model.provider) {
                 continue;
             }

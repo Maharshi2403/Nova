@@ -1,4 +1,4 @@
-//! Lifecycle hook configuration (HANDOVER_V3 §3.6, CC-11). Pure data and matching;
+//! Lifecycle hook configuration (CC-11). Pure data and matching;
 //! the runtime executes hooks as argv, never through a shell.
 
 use serde::{Deserialize, Serialize};
