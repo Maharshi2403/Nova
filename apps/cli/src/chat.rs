@@ -29,6 +29,8 @@ pub struct SessionArgs {
     pub allowed_tools: Vec<String>,
     pub disallowed_tools: Vec<String>,
     pub append_system: Option<String>,
+    /// `--team`; interactive sessions without it route the first message.
+    pub team: Option<String>,
 }
 
 fn parse_mode(mode: Option<&str>) -> Result<Option<PermissionMode>, String> {
@@ -73,7 +75,7 @@ fn options(
         allowed_tools: args.allowed_tools.clone(),
         disallowed_tools: args.disallowed_tools.clone(),
         append_system: args.append_system.clone(),
-        team: None,
+        team: args.team.clone(),
         allow_private_network: false,
     })
 }
@@ -549,6 +551,7 @@ const HELP: &str = "Commands:
   /compact           summarise older history to free context
   /cost              spend so far in this session
   /model [ID]        show or switch the model
+  /team [NAME]       list teams or switch the team
   /resume            pick a saved session of this repository
   /init              write a NOVA.md describing this repository
   /permissions       show the rules in force
@@ -658,8 +661,9 @@ pub fn chat(
         style.paint(
             "2",
             &format!(
-                "· {} · model {} · permissions {}",
+                "· {} · team {} · model {} · permissions {}",
                 session.root.display(),
+                session.team.name,
                 session.model_name(),
                 mode_name(session.mode)
             )
@@ -695,6 +699,7 @@ pub fn chat(
                 ("compact", "summarise older history"),
                 ("cost", "spend so far"),
                 ("model", "show or switch the model"),
+                ("team", "list teams or switch the team"),
                 ("mode", "show or set the permission mode"),
                 ("resume", "pick a saved session"),
                 ("init", "write a NOVA.md for this repository"),
@@ -813,6 +818,39 @@ pub fn chat(
                     let (usd, output) = session.cost();
                     println!("${usd:.4} · {output} output tokens");
                 }
+                "team" if rest.trim().is_empty() => {
+                    let home = std::env::var_os("HOME").map(PathBuf::from);
+                    let (teams, _) = harness_runtime::teams::load(&root, home.as_deref());
+                    for team in teams {
+                        let mark = if team.name == session.team.name {
+                            "*"
+                        } else {
+                            " "
+                        };
+                        println!(
+                            "{mark} {:<10} {} ({})",
+                            team.name, team.description, team.source
+                        );
+                    }
+                }
+                "team" => {
+                    let previous = args.team.replace(rest.trim().to_owned());
+                    let keep = (session.transcript_len() > 0).then(|| session.id.clone());
+                    let reopened = self::options(data_dir, &args, true, trusted)
+                        .and_then(|o| ChatSession::open(o, keep.as_deref()));
+                    match reopened {
+                        Ok(next) => {
+                            let mode = session.mode;
+                            session = next;
+                            session.mode = mode;
+                            println!("team: {}", session.team.name);
+                        }
+                        Err(e) => {
+                            args.team = previous;
+                            println!("{e}");
+                        }
+                    }
+                }
                 "model" if rest.trim().is_empty() => println!("{}", session.model_name()),
                 "model" => {
                     let previous = args.model.replace(rest.trim().to_owned());
@@ -873,6 +911,40 @@ pub fn chat(
                 Some(text) => message = text,
                 None => continue,
             }
+        }
+        // The first message of a new session without --team picks the team.
+        if args.team.is_none() && session.transcript_len() == 0 {
+            let home = std::env::var_os("HOME").map(PathBuf::from);
+            let (teams, _) = harness_runtime::teams::load(&root, home.as_deref());
+            let choice =
+                harness_runtime::teams::route(&message, &teams, root.join(".git").exists());
+            args.team = Some(choice.team.clone());
+            if choice.team != session.team.name {
+                match self::options(data_dir, &args, true, trusted)
+                    .and_then(|o| ChatSession::open(o, None))
+                {
+                    Ok(next) => {
+                        let mode = session.mode;
+                        session = next;
+                        session.mode = mode;
+                    }
+                    Err(e) => {
+                        println!("{e}");
+                        args.team = Some(session.team.name.clone());
+                    }
+                }
+            }
+            println!(
+                "{}",
+                ui.style.paint(
+                    "2",
+                    &format!(
+                        "Using the {} team ({}; change with /team).",
+                        session.team.name, choice.reason
+                    )
+                )
+            );
+            refresh_commands(&mut editor, &session);
         }
         let cancel = interrupts.begin();
         ui.begin();

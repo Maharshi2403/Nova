@@ -9,8 +9,8 @@
 //! They borrow that shared state only for synchronous calls, never across an await.
 
 use super::{
-    ChatSession, ChatUi, attach_hook_notes, deny, first_line, hook_tool_input, permit_in,
-    repo_tool_name, response_summary, session_task, shown_input,
+    ChatSession, ChatUi, attach_hook_notes, deny, first_line, hook_tool_input, page_response,
+    permit_in, repo_tool_name, response_summary, search_response, session_task, shown_input,
 };
 use crate::{
     broker::{
@@ -512,6 +512,98 @@ impl Child<'_, '_> {
     }
 }
 
+impl Child<'_, '_> {
+    async fn web_fetch(&mut self, request: &ToolRequest) -> ToolResponse {
+        let Some(raw) = request.arguments.get("url").and_then(Value::as_str) else {
+            return deny("invalid_arguments: url is required");
+        };
+        let raw = raw.to_owned();
+        let allow_private = self.shared.borrow().session.allow_private_network;
+        let shared = self.shared;
+        let label = self.label.clone();
+        let mut permit = |url: &url::Url| {
+            let input = json!({"url": url.as_str(), "domain": crate::web::domain(url)});
+            let mut guard = shared.borrow_mut();
+            let Shared { session, ui } = &mut *guard;
+            permit_in(session, &mut **ui, "WebFetch", &input, Some(&label))
+        };
+        let result = crate::web::fetch(&raw, allow_private, &mut permit).await;
+        let label = self.label.clone();
+        match result {
+            Ok(page) => {
+                let cached = self.shared.borrow().session.cache_page(&page);
+                let url = page.final_url.clone();
+                self.ui(|ui| ui.subagent(&label, &format!("WebFetch {url}")));
+                if let Err(e) = cached {
+                    self.ui(|ui| ui.subagent(&label, &e));
+                }
+                page_response(&page)
+            }
+            Err(e) => {
+                let shown = first_line(Some(&e));
+                self.ui(|ui| ui.subagent(&label, &format!("WebFetch failed: {shown}")));
+                deny(if e.starts_with("permission_denied") {
+                    e
+                } else {
+                    format!("fetch_failed: {e}")
+                })
+            }
+        }
+    }
+
+    async fn web_search(&mut self, request: &ToolRequest) -> ToolResponse {
+        let query = request
+            .arguments
+            .get("query")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        let count = request
+            .arguments
+            .get("count")
+            .and_then(Value::as_u64)
+            .map_or(crate::search::DEFAULT_RESULTS, |c| c.min(20) as u32);
+        let label = self.label.clone();
+        let prepared = {
+            let mut guard = self.shared.borrow_mut();
+            let Shared { session, ui } = &mut *guard;
+            let private = crate::profile::private_terms(&session.data_dir);
+            crate::search::check_query(&query, &private)
+                .and_then(|()| {
+                    let input = json!({"query": query});
+                    permit_in(session, &mut **ui, "WebSearch", &input, Some(&label))
+                })
+                .and_then(|()| {
+                    let config = session
+                        .search
+                        .clone()
+                        .ok_or_else(|| "unavailable: web search is not set up".to_owned())?;
+                    let key = session
+                        .search_key(&config)
+                        .map_err(|e| format!("unavailable: {e}"))?;
+                    Ok((config, key))
+                })
+        };
+        let (config, key) = match prepared {
+            Ok(v) => v,
+            Err(e) => {
+                let shown = first_line(Some(&e));
+                self.ui(|ui| ui.subagent(&label, &format!("WebSearch refused: {shown}")));
+                return deny(e);
+            }
+        };
+        self.ui(|ui| ui.subagent(&label, &format!("WebSearch {query}")));
+        match crate::search::brave(&key, config.endpoint.as_deref(), &query, count).await {
+            Ok(hits) => {
+                let _ = self.shared.borrow().session.cache_search(&query, &hits);
+                search_response(&query, &hits)
+            }
+            Err(e) => deny(format!("search_failed: {e}")),
+        }
+    }
+}
+
 impl ToolBroker for Child<'_, '_> {
     async fn handle(&mut self, request: &ToolRequest) -> ToolResponse {
         match request.tool.as_str() {
@@ -533,6 +625,8 @@ impl ToolBroker for Child<'_, '_> {
             "model.compact" => self.live.compact(request).await.0,
             "repo.read" | "repo.glob" | "repo.search" | "repo.patch" | "cmd.run" | "cmd.output"
             | "cmd.kill" => self.repo_tool(request).await,
+            "web.fetch" => self.web_fetch(request).await,
+            "web.search" => self.web_search(request).await,
             other => deny(format!("tool_not_allowed: {other}")),
         }
     }

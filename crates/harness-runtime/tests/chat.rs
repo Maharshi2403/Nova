@@ -1191,3 +1191,187 @@ async fn web_search_refuses_queries_with_profile_data() {
     let sent = seen.lock().unwrap()[1]["messages"].to_string();
     assert!(sent.contains("personal profile data"), "{sent}");
 }
+
+/// A project team `study` with narrowed tools, a profile section and a web role.
+fn study_team(f: &Fixture, extra_front: &str) {
+    let folder = f.repo.join(".nova/teams/study");
+    std::fs::create_dir_all(folder.join("agents")).unwrap();
+    std::fs::write(
+        folder.join("team.md"),
+        format!(
+            "---\nname: study\ndescription: Study helper\nuse_case: explain\n\
+             tools: [Read, Task, WebFetch]\nprofile: [about]\n{extra_front}---\nTeach the user.\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        folder.join("agents/finder.md"),
+        "---\nname: finder\ndescription: Reads a page\ntools: WebFetch\nmodel: fast\n---\nRead the page.\n",
+    )
+    .unwrap();
+}
+
+fn team_options(f: &Fixture, interactive: bool) -> ChatOptions {
+    let mut opts = web_options(f, interactive, None);
+    opts.team = Some("study".into());
+    opts
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_team_narrows_tools_and_shows_its_profile_sections() {
+    let (port, seen) = fake(vec![(say("hi"), 0)]).await;
+    let f = fixture(port, "NOVA_CHAT_KEY_TEAM_TOOLS").await;
+    study_team(&f, "");
+    harness_runtime::profile::write(
+        &f.data,
+        harness_runtime::profile::Section::About,
+        "I am learning networking.",
+    )
+    .unwrap();
+    let mut session = ChatSession::open(team_options(&f, true), None).unwrap();
+    session
+        .send("hi", &mut Ui::default(), idle())
+        .await
+        .unwrap();
+    let seen = seen.lock().unwrap();
+    let mut tools = tool_names_of(&seen[0]);
+    tools.sort();
+    assert_eq!(
+        tools,
+        [
+            "ProfileRead",
+            "ProfileUpdate",
+            "Read",
+            "Task",
+            "TodoWrite",
+            "WebFetch"
+        ],
+        "only the team's tools (TodoWrite is local to the agent)"
+    );
+    let system = system_of(&seen[0]);
+    assert!(system.contains("# Team: study") && system.contains("I am learning networking."));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn team_roles_spawn_with_web_tools_and_labelled_approvals() {
+    let web = page_server("<p>Role page text</p>").await;
+    let url = format!("http://127.0.0.1:{web}/r");
+    let (port, seen) = fake(vec![
+        (
+            call(
+                "Task",
+                json!({"description":"read it","prompt":format!("Read {url}"),"subagent_type":"finder"}),
+            ),
+            0,
+        ),
+        (call("WebFetch", json!({"url": url})), 0),
+        (say("The page says role page text."), 0),
+        (say("Summary: role page text."), 0),
+    ])
+    .await;
+    let f = fixture(port, "NOVA_CHAT_KEY_TEAM_ROLE").await;
+    study_team(&f, "");
+    let mut session = ChatSession::open(team_options(&f, true), None).unwrap();
+    let mut ui = Ui {
+        answers: vec![Approval::Yes],
+        ..Ui::default()
+    };
+    let reply = session
+        .send("read that page", &mut ui, idle())
+        .await
+        .unwrap();
+    assert_eq!(reply.text, "Summary: role page text.");
+    assert_eq!(ui.asked, [format!("[finder#1] Fetch {url}?")]);
+    let seen = seen.lock().unwrap();
+    assert_eq!(tool_names_of(&seen[1]), ["WebFetch", "TodoWrite"]);
+    assert!(seen[2]["messages"].to_string().contains("Role page text"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn roles_belong_to_their_team() {
+    let (port, seen) = fake(vec![
+        (
+            call(
+                "Task",
+                json!({"description":"x","prompt":"y","subagent_type":"finder"}),
+            ),
+            0,
+        ),
+        (say("ok"), 0),
+    ])
+    .await;
+    let f = fixture(port, "NOVA_CHAT_KEY_TEAM_ROLE_SCOPE").await;
+    study_team(&f, "");
+    let mut session = ChatSession::open(options(&f, true, None), None).unwrap();
+    assert_eq!(session.team.name, "dev");
+    session
+        .send("go", &mut Ui::default(), idle())
+        .await
+        .unwrap();
+    let result = seen.lock().unwrap()[1]["messages"].to_string();
+    assert!(result.contains("unknown subagent_type"), "{result}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_team_budget_stops_a_message_in_rust() {
+    let (port, seen) = fake(vec![
+        (call("Read", json!({"file_path":"README.md"})), 0),
+        (say("never reached"), 0),
+    ])
+    .await;
+    let f = fixture(port, "NOVA_CHAT_KEY_TEAM_BUDGET").await;
+    study_team(&f, "budget_usd: 0.0000001\n");
+    let mut session = ChatSession::open(team_options(&f, true), None).unwrap();
+    let _ = session.send("read", &mut Ui::default(), idle()).await;
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        1,
+        "the second model turn was refused"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn profile_updates_always_ask_and_headless_cannot_change_them() {
+    let update = call(
+        "ProfileUpdate",
+        json!({"section":"about","content":"Knows TCP basics."}),
+    );
+    let (port, _) = fake(vec![(update.clone(), 0), (say("saved"), 0)]).await;
+    let f = fixture(port, "NOVA_CHAT_KEY_PROFILE_ASK").await;
+    study_team(&f, "");
+    let mut opts = team_options(&f, true);
+    opts.mode = Some(serde_json::from_value(json!("trusted")).unwrap());
+    let mut session = ChatSession::open(opts, None).unwrap();
+    let mut ui = Ui {
+        answers: vec![Approval::Yes],
+        ..Ui::default()
+    };
+    session
+        .send("remember this", &mut ui, idle())
+        .await
+        .unwrap();
+    assert_eq!(ui.asked.len(), 1, "asks even in trusted mode");
+    assert!(ui.asked[0].contains("+ Knows TCP basics.") && ui.asked[0].ends_with("about profile?"));
+    assert_eq!(
+        harness_runtime::profile::read(&f.data, harness_runtime::profile::Section::About),
+        "Knows TCP basics."
+    );
+
+    let (port, seen) = fake(vec![(update, 0), (say("ok"), 0)]).await;
+    let f = fixture(port, "NOVA_CHAT_KEY_PROFILE_HEADLESS").await;
+    study_team(&f, "");
+    let mut session = ChatSession::open(team_options(&f, false), None).unwrap();
+    session
+        .send("remember", &mut Ui::default(), idle())
+        .await
+        .unwrap();
+    assert!(
+        seen.lock().unwrap()[1]["messages"]
+            .to_string()
+            .contains("headless run cannot change")
+    );
+    assert_eq!(
+        harness_runtime::profile::read(&f.data, harness_runtime::profile::Section::About),
+        ""
+    );
+}

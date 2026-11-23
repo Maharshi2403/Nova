@@ -258,6 +258,14 @@ everywhere else.** The user may override this.
 - Tests: loader rejects unknown keys; a user team overrides a built-in; role outside
   its team is refused; router low confidence falls back and says so; headless skips
   the router.
+- **Done** (see PROGRESS.md), with these differences: the router is **deterministic
+  keyword scoring** (frontmatter `keywords`; a phrase scores 2, a word 1; the best team
+  needs at least 1 and must beat the runner-up), not a fast-tier model call. A model
+  call would need a new one-shot path through the budget and grant code, and would add
+  cost and latency to every first message. Revisit after F-09 measures how often
+  routing goes wrong. Built-in teams are `teams/<name>/team.md` plus roles, embedded
+  in `teams.rs` `BUILTIN`. Team roles may use WebFetch and WebSearch (chat only);
+  `budget_usd` is enforced per user message in `ChatBroker` before each model turn.
 
 **F-08 Checkers at Stop.** Depends F-07.
 - Generalise `feedback.rs` into a `Checker` trait: `check(final_text, session) ->

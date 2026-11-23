@@ -66,6 +66,9 @@ struct Cli {
     /// Extra instructions added to the system prompt.
     #[arg(long, global = true)]
     append_system_prompt: Option<String>,
+    /// Team for the session: dev, research, explain, career or a custom team.
+    #[arg(long, global = true)]
+    team: Option<String>,
     /// Same as `--permission-mode trusted`; risky commands still need approval.
     #[arg(long, global = true)]
     dangerously_skip_permissions: bool,
@@ -315,6 +318,7 @@ fn main() {
                     allowed_tools: cli.allowed_tools.clone(),
                     disallowed_tools: cli.disallowed_tools.clone(),
                     append_system: cli.append_system_prompt.clone(),
+                    team: cli.team.clone(),
                 };
                 match (&cli.print, cli.command) {
                     (Some(flag_prompt), _) => {

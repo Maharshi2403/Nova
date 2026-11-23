@@ -140,6 +140,8 @@ pub struct ChatSession {
     /// WebSearch setup (`search.json` or the environment key) and its key once read.
     search: Option<crate::search::SearchConfig>,
     search_key: Option<String>,
+    /// Session spend when the current user message started (team per-message budget).
+    message_start_usd: f64,
 }
 
 /// Times a Stop hook may send the agent back to work for one user message.
@@ -283,13 +285,20 @@ impl ChatSession {
             }
             None => None,
         };
-        let team = crate::teams::find(
-            options
-                .team
-                .as_deref()
-                .or_else(|| saved.as_ref().and_then(|s| s.team.as_deref()))
-                .unwrap_or(crate::teams::DEFAULT_TEAM),
-        )?;
+        let team_name = options
+            .team
+            .as_deref()
+            .or_else(|| saved.as_ref().and_then(|s| s.team.as_deref()))
+            .unwrap_or(crate::teams::DEFAULT_TEAM);
+        let (all_teams, team_warnings) = crate::teams::load(&options.root, options.home.as_deref());
+        let team = all_teams
+            .iter()
+            .find(|t| t.name == team_name)
+            .cloned()
+            .ok_or_else(|| {
+                let names: Vec<&str> = all_teams.iter().map(|t| t.name.as_str()).collect();
+                format!("unknown team {team_name}; available: {}", names.join(", "))
+            })?;
         // A route saved for the team's use case (`nova routes set research ...`) wins.
         let policy = live_config
             .roles
@@ -334,7 +343,19 @@ impl ChatSession {
         if let Some(saved) = &saved {
             live = live.with_seed(saved.messages.clone());
         }
-        let tools = chat_tools();
+        // The team's tool list narrows what chat offers; the rest of the policy still applies.
+        let mut tools = chat_tools();
+        if let Some(allowed) = &team.tools {
+            let grants: Vec<&str> = allowed
+                .iter()
+                .flat_map(|t| crate::teams::broker_names(t).iter().copied())
+                .collect();
+            tools.retain(|t| {
+                matches!(t.as_str(), "task.describe" | "model.turn" | "model.compact")
+                    || grants.contains(&t.as_str())
+            });
+        }
+        let tools = tools;
         let inner = RepoWriteBroker::new(&options.root, &tools, &task.spec.candidate_paths)
             .map_err(|e| e.to_string())
             .and_then(|w| {
@@ -370,28 +391,46 @@ impl ChatSession {
         sections.extend(options.append_system);
         sections.retain(|s| !s.trim().is_empty());
         let project_memory = sections.join("\n\n");
-        let (agents, agent_errors) = crate::subagents::load_custom(&options.root);
+        let (custom, agent_errors) = crate::subagents::load_custom(&options.root);
         warnings.extend(agent_errors);
+        warnings.extend(team_warnings);
+        // The team's roles come first, then the project's custom types.
+        let mut agents = team.roles.clone();
+        agents.extend(
+            custom
+                .into_iter()
+                .filter(|c| !team.roles.iter().any(|r| r.name == c.name)),
+        );
         let resumed = saved.is_some();
         let id = saved
             .map(|s| s.id)
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let mut tools = tools;
         let search = crate::search::load(&options.data_dir);
-        if search.is_some() {
+        let team_allows = |broker: &str| {
+            team.tools.as_ref().is_none_or(|allowed| {
+                allowed
+                    .iter()
+                    .any(|t| crate::teams::broker_names(t).contains(&broker))
+            })
+        };
+        if search.is_some() && team_allows("web.search") {
             tools.push("web.search".into());
         }
         if !team.profile.is_empty() {
             tools.extend(["profile.read".to_owned(), "profile.update".to_owned()]);
         }
-        let browser = options.browser.map(|program| {
-            tools.push("browser.run".into());
-            crate::browser::EgoBrowser::new(
-                program,
-                format!("nova chat {}", &id[..8.min(id.len())]),
-                options.data_dir.join("screenshots").join(&id),
-            )
-        });
+        let browser = options
+            .browser
+            .filter(|_| team_allows("browser.run"))
+            .map(|program| {
+                tools.push("browser.run".into());
+                crate::browser::EgoBrowser::new(
+                    program,
+                    format!("nova chat {}", &id[..8.min(id.len())]),
+                    options.data_dir.join("screenshots").join(&id),
+                )
+            });
         Ok(Self {
             id,
             root: options.root,
@@ -422,6 +461,7 @@ impl ChatSession {
             allow_private_network: options.allow_private_network,
             search,
             search_key: None,
+            message_start_usd: 0.0,
         })
     }
 
@@ -452,6 +492,16 @@ impl ChatSession {
         let bytes = serde_json::to_vec(page).map_err(|e| e.to_string())?;
         std::fs::write(dir.join(format!("{name}.json")), bytes)
             .map_err(|e| format!("web cache: {e}"))
+    }
+
+    /// The search key, read from the vault once per session.
+    fn search_key(&mut self, config: &crate::search::SearchConfig) -> Result<String, String> {
+        if self.search_key.is_none() {
+            let key = crate::search::key(config, &crate::vault::NativeVault)?;
+            harness_core::redaction::register_secret(&key);
+            self.search_key = Some(key);
+        }
+        Ok(self.search_key.clone().unwrap_or_default())
     }
 
     fn cache_search(&self, query: &str, hits: &[crate::search::Hit]) -> Result<(), String> {
@@ -514,6 +564,9 @@ impl ChatSession {
     ) -> Result<TurnSummary, String> {
         use harness_core::hooks::HookEvent;
         let before = self.live.transcript().len();
+        if self.stop_rounds == 0 {
+            self.message_start_usd = self.live.spent().0;
+        }
         let mut notes = Vec::new();
         if !self.session_started {
             self.session_started = true;
@@ -989,15 +1042,7 @@ impl ChatBroker<'_> {
                     summary = format!("HTTP {}, {summary}", page.status);
                 }
                 self.ui.tool_result(page.status < 400, &summary);
-                ToolResponse {
-                    ok: true,
-                    result: Some(json!({
-                        "output": crate::web::render(&page),
-                        "url": page.final_url,
-                        "status": page.status,
-                    })),
-                    error: None,
-                }
+                page_response(&page)
             }
             Err(e) => {
                 self.ui.tool_result(false, &first_line(Some(&e)));
@@ -1108,20 +1153,14 @@ impl ChatBroker<'_> {
         let Some(config) = self.session.search.clone() else {
             return deny("unavailable: web search is not set up; run `nova search set brave`");
         };
-        if self.session.search_key.is_none() {
-            match crate::search::key(&config, &crate::vault::NativeVault) {
-                Ok(key) => {
-                    harness_core::redaction::register_secret(&key);
-                    self.session.search_key = Some(key);
-                }
-                Err(e) => {
-                    self.ui.tool_result(false, &e);
-                    return deny(format!("unavailable: {e}"));
-                }
+        let key = match self.session.search_key(&config) {
+            Ok(key) => key,
+            Err(e) => {
+                self.ui.tool_result(false, &e);
+                return deny(format!("unavailable: {e}"));
             }
-        }
+        };
         self.ui.tool_started("WebSearch", &query);
-        let key = self.session.search_key.clone().unwrap_or_default();
         match crate::search::brave(&key, config.endpoint.as_deref(), &query, count).await {
             Ok(hits) => {
                 if let Err(e) = self.session.cache_search(&query, &hits) {
@@ -1129,14 +1168,7 @@ impl ChatBroker<'_> {
                 }
                 self.ui
                     .tool_result(true, &format!("{} results", hits.len()));
-                ToolResponse {
-                    ok: true,
-                    result: Some(json!({
-                        "output": crate::search::render(&query, &hits),
-                        "results": hits,
-                    })),
-                    error: None,
-                }
+                search_response(&query, &hits)
             }
             Err(e) => {
                 self.ui.tool_result(false, &first_line(Some(&e)));
@@ -1241,6 +1273,15 @@ impl ToolBroker for ChatBroker<'_> {
                 }
             }
             "model.turn" | "model.compact" => {
+                if let Some(budget) = self.session.team.budget_usd
+                    && self.session.live.spent().0 - self.session.message_start_usd >= budget
+                {
+                    return deny(format!(
+                        "budget_exhausted: this message used the {} team's ${budget:.2} budget; \
+                         answer with what you have and say what is unfinished",
+                        self.session.team.name
+                    ));
+                }
                 let (response, _) = if request.tool == "model.turn" {
                     self.turns += 1;
                     self.ui.model_turn();
@@ -1383,6 +1424,31 @@ impl ToolBroker for ChatBroker<'_> {
             }
             other => deny(format!("tool_not_allowed: {other}")),
         }
+    }
+}
+
+/// The tool result for a fetched page.
+fn page_response(page: &crate::web::Page) -> ToolResponse {
+    ToolResponse {
+        ok: true,
+        result: Some(json!({
+            "output": crate::web::render(page),
+            "url": page.final_url,
+            "status": page.status,
+        })),
+        error: None,
+    }
+}
+
+/// The tool result for search hits.
+fn search_response(query: &str, hits: &[crate::search::Hit]) -> ToolResponse {
+    ToolResponse {
+        ok: true,
+        result: Some(json!({
+            "output": crate::search::render(query, hits),
+            "results": hits,
+        })),
+        error: None,
     }
 }
 

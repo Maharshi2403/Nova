@@ -1,0 +1,110 @@
+use harness_runtime::teams::{self, Checker, route};
+
+fn write_team(dir: &std::path::Path, name: &str, front: &str, body: &str) {
+    let folder = dir.join(".nova/teams").join(name);
+    std::fs::create_dir_all(folder.join("agents")).unwrap();
+    std::fs::write(
+        folder.join("team.md"),
+        format!("---\nname: {name}\n{front}---\n{body}\n"),
+    )
+    .unwrap();
+}
+
+#[test]
+fn the_builtin_dev_team_loads() {
+    let dir = tempfile::tempdir().unwrap();
+    let (teams, warnings) = teams::load(dir.path(), None);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let dev = teams.iter().find(|t| t.name == "dev").unwrap();
+    assert_eq!(dev.source, "built-in");
+    assert_eq!(dev.checker, Checker::None);
+    assert!(dev.prompt.contains("software development team"));
+    assert!(dev.keywords.contains(&"bug".to_owned()));
+}
+
+#[test]
+fn project_teams_override_and_report_mistakes() {
+    let dir = tempfile::tempdir().unwrap();
+    write_team(
+        dir.path(),
+        "dev",
+        "description: Our dev\n",
+        "Project dev rules.",
+    );
+    write_team(
+        dir.path(),
+        "study",
+        "description: Study helper\nuse_case: explain\ntools: [Read, WebFetch, Task]\nprofile: [about, learning]\nchecker: citations\ntier: fast\nbudget_usd: 0.5\nkeywords: [Explain, how does]\n",
+        "Teach well.",
+    );
+    std::fs::write(
+        dir.path().join(".nova/teams/study/agents/finder.md"),
+        "---\nname: finder\ndescription: Finds sources\ntools: WebFetch, WebSearch, Read\nmodel: fast\n---\nFind sources.\n",
+    )
+    .unwrap();
+    write_team(dir.path(), "typo", "description: x\ncheckr: none\n", "x");
+    write_team(
+        dir.path(),
+        "badtool",
+        "description: x\ntools: [Teleport]\n",
+        "x",
+    );
+    let (teams, warnings) = teams::load(dir.path(), None);
+    let dev = teams.iter().find(|t| t.name == "dev").unwrap();
+    assert_eq!(dev.prompt, "Project dev rules.");
+    assert!(dev.source.ends_with(".nova/teams/dev"), "{}", dev.source);
+    let study = teams.iter().find(|t| t.name == "study").unwrap();
+    assert_eq!(study.checker, Checker::Citations);
+    assert_eq!(study.budget_usd, Some(0.5));
+    assert_eq!(study.keywords, ["explain", "how does"]);
+    assert_eq!(study.roles.len(), 1);
+    assert_eq!(study.roles[0].tools, ["WebFetch", "WebSearch", "Read"]);
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("typo") && w.contains("unknown field"))
+    );
+    assert!(warnings.iter().any(|w| w.contains("Teleport")));
+    assert!(
+        teams::find("nope", dir.path(), None)
+            .unwrap_err()
+            .contains("available")
+    );
+}
+
+#[test]
+fn the_router_needs_a_clear_keyword_winner() {
+    let dir = tempfile::tempdir().unwrap();
+    write_team(
+        dir.path(),
+        "explain",
+        "description: x\nkeywords: [explain, how does, what is]\n",
+        "x",
+    );
+    write_team(
+        dir.path(),
+        "research",
+        "description: x\nkeywords: [research, compare, sources, latest]\n",
+        "x",
+    );
+    let (teams, _) = teams::load(dir.path(), None);
+    let pick = |m: &str, repo: bool| route(m, &teams, repo).team;
+    assert_eq!(
+        pick("Explain how does TCP congestion control work?", true),
+        "explain"
+    );
+    assert_eq!(
+        pick("Research and compare the latest vector databases", false),
+        "research"
+    );
+    assert_eq!(pick("fix the bug in the login test", false), "dev");
+    let tie = route("hello there", &teams, true);
+    assert_eq!(tie.team, "dev");
+    assert!(!tie.matched);
+    assert_eq!(
+        pick("hello there", false),
+        "explain",
+        "outside a repository"
+    );
+}

@@ -2019,3 +2019,27 @@ refused without a rule). No real Brave call was made.
 Tests: `crates/harness-runtime/tests/profile.rs` (3), a chat test (a search containing
 the profile's email is refused before asking), a Python test (the profile is shown but
 not hashed).
+
+## F-07: Team packs and the router
+
+- `harness_runtime::teams`: folders with `team.md` (strict frontmatter: name,
+  description, use_case, tools, profile, checker, tier, budget_usd, keywords; body =
+  prompt overlay) and `agents/*.md` roles. Lookup: `<root>/.nova/teams`, `~/.nova/teams`,
+  built-in (`crates/harness-runtime/teams/dev/team.md`). Bad teams and roles are
+  warnings, not failures.
+- A team's `tools` narrow chat's tools (the model loop's TodoWrite stays). Its roles
+  become subagent types only inside that team, ahead of the project's custom types.
+  Roles may also use WebFetch and WebSearch (`subagents::parse_role`, broker grants
+  `web.fetch`/`web.search`), which the chat child broker now handles with the shared
+  permission state and labelled approvals.
+- `budget_usd`: Rust records the spend when each user message starts and refuses
+  further model turns once the team's budget is used up.
+- Router: deterministic keyword scoring (see the handover for why it is not a model
+  call). Fallback: dev in a git repository, explain elsewhere when that team exists.
+- CLI: global `--team`, `/team` (list) and `/team NAME` (reopen, keeping the
+  conversation), the router on the first interactive message, the team in the header.
+Tests: `crates/harness-runtime/tests/teams.rs` (3: built-in loads, project overrides,
+strict errors as warnings, the router) and 5 chat tests (tools narrowed and profile
+shown, a team role fetching with a labelled approval, roles scoped to their team, the
+budget stops a message, profile updates ask even when trusted and headless cannot change
+them).

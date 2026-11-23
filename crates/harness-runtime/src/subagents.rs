@@ -43,6 +43,18 @@ pub struct AgentDefinition {
 
 const READ_TOOLS: [&str; 4] = ["Read", "Glob", "Grep", "Bash"];
 const WRITE_TOOLS: [&str; 7] = ["Read", "Glob", "Grep", "Bash", "Edit", "MultiEdit", "Write"];
+/// Tools a team role may also use (chat only; daemon agents never get them).
+const ROLE_TOOLS: [&str; 9] = [
+    "Read",
+    "Glob",
+    "Grep",
+    "Bash",
+    "Edit",
+    "MultiEdit",
+    "Write",
+    "WebFetch",
+    "WebSearch",
+];
 
 fn owned(tools: &[&str]) -> Vec<String> {
     tools.iter().map(|t| (*t).to_owned()).collect()
@@ -105,12 +117,17 @@ pub fn builtin(name: &str) -> Option<AgentDefinition> {
 /// `description`, optional `tools` (comma list) and `model`
 /// (`fast|main|strong|inherit`), then the system prompt body.
 pub fn parse_definition(text: &str) -> Result<AgentDefinition, String> {
-    parse_with(text, false)
+    parse_with(text, false, &WRITE_TOOLS)
+}
+
+/// A team role (`<team>/agents/*.md`): Nova's strict format, plus the web tools.
+pub fn parse_role(text: &str) -> Result<AgentDefinition, String> {
+    parse_with(text, false, &ROLE_TOOLS)
 }
 
 /// `claude`: a Claude Code definition. Extra frontmatter is ignored, model aliases map to
 /// tiers, and tools Nova lacks are dropped.
-fn parse_with(text: &str, claude: bool) -> Result<AgentDefinition, String> {
+fn parse_with(text: &str, claude: bool, available: &[&str]) -> Result<AgentDefinition, String> {
     let rest = text
         .strip_prefix("---")
         .ok_or("agent definition must start with --- frontmatter")?;
@@ -163,12 +180,12 @@ fn parse_with(text: &str, claude: bool) -> Result<AgentDefinition, String> {
             let tools: Vec<String> = if claude {
                 tools
                     .into_iter()
-                    .filter(|t| WRITE_TOOLS.contains(&t.as_str()))
+                    .filter(|t| available.contains(&t.as_str()))
                     .collect()
             } else {
                 tools
             };
-            if let Some(bad) = tools.iter().find(|t| !WRITE_TOOLS.contains(&t.as_str())) {
+            if let Some(bad) = tools.iter().find(|t| !available.contains(&t.as_str())) {
                 return Err(format!("unknown or unavailable tool {bad:?}"));
             }
             tools
@@ -244,7 +261,7 @@ fn load_dir(dir: &Path, claude: bool, defs: &mut Vec<AgentDefinition>, errors: &
         }
         match std::fs::read_to_string(&path)
             .map_err(|e| e.to_string())
-            .and_then(|t| parse_with(&t, claude))
+            .and_then(|t| parse_with(&t, claude, &WRITE_TOOLS))
         {
             // A `.nova` definition silently takes precedence over a `.claude` one.
             Ok(def) if claude && defs.iter().any(|d: &AgentDefinition| d.name == def.name) => {}
@@ -327,6 +344,8 @@ pub fn broker_grants(tools: &[String], writes: bool, can_spawn: bool) -> Vec<Str
             "Grep" => "repo.search",
             "Bash" => "cmd.run",
             "Edit" | "MultiEdit" | "Write" if writes => "repo.patch",
+            "WebFetch" => "web.fetch",
+            "WebSearch" => "web.search",
             _ => continue,
         };
         if !grants.iter().any(|g| g == broker) {

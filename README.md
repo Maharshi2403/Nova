@@ -54,6 +54,17 @@ works, a status line shows what it is doing: the in-progress todo (with `2/5 tas
 or the running tool, plus elapsed time. Todo lists render as a ☐/◼/☒ checklist, and each
 tool call is printed as it runs with its result below it.
 
+**Teams.** Each session runs as a team: `dev` (software development) is built in, and
+more arrive with later releases. The first message of a new interactive session picks
+the team by keyword and says which it chose; `--team NAME` or `/team NAME` choose
+directly, and `/team` lists them. Headless runs use `--team` or `dev`. A team is a
+folder, `.nova/teams/<name>/` in a project or `~/.nova/teams/<name>/`, with a `team.md`
+(frontmatter `name`, `description`, `use_case`, `tools`, `profile`, `checker`, `tier`,
+`budget_usd`, `keywords`, then the team's instructions) and optional `agents/*.md`
+roles that only that team can start, which may also use WebFetch and WebSearch. Project
+teams override personal ones, which override built-ins. `budget_usd` caps what one
+message may spend, enforced by Nova.
+
 **Subagents.** The agent can hand self-contained work to subagents with the Task tool:
 `explore` (fast, read-only search), `reviewer`, `debugger`, `general`, or a type from
 `.nova/agents` / `.claude/agents`. Each starts with a fresh context, runs at its type's
