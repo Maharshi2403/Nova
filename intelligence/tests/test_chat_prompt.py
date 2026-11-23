@@ -32,3 +32,15 @@ def test_web_fetch_is_offered_only_with_its_broker_grant() -> None:
     assert "WebFetch" not in [spec.name for spec in tool_specs(["repo.read"])]
     spec = next(s for s in tool_specs(["web.fetch"]) if s.name == "WebFetch")
     assert spec.input_schema["required"] == ["url"]
+
+
+def test_profile_is_shown_but_not_hashed() -> None:
+    tools = tool_specs(["profile.read"])
+    plain = chat_system_prompt("/r", tools, team={"name": "career", "prompt": "Help."})
+    with_profile = chat_system_prompt(
+        "/r", tools, team={"name": "career", "prompt": "Help."}, profile="# User profile\nJane"
+    )
+    assert with_profile.endswith("# User profile\nJane\n")
+    assert plain.splitlines()[0] == with_profile.splitlines()[0]
+    names = [t.name for t in tool_specs(["profile.read", "profile.update"])]
+    assert "ProfileRead" in names and "ProfileUpdate" in names

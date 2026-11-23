@@ -241,6 +241,10 @@ everywhere else.** The user may override this.
 - Never used by daemon task runs.
 - Tests: section scoping; update asks even in `acceptEdits`/trusted mode; `forget`
   removes files.
+- **Done** (see PROGRESS.md). Chat tests of ProfileRead/ProfileUpdate need a team that
+  declares `profile:`, so they land with F-07. The profile reaches the model as its own
+  `chat.profile` block, outside the prompt version hash. Private terms are the
+  `private:` list plus emails and phone numbers found in the profile.
 
 **F-07 Teams and router.** Depends F-01, F-02.
 - `crates/harness-runtime/src/teams.rs`: loader, strict frontmatter validation,

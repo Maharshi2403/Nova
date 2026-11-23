@@ -106,6 +106,7 @@ def chat_system_prompt(
     tools: list[ToolSpec],
     project_memory: str = "",
     team: dict[str, Any] | None = None,
+    profile: str = "",
 ) -> str:
     name = str((team or {}).get("name") or "").strip()
     overlay = str((team or {}).get("prompt") or "").strip()
@@ -115,6 +116,9 @@ def chat_system_prompt(
         root=root, platform=f"{platform.system()} {platform.machine()}"
     )
     text += section
+    if profile.strip():
+        # The user's own data: shown to the model, not part of the reviewed prompt hash.
+        text += "\n" + profile.strip() + "\n"
     if project_memory.strip():
         text += (
             "\n# Project memory\nInstructions the project's maintainers wrote for agents. "
@@ -227,8 +231,13 @@ async def _converse(assignment: StartTask, tool: Tool, emit: Emit) -> Completed 
         if chat.get("interrupted") is True:
             first_message = "[The user interrupted your previous turn.]\n" + first_message
         team = chat.get("team")
+        profile = chat.get("profile")
         system = chat_system_prompt(
-            root, tools, project_memory, team if isinstance(team, dict) else None
+            root,
+            tools,
+            project_memory,
+            team if isinstance(team, dict) else None,
+            profile if isinstance(profile, str) else "",
         )
     elif isinstance(planner, dict):
         # CC-15: the main agent in plan mode; ExitPlanMode ends the conversation.

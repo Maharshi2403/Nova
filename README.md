@@ -84,6 +84,14 @@ refuses queries that contain a secret, and asks before the first search (`a` all
 searching for the session). Headless runs need `{"permissions":{"allow":["WebSearch"]}}`.
 `nova search status` and `nova search remove` show or forget the setup.
 
+**Your profile.** Teams that need to know you (career, explain) read a local profile
+in Nova's data directory: `about.md` (who you are; frontmatter `private:` lists names
+or employers that must never appear in a web search), `learning.md` (what you already
+know) and your resume (`nova profile add-resume cv.pdf`). `nova profile show`,
+`nova profile forget [section]` and `nova profile path` manage it. Agents can propose
+changes to about and learning, and every change asks first. Web searches that contain
+your profile's private terms, email addresses or phone numbers are refused.
+
 **Browser.** If [Ego Lite](https://github.com/citrolabs/ego-lite) is installed (its
 `ego-browser` command on `PATH`, or `NOVA_EGO_BROWSER=/path/to/ego-browser`), chat
 gets a Browser tool. The agent can open pages, read them as text snapshots, click,

@@ -129,6 +129,11 @@ enum Command {
         #[command(subcommand)]
         command: providers::SearchCommand,
     },
+    /// Your local profile (about, learning, resume) for career and explain teams.
+    Profile {
+        #[command(subcommand)]
+        command: providers::ProfileCommand,
+    },
     /// Save daemon-owned execution settings.
     Config {
         #[command(subcommand)]
@@ -414,6 +419,9 @@ fn execute(cli: Cli) -> Result<String, CliError> {
         Command::Search { command } => {
             return providers::search(&data_dir, command).map_err(CliError::Startup);
         }
+        Command::Profile { command } => {
+            return providers::profile(&data_dir, command).map_err(CliError::Startup);
+        }
         Command::Config { command } => {
             return settings::config(&data_dir, command, cli.json).map_err(CliError::Startup);
         }
@@ -430,6 +438,7 @@ fn execute(cli: Cli) -> Result<String, CliError> {
         | Command::Providers { .. }
         | Command::Models { .. }
         | Command::Search { .. }
+        | Command::Profile { .. }
         | Command::Config { .. }
         | Command::Budget { .. }
         | Command::Start

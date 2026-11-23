@@ -13,6 +13,8 @@ pub struct Team {
     pub use_case: UseCase,
     /// Instructions appended to the shared chat prompt.
     pub prompt: String,
+    /// Profile sections this team may read (and update, except the resume).
+    pub profile: Vec<crate::profile::Section>,
 }
 
 const BUILTIN: [(&str, UseCase, &str); 1] =
@@ -32,6 +34,7 @@ pub fn find(name: &str) -> Result<Team, String> {
             name: (*n).to_owned(),
             use_case: *use_case,
             prompt: prompt.trim().to_owned(),
+            profile: Vec::new(),
         })
         .ok_or_else(|| format!("unknown team {name}; available: {}", names().join(", ")))
 }

@@ -381,6 +381,9 @@ impl ChatSession {
         if search.is_some() {
             tools.push("web.search".into());
         }
+        if !team.profile.is_empty() {
+            tools.extend(["profile.read".to_owned(), "profile.update".to_owned()]);
+        }
         let browser = options.browser.map(|program| {
             tools.push("browser.run".into());
             crate::browser::EgoBrowser::new(
@@ -1007,6 +1010,77 @@ impl ChatBroker<'_> {
         }
     }
 
+    /// ProfileRead / ProfileUpdate, limited to the team's sections. Every update asks.
+    fn profile(&mut self, request: &ToolRequest) -> ToolResponse {
+        use crate::profile::{self, Section};
+        let section = match request
+            .arguments
+            .get("section")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "section is required".to_owned())
+            .and_then(Section::parse)
+        {
+            Ok(s) => s,
+            Err(e) => return deny(format!("invalid_arguments: {e}")),
+        };
+        if !self.session.team.profile.contains(&section) {
+            return deny(format!(
+                "permission_denied: the {} team cannot use the {} profile section",
+                self.session.team.name,
+                section.as_str()
+            ));
+        }
+        let data_dir = self.session.data_dir.clone();
+        if request.tool == "profile.read" {
+            self.ui.tool_started("ProfileRead", section.as_str());
+            let text = profile::read(&data_dir, section);
+            self.ui
+                .tool_result(true, &format!("{} characters", text.chars().count()));
+            return ToolResponse {
+                ok: true,
+                result: Some(
+                    json!({"output": if text.is_empty() { "(empty)".to_owned() } else { text }}),
+                ),
+                error: None,
+            };
+        }
+        let Some(content) = request.arguments.get("content").and_then(Value::as_str) else {
+            return deny("invalid_arguments: content is required");
+        };
+        if !self.session.interactive {
+            return deny("permission_denied: a headless run cannot change the user's profile");
+        }
+        let before = profile::read(&data_dir, section);
+        let preview =
+            edit_preview(&json!({"old": before, "new": content, "path": section.as_str()}));
+        let question = format!(
+            "{}\nSave this to your {} profile?",
+            if preview.is_empty() {
+                content.chars().take(2000).collect::<String>()
+            } else {
+                preview
+            },
+            section.as_str()
+        );
+        if self.ui.ask(&question) == Approval::No {
+            return deny("permission_denied: the user declined the profile change");
+        }
+        match profile::write(&data_dir, section, content) {
+            Ok(()) => {
+                self.ui
+                    .tool_result(true, &format!("saved {} profile", section.as_str()));
+                ToolResponse {
+                    ok: true,
+                    result: Some(
+                        json!({"output": format!("Saved the {} profile.", section.as_str())}),
+                    ),
+                    error: None,
+                }
+            }
+            Err(e) => deny(e),
+        }
+    }
+
     /// WebSearch through the configured backend; result URLs join the session's web index.
     async fn web_search(&mut self, request: &ToolRequest) -> ToolResponse {
         let query = request
@@ -1021,7 +1095,8 @@ impl ChatBroker<'_> {
             .get("count")
             .and_then(Value::as_u64)
             .map_or(crate::search::DEFAULT_RESULTS, |c| c.min(20) as u32);
-        if let Err(e) = crate::search::check_query(&query, &[]) {
+        let private = crate::profile::private_terms(&self.session.data_dir);
+        if let Err(e) = crate::search::check_query(&query, &private) {
             self.ui.tool_result(false, &first_line(Some(&e)));
             return deny(e);
         }
@@ -1149,6 +1224,10 @@ impl ToolBroker for ChatBroker<'_> {
                             "name": self.session.team.name,
                             "prompt": self.session.team.prompt,
                         },
+                        "profile": crate::profile::prompt_block(
+                            &self.session.data_dir,
+                            &self.session.team.profile,
+                        ),
                     },
                     "runtime": self.session.live.runtime_context(),
                 });
@@ -1192,6 +1271,7 @@ impl ToolBroker for ChatBroker<'_> {
             "browser.run" => self.browser(request).await,
             "web.fetch" => self.web_fetch(request).await,
             "web.search" => self.web_search(request).await,
+            "profile.read" | "profile.update" => self.profile(request),
             "agent.spawn" => {
                 task::spawn(
                     &mut *self.session,

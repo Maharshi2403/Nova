@@ -82,6 +82,56 @@ pub fn search(root: &Path, command: SearchCommand) -> Result<String, String> {
     }
 }
 
+/// The local profile that career and explain teams use.
+#[derive(Debug, Subcommand)]
+pub enum ProfileCommand {
+    /// Print one section (about, learning, resume) or all of them.
+    Show { section: Option<String> },
+    /// Copy a resume (PDF, DOCX, Markdown or text) into the profile.
+    AddResume { file: PathBuf },
+    /// Delete one section, or the whole profile.
+    Forget { section: Option<String> },
+    /// Print the profile directory (edit about.md and learning.md there).
+    Path,
+}
+
+pub fn profile(root: &Path, command: ProfileCommand) -> Result<String, String> {
+    use harness_runtime::profile::{self, Section};
+    let sections = |name: Option<String>| -> Result<Vec<Section>, String> {
+        match name {
+            Some(name) => Ok(vec![Section::parse(&name)?]),
+            None => Ok(vec![Section::About, Section::Learning, Section::Resume]),
+        }
+    };
+    match command {
+        ProfileCommand::Show { section } => {
+            let mut out = Vec::new();
+            for s in sections(section)? {
+                let text = profile::read(root, s);
+                out.push(format!(
+                    "## {}\n{}",
+                    s.as_str(),
+                    if text.is_empty() { "(empty)" } else { &text }
+                ));
+            }
+            Ok(out.join("\n\n"))
+        }
+        ProfileCommand::AddResume { file } => {
+            let target = profile::add_resume(root, &file)?;
+            Ok(format!("Saved {}.", target.display()))
+        }
+        ProfileCommand::Forget { section } => {
+            let section = section.map(|s| Section::parse(&s)).transpose()?;
+            profile::forget(root, section)?;
+            Ok(match section {
+                Some(s) => format!("Deleted the {} profile section.", s.as_str()),
+                None => "Deleted the profile.".into(),
+            })
+        }
+        ProfileCommand::Path => Ok(profile::dir(root).display().to_string()),
+    }
+}
+
 #[derive(Debug, Subcommand)]
 pub enum ModelCommand {
     List,

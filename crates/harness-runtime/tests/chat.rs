@@ -1162,3 +1162,32 @@ async fn web_search_is_offered_only_when_set_up_and_headless_needs_a_rule() {
         "{denied}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn web_search_refuses_queries_with_profile_data() {
+    let (port, seen) = fake(vec![
+        (
+            call("WebSearch", json!({"query":"jobs for jane@example.com"})),
+            0,
+        ),
+        (say("ok"), 0),
+    ])
+    .await;
+    let f = fixture(port, "NOVA_CHAT_KEY_SEARCH_PRIVATE").await;
+    setup_search(&f, "NOVA_TEST_SEARCH_KEY_PRIVATE").await;
+    harness_runtime::profile::write(
+        &f.data,
+        harness_runtime::profile::Section::About,
+        "Reach me at jane@example.com\n",
+    )
+    .unwrap();
+    let mut session = ChatSession::open(options(&f, true, None), None).unwrap();
+    let mut ui = Ui {
+        answers: vec![Approval::Yes],
+        ..Ui::default()
+    };
+    session.send("find jobs", &mut ui, idle()).await.unwrap();
+    assert!(ui.asked.is_empty(), "refused before asking: {:?}", ui.asked);
+    let sent = seen.lock().unwrap()[1]["messages"].to_string();
+    assert!(sent.contains("personal profile data"), "{sent}");
+}

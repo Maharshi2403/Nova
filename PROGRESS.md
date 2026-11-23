@@ -2002,3 +2002,20 @@ extension detection, Read through the broker with the size cap).
 Tests: `crates/harness-runtime/tests/search.rs` (5) and 2 chat tests (asks once with
 "always", results reach the model and the index; offered only when set up, headless
 refused without a rule). No real Brave call was made.
+
+## F-06: Local user profile
+
+- `harness_runtime::profile`: `data_dir/profile/` with `about.md`, `learning.md` and
+  `resume/` (PDF, DOCX, Markdown or text sources, plus `resume.json`). Reading a resume
+  gives numbered lines per source; adding a source deletes the stale `resume.json`.
+  Sections are capped at 40k characters.
+- Teams declare `profile` sections (none yet; F-07). When a team has any, chat offers
+  ProfileRead and ProfileUpdate for those sections only, and the profile block goes to
+  the model as `chat.profile`, outside the prompt version hash. ProfileUpdate shows a
+  diff and always asks, in every permission mode; headless runs cannot change it.
+- WebSearch's privacy gate now uses the profile's private terms: frontmatter
+  `private:` in `about.md`, plus emails and phone numbers found in the profile.
+- `nova profile show [section] | add-resume FILE | forget [section] | path`.
+Tests: `crates/harness-runtime/tests/profile.rs` (3), a chat test (a search containing
+the profile's email is refused before asking), a Python test (the profile is shown but
+not hashed).

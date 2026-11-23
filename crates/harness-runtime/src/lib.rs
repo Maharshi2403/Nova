@@ -20,6 +20,7 @@ pub mod permissions;
 pub mod planner;
 pub mod pool;
 pub mod priority;
+pub mod profile;
 pub mod project_memory;
 pub mod provider_config;
 pub mod readiness;
