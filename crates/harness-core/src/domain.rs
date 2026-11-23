@@ -242,6 +242,9 @@ pub enum UseCase {
     Debugging,
     Architecture,
     Fast,
+    Research,
+    Explain,
+    Career,
 }
 
 /// Task as proposed by the planner (mirrors `schemas/task.schema.json`).

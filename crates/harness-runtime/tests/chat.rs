@@ -149,6 +149,7 @@ fn options(f: &Fixture, interactive: bool, mode: Option<&str>) -> ChatOptions {
         allowed_tools: Vec::new(),
         disallowed_tools: Vec::new(),
         append_system: None,
+        team: None,
     }
 }
 
@@ -622,5 +623,80 @@ async fn approved_plan_leaves_plan_mode_and_edits_show_a_diff() {
         seen.lock().unwrap()[0]["messages"]
             .to_string()
             .contains("Plan mode is on")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dev_team_prompt_reaches_the_model_and_survives_resume() {
+    let (port, seen) = fake(vec![(say("ok"), 0), (say("again"), 0)]).await;
+    let f = fixture(port, "NOVA_CHAT_KEY_TEAM").await;
+    let id = {
+        let mut session = ChatSession::open(options(&f, true, None), None).unwrap();
+        assert_eq!(session.team.name, "dev");
+        session
+            .send("hi", &mut Ui::default(), idle())
+            .await
+            .unwrap();
+        session.id.clone()
+    };
+    let system = seen.lock().unwrap()[0]["messages"][0]["content"].to_string();
+    assert!(
+        system.contains("# Team: dev") && system.contains("software development team"),
+        "{system}"
+    );
+    let saved =
+        std::fs::read_to_string(f.data.join("sessions").join(format!("{id}.json"))).unwrap();
+    assert!(saved.contains("\"team\":\"dev\""), "{saved}");
+    let resumed = ChatSession::open(options(&f, true, None), Some(&id)).unwrap();
+    assert_eq!(resumed.team.name, "dev");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unknown_team_is_refused_with_the_available_names() {
+    let f = fixture(1, "NOVA_CHAT_KEY_BAD_TEAM").await;
+    let mut opts = options(&f, true, None);
+    opts.team = Some("nope".into());
+    let error = ChatSession::open(opts, None).err().unwrap();
+    assert!(
+        error.contains("unknown team nope") && error.contains("dev"),
+        "{error}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_route_for_the_team_use_case_picks_the_session_model() {
+    let f = fixture(1, "NOVA_CHAT_KEY_TEAM_ROUTE").await;
+    let path = f.data.join("providers.json");
+    let mut settings: Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    settings["routes"] = json!({"coding": "fake/small"});
+    std::fs::write(&path, settings.to_string()).unwrap();
+    let session = ChatSession::open(options(&f, true, None), None).unwrap();
+    assert_eq!(session.model_name(), "fake/small");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn chat_works_in_a_directory_that_is_not_a_repository() {
+    let (port, seen) = fake(vec![
+        (call("Read", json!({"file_path": "notes.txt"})), 0),
+        (say("It says hello."), 0),
+    ])
+    .await;
+    let f = fixture(port, "NOVA_CHAT_KEY_PLAIN_DIR").await;
+    let plain = f.data.parent().unwrap().join("plain");
+    std::fs::create_dir(&plain).unwrap();
+    std::fs::write(plain.join("notes.txt"), "hello\n").unwrap();
+    let mut opts = options(&f, true, None);
+    opts.root = plain.canonicalize().unwrap();
+    let mut session = ChatSession::open(opts, None).unwrap();
+    let reply = session
+        .send("what is in notes.txt?", &mut Ui::default(), idle())
+        .await
+        .unwrap();
+    assert_eq!(reply.text, "It says hello.");
+    assert!(
+        seen.lock().unwrap()[1]["messages"]
+            .to_string()
+            .contains("hello")
     );
 }

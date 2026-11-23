@@ -73,6 +73,7 @@ fn options(
         allowed_tools: args.allowed_tools.clone(),
         disallowed_tools: args.disallowed_tools.clone(),
         append_system: args.append_system.clone(),
+        team: None,
     })
 }
 

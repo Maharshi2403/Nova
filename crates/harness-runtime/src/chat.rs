@@ -86,6 +86,8 @@ pub struct ChatOptions {
     pub disallowed_tools: Vec<String>,
     /// `--append-system-prompt` text.
     pub append_system: Option<String>,
+    /// Team name; defaults to the saved session's team, then [`crate::teams::DEFAULT_TEAM`].
+    pub team: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -98,6 +100,7 @@ pub struct TurnSummary {
 pub struct ChatSession {
     pub id: String,
     pub root: PathBuf,
+    pub team: crate::teams::Team,
     data_dir: PathBuf,
     python: PathBuf,
     live: LiveBroker,
@@ -145,9 +148,9 @@ fn chat_tools() -> Vec<String> {
     .collect()
 }
 
-fn session_task(cap: f64) -> Result<Task, String> {
+fn session_task(cap: f64, use_case: UseCase) -> Result<Task, String> {
     let spec = TaskSpec {
-        use_case: UseCase::Coding,
+        use_case,
         id: TaskId::new("chat").map_err(|e| e.to_string())?,
         title: "Interactive session".into(),
         description: "A conversation with the user in their repository.".into(),
@@ -179,6 +182,9 @@ struct SavedSession {
     id: String,
     root: PathBuf,
     model: String,
+    /// Absent in sessions saved before teams existed.
+    #[serde(default)]
+    team: Option<String>,
     updated: u64,
     messages: Vec<AgentMessage>,
 }
@@ -259,7 +265,19 @@ impl ChatSession {
             }
             None => None,
         };
-        let policy = live_config.routing.clone();
+        let team = crate::teams::find(
+            options
+                .team
+                .as_deref()
+                .or_else(|| saved.as_ref().and_then(|s| s.team.as_deref()))
+                .unwrap_or(crate::teams::DEFAULT_TEAM),
+        )?;
+        // A route saved for the team's use case (`nova routes set research ...`) wins.
+        let policy = live_config
+            .roles
+            .get(&team.use_case)
+            .unwrap_or(&live_config.routing)
+            .clone();
         let model_id = options
             .model
             .clone()
@@ -279,7 +297,7 @@ impl ChatSession {
                 )
             })?;
         let cap = live_config.run_cap_microdollars as f64 / 1_000_000.0;
-        let task = session_task(cap)?;
+        let task = session_task(cap, team.use_case)?;
         let decision = RoutingDecision {
             role: "chat".into(),
             tier: ModelTier::Main,
@@ -351,6 +369,7 @@ impl ChatSession {
         Ok(Self {
             id,
             root: options.root,
+            team,
             data_dir: options.data_dir,
             python,
             live,
@@ -605,6 +624,7 @@ impl ChatSession {
             id: self.id.clone(),
             root: self.root.clone(),
             model: self.live.model.id.clone(),
+            team: Some(self.team.name.clone()),
             updated: now(),
             messages: self.live.transcript().to_vec(),
         };
@@ -911,7 +931,14 @@ impl ToolBroker for ChatBroker<'_> {
         match request.tool.as_str() {
             "task.describe" => {
                 let mut description = json!({
-                    "chat": {"message": self.message, "interrupted": self.interrupted},
+                    "chat": {
+                        "message": self.message,
+                        "interrupted": self.interrupted,
+                        "team": {
+                            "name": self.session.team.name,
+                            "prompt": self.session.team.prompt,
+                        },
+                    },
                     "runtime": self.session.live.runtime_context(),
                 });
                 if !self.session.project_memory.is_empty() {

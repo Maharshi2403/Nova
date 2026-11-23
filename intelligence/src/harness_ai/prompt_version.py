@@ -17,11 +17,14 @@ def load_prompt(name: str = "agent") -> str:
     return (packaged if packaged.is_file() else source).read_text(encoding="utf-8")
 
 
-def prompt_version(tools: list[ToolSpec], name: str = "agent") -> str:
-    prefix = {
+def prompt_version(tools: list[ToolSpec], name: str = "agent", overlay: str = "") -> str:
+    prefix: dict[str, object] = {
         "template": load_prompt(name),
         "tools": [tool.model_dump(mode="json") for tool in tools],
     }
+    if overlay:
+        # A team's instructions are part of the reviewed prompt; older hashes stay put.
+        prefix["overlay"] = overlay
     return hashlib.sha256(
         json.dumps(prefix, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()

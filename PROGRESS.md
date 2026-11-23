@@ -1894,3 +1894,22 @@ Providers: presets for Gemini, Groq, DeepSeek, Mistral, xAI, Together, Fireworks
 Cerebras, Ollama and LM Studio; Gemini thought signatures persist in transcripts.
 Not done: Task in chat, MCP, WebFetch/WebSearch, images, thinking controls, streaming
 for compatible providers. No live provider call was made for any new preset.
+
+## F-01: Domain-neutral chat and team prompt overlays (HANDOVER_V5_TEAMS.md)
+
+- `UseCase` gains `research`, `explain` and `career` (Rust, `schemas/task.schema.json`,
+  `plan.py`); `nova routes set` accepts them. The desktop picker is unchanged because
+  it also drives daemon task plans.
+- `intelligence/prompts/chat.md` is now domain-neutral. Coding guidance moved to the
+  built-in `dev` team overlay, `crates/harness-runtime/teams/dev.md`, embedded in the
+  binary (`harness_runtime::teams`). Rust sends the team's name and prompt in the chat
+  `task.describe`; Python appends `# Team: <name>`, and the prompt version hash covers
+  the overlay (hashes without an overlay are unchanged).
+- Sessions save their team (older sessions default to `dev`). The session task uses the
+  team's use case, and a route saved for that use case now chooses the chat model;
+  before, chat always took the main tier of the default policy.
+- An unknown team is refused with the available names. Chat in a non-git directory
+  is covered by a test (the CLI already fell back to the current directory).
+Tests: 4 new in `crates/harness-runtime/tests/chat.rs`, 3 in
+`intelligence/tests/test_chat_prompt.py`. Gate: fmt, clippy -D warnings, 461 Rust tests,
+228 Python tests, ruff, mypy.

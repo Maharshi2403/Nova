@@ -128,12 +128,14 @@ in CI; leave it unless the user asks.
   `schemas/task.schema.json`, Python mirror). Map them in routing tiers: Research →
   main, Explain → main, Career → main.
 - Split `intelligence/prompts/chat.md` into a domain-neutral base (identity, safety,
-  communication, environment) and `prompts/teams/dev.md` (today's coding guidance).
-  The base must also work outside a git repository: chat currently assumes a repo
-  root. Allow `root` = current directory with repo tools still confined to it.
+  communication, environment) and the `dev` team overlay (today's coding guidance).
+  Overlays live in Rust (`crates/harness-runtime/teams/<name>.md`, `teams.rs`) and
+  travel in the chat `task.describe` as `team: {name, prompt}`.
 - Prompt version hash covers the team overlay (`prompt_version.py`).
 - Tests: prompt hash changes with the overlay; `session_task` uses the team's use
   case; chat opens in a non-git directory.
+- **Done** (see PROGRESS.md). F-07 turns `teams/dev.md` into `teams/dev/team.md` with
+  frontmatter.
 
 **F-02 `Task` in chat.** Depends F-01.
 - Move the core of `engine.rs` `spawn_batch`/`spawn_one` into

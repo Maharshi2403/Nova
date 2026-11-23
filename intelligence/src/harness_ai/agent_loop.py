@@ -101,11 +101,20 @@ def planner_system_prompt(root: str, tools: list[ToolSpec], project_memory: str 
     return text
 
 
-def chat_system_prompt(root: str, tools: list[ToolSpec], project_memory: str = "") -> str:
-    version = prompt_version(tools, "chat")
+def chat_system_prompt(
+    root: str,
+    tools: list[ToolSpec],
+    project_memory: str = "",
+    team: dict[str, Any] | None = None,
+) -> str:
+    name = str((team or {}).get("name") or "").strip()
+    overlay = str((team or {}).get("prompt") or "").strip()
+    section = f"\n# Team: {name}\n{overlay}\n" if name and overlay else ""
+    version = prompt_version(tools, "chat", section)
     text = f"[Nova prompt version: {version}]\n" + CHAT_PROMPT.format(
         root=root, platform=f"{platform.system()} {platform.machine()}"
     )
+    text += section
     if project_memory.strip():
         text += (
             "\n# Project memory\nInstructions the project's maintainers wrote for agents. "
@@ -217,7 +226,10 @@ async def _converse(assignment: StartTask, tool: Tool, emit: Emit) -> Completed 
         first_message = str(chat.get("message", ""))
         if chat.get("interrupted") is True:
             first_message = "[The user interrupted your previous turn.]\n" + first_message
-        system = chat_system_prompt(root, tools, project_memory)
+        team = chat.get("team")
+        system = chat_system_prompt(
+            root, tools, project_memory, team if isinstance(team, dict) else None
+        )
     elif isinstance(planner, dict):
         # CC-15: the main agent in plan mode; ExitPlanMode ends the conversation.
         acceptance = []

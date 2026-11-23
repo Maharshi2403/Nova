@@ -1,0 +1,26 @@
+from harness_ai.agent_loop import chat_system_prompt
+from harness_ai.agent_tools import tool_specs
+from harness_ai.prompt_version import prompt_version
+
+
+def test_team_overlay_is_appended_and_versioned() -> None:
+    tools = tool_specs(["repo.read", "repo.glob"])
+    base = chat_system_prompt("/r", tools)
+    team = chat_system_prompt("/r", tools, team={"name": "dev", "prompt": "Write code."})
+    assert "# Team:" not in base
+    assert "\n# Team: dev\nWrite code.\n" in team
+    assert base.splitlines()[0] != team.splitlines()[0]
+    assert base.splitlines()[0] == f"[Nova prompt version: {prompt_version(tools, 'chat')}]"
+
+
+def test_incomplete_team_adds_nothing() -> None:
+    tools = tool_specs(["repo.read"])
+    base = chat_system_prompt("/r", tools)
+    assert chat_system_prompt("/r", tools, team={"name": "dev", "prompt": " "}) == base
+    assert chat_system_prompt("/r", tools, team={"prompt": "x"}) == base
+
+
+def test_base_chat_prompt_is_not_coding_specific() -> None:
+    text = chat_system_prompt("/r", tool_specs([]))
+    assert "coding agent" not in text
+    assert "Working directory: /r" in text

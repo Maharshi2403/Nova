@@ -292,7 +292,8 @@ pub fn routes(root: &Path, command: RouteCommand) -> Result<String, String> {
                 serde_json::Value::String(use_case.clone()),
             )
             .map_err(
-                |_| "use case must be coding, planning, review, debugging, architecture or fast",
+                |_| "use case must be coding, planning, review, debugging, architecture, fast, research, \
+                 explain or career",
             )?;
             store.update(|s| {
                 if !s.models.iter().any(|m| m.id == model && m.ready()) {

@@ -7,7 +7,17 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 Level = Literal["low", "medium", "high"]
-UseCase = Literal["coding", "planning", "review", "debugging", "architecture", "fast"]
+UseCase = Literal[
+    "coding",
+    "planning",
+    "review",
+    "debugging",
+    "architecture",
+    "fast",
+    "research",
+    "explain",
+    "career",
+]
 NonEmpty = Annotated[str, StringConstraints(min_length=1)]
 
 

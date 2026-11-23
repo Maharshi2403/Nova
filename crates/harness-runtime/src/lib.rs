@@ -29,6 +29,7 @@ pub mod sandbox;
 pub mod scheduler;
 pub mod subagents;
 pub mod supervisor;
+pub mod teams;
 pub mod todos;
 pub mod vault;
 pub mod verifier;

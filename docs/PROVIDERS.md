@@ -67,7 +67,8 @@ These are estimates, not provider billing guarantees; no paid capability probes 
 benchmarks run automatically.
 
 Each task proposal can carry `use_case`: coding (default), planning, review,
-debugging, architecture or fast. A saved route pins that use case to one model
+debugging, architecture or fast. Chat teams add research, explain and career, which
+`nova routes set` also accepts. A saved route pins that use case to one model
 across complexity/risk tiers. Other tasks use deterministic low/medium/high routes:
 cheapest known model in each declared tier, falling back to the cheapest ready
 model when a tier is absent. Selection does not infer model expertise or promise
