@@ -39,3 +39,29 @@ configuration into its temporary data directory and never modifies global settin
 Provider credentials stay in the existing vault/environment and adapter path.
 Live calls, account prices and hosted CI execution are not validated by scripted
 results.
+
+## Answer evals for chat teams
+
+`intelligence/evals/answers.py` runs each chat team (dev, research, explain, career)
+through `nova -p --team <team>` with a loopback scripted model and a loopback page
+server, in a disposable repository, data directory and home:
+
+```sh
+cargo build --locked --offline --workspace
+uv run --locked --offline --project intelligence python intelligence/evals/answers.py --output /tmp/answers.json
+uv run --locked --offline --project intelligence python intelligence/evals/answers.py --baseline /tmp/answers.json
+```
+
+Each case checks what Rust owns: the tools and team prompt, checker verdicts and the
+number of fix rounds, computed career scores, and the `⚠ Unverified` marker on answers
+that still fail. Scripted replies measure Nova's checks, not model quality. CI runs this
+suite. `--team research` or `--case NAME` select cases. The loopback page server needs
+`NOVA_ALLOW_PRIVATE_NETWORK_FOR_TESTS=1`, which the runner sets for the child `nova`
+only. Never set it for real use.
+
+Live answer evals are opt-in: `--mode live --authorize-live --settings-dir <Nova data dir>
+--judge-model <registry id> [--max-usd 0.5]` runs each case's live prompt on your
+configured models, then asks the judge model to score it 1-5 against the case's rubric.
+Pick a judge from a different provider than the model under test. With `--baseline`,
+the run fails on a pass-rate drop above 5 points or a mean score drop above 0.3. Live
+mode has not been run as part of this build.

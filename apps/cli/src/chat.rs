@@ -76,7 +76,9 @@ fn options(
         disallowed_tools: args.disallowed_tools.clone(),
         append_system: args.append_system.clone(),
         team: args.team.clone(),
-        allow_private_network: false,
+        // Test-only: lets answer evals fetch pages from a loopback fixture server.
+        allow_private_network: std::env::var_os("NOVA_ALLOW_PRIVATE_NETWORK_FOR_TESTS")
+            .is_some_and(|v| v == "1"),
     })
 }
 

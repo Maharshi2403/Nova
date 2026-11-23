@@ -62,6 +62,9 @@ jobs:
       - name: Scripted agent evaluations (disposable repos, loopback provider)
         run: uv run --locked --offline --project intelligence python intelligence/evals/run.py
 
+      - name: Scripted answer evaluations for chat teams (loopback model and pages)
+        run: uv run --locked --offline --project intelligence python intelligence/evals/answers.py
+
       - name: Real offline CLI workflow (100 tasks)
         run: uv run --locked --offline --project intelligence python scripts/offline_demo.py --tasks 100
 

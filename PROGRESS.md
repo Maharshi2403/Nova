@@ -2142,3 +2142,19 @@ a computed 75/100 and a rejected invented number; career tools stay with the car
   (needs a live eval baseline first). See the handover.
 Tests: checker prose and honesty cases, the dev team's roles and checker, a chat test
 where the reviewer runs on a second provider.
+
+## F-09: Answer evals for chat teams
+
+- `intelligence/evals/answers.py`: 11 scripted cases (research: quote matches, wrong
+  quote sent back, uncited web answer unverified; explain: plain answer, unfetched
+  source rejected; career: computed 75/100 score, invented number rejected, ATS; dev:
+  checked change, unchecked change unverified, honest unverified answer). Each runs
+  `nova -p --team` against a loopback scripted model and page server in disposable
+  directories, with a scrubbed environment and its own HOME. The report records pass,
+  model requests and checker rounds; `--baseline` fails on a pass-rate drop above 5
+  points. CI runs it after the agent evals.
+- Live mode: opt-in, with a judge model, rubric scores and a spend limit. Written but
+  never run.
+- CLI: `NOVA_ALLOW_PRIVATE_NETWORK_FOR_TESTS=1` lets WebFetch reach loopback fixtures
+  (test-only).
+Result: scripted pass rate 1.0 (11/11). Tests: 3 Python tests of the runner.

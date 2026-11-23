@@ -293,6 +293,11 @@ everywhere else.** The user may override this.
 - Target 15 cases per team. Research cases: a fact, a comparison, recent news with
   dates, and a conflicting-sources case. Career cases need synthetic resumes and job
   descriptions only; never real personal data.
+- **Done in part** (see PROGRESS.md): `intelligence/evals/answers.py` has 11 scripted
+  cases across the four teams (pass and fail paths of every checker), runs in CI, and has
+  an opt-in live mode with a judge model. Short of the target: 11 cases, not 15 per team;
+  add more as real failures show up. The live mode is written but has never been run
+  (no keys, no authorization).
 
 ### Phase 2: Teams (order: Research → Explain → Career → Dev upgrades)
 
