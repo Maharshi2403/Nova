@@ -129,3 +129,13 @@ Gemini 3 requires on tool calls. Its catalog has no prices or limits, so only
 `gemini-3.1-pro-preview` and `gemini-3-flash-preview` are ready out of the box, using
 estimates from third-party price lists. Give any other model verified numbers with
 `nova models configure`; unpriced models are never treated as free.
+
+## Web search
+
+Chat's WebSearch tool uses the Brave Search API (`GET
+https://api.search.brave.com/res/v1/web/search`, `q` and `count` up to 20, key in the
+`X-Subscription-Token` header). `nova search set brave` stores the key in the OS vault
+under `search:brave` and writes `search.json` (backend, optional Brave-compatible
+`endpoint`, optional `key_env`) to the data directory; it holds no secrets. The key can
+also come from `NOVA_BRAVE_API_KEY`. Search requests are not routed through model
+providers, and no paid search call is made by tests.

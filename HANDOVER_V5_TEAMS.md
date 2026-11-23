@@ -206,6 +206,16 @@ everywhere else.** The user may override this.
   `harness_core::redaction` for registration.
 - Tests: fixture SSE with `server_tool_use` and `pause_turn` round trip; mixed turn;
   privacy gate refusal; Brave backend against a local server.
+- **F-04b done** (see PROGRESS.md): `harness_runtime::search`, `nova search
+  set|status|remove`, `search.json` (with optional `endpoint` and `key_env`), the
+  secret check now and profile terms later (F-06 passes them to `check_query`), and
+  result URLs cached in the session web index as `search-<sha>.json`.
+- **F-04a not started; needs a decision.** With native search, Anthropic's servers
+  write and run the queries inside the model turn, so Rust never sees a query before it
+  is sent. That breaks principle 5's privacy check, and Career relies on it. Options:
+  (1) offer native search only for teams whose `profile:` is empty (research, dev), with
+  `allowed_domains` from rules; (2) skip native search and use the brokered backend
+  everywhere. Recommendation: (1), behind an opt-in `search.backend = native`.
 
 **F-05 Reading documents.** Depends T-00. Parallel.
 - `Read` on `.pdf` returns text with `--- page N ---` markers; `.docx` returns paragraphs

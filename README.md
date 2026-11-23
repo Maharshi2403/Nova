@@ -77,6 +77,13 @@ headless runs need a rule such as `{"permissions":{"allow":["WebFetch(domain:doc
 Plan mode can read the web with a rule or approval. Fetched pages are kept with the
 session under `sessions/<id>/web/`.
 
+**Web search.** Run `nova search set brave` once to save a
+[Brave Search API](https://brave.com/search/api/) key in your OS vault (or set
+`NOVA_BRAVE_API_KEY`). Chat then offers a WebSearch tool. Nova sends the query itself,
+refuses queries that contain a secret, and asks before the first search (`a` allows
+searching for the session). Headless runs need `{"permissions":{"allow":["WebSearch"]}}`.
+`nova search status` and `nova search remove` show or forget the setup.
+
 **Browser.** If [Ego Lite](https://github.com/citrolabs/ego-lite) is installed (its
 `ego-browser` command on `PATH`, or `NOVA_EGO_BROWSER=/path/to/ego-browser`), chat
 gets a Browser tool. The agent can open pages, read them as text snapshots, click,

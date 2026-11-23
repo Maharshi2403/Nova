@@ -137,6 +137,9 @@ pub struct ChatSession {
     live_config: crate::live::LiveConfig,
     connections: std::collections::BTreeMap<String, crate::provider_config::Connection>,
     allow_private_network: bool,
+    /// WebSearch setup (`search.json` or the environment key) and its key once read.
+    search: Option<crate::search::SearchConfig>,
+    search_key: Option<String>,
 }
 
 /// Times a Stop hook may send the agent back to work for one user message.
@@ -374,6 +377,10 @@ impl ChatSession {
             .map(|s| s.id)
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let mut tools = tools;
+        let search = crate::search::load(&options.data_dir);
+        if search.is_some() {
+            tools.push("web.search".into());
+        }
         let browser = options.browser.map(|program| {
             tools.push("browser.run".into());
             crate::browser::EgoBrowser::new(
@@ -410,6 +417,8 @@ impl ChatSession {
             connections: [(model_provider, connection)].into_iter().collect(),
             live_config,
             allow_private_network: options.allow_private_network,
+            search,
+            search_key: None,
         })
     }
 
@@ -438,6 +447,17 @@ impl ChatSession {
         std::fs::create_dir_all(&dir).map_err(|e| format!("web cache: {e}"))?;
         let name = format!("{:x}", sha2::Sha256::digest(page.url.as_bytes()));
         let bytes = serde_json::to_vec(page).map_err(|e| e.to_string())?;
+        std::fs::write(dir.join(format!("{name}.json")), bytes)
+            .map_err(|e| format!("web cache: {e}"))
+    }
+
+    fn cache_search(&self, query: &str, hits: &[crate::search::Hit]) -> Result<(), String> {
+        use sha2::Digest;
+        let dir = self.web_cache_dir();
+        std::fs::create_dir_all(&dir).map_err(|e| format!("web cache: {e}"))?;
+        let name = format!("search-{:x}", sha2::Sha256::digest(query.as_bytes()));
+        let bytes = serde_json::to_vec(&json!({"query": query, "at": now(), "results": hits}))
+            .map_err(|e| e.to_string())?;
         std::fs::write(dir.join(format!("{name}.json")), bytes)
             .map_err(|e| format!("web cache: {e}"))
     }
@@ -851,7 +871,9 @@ fn permit_in(
             if tool == "Browser" && domain.is_some() && domain == session.browser_page_ok {
                 return Ok(());
             }
-            let key = if tool == "Browser" || tool == "WebFetch" {
+            let key = if tool == "WebSearch" {
+                "WebSearch".to_owned()
+            } else if tool == "Browser" || tool == "WebFetch" {
                 format!("{tool}(domain:{})", domain.clone().unwrap_or_default())
             } else if tool == "Bash" {
                 // "always" covers the same program and subcommand, except for shell
@@ -873,7 +895,12 @@ fn permit_in(
                      ask for; rerun with --permission-mode acceptEdits or add an allow rule"
                 ));
             }
-            let question = if tool == "WebFetch" {
+            let question = if tool == "WebSearch" {
+                format!(
+                    "Search the web for \"{}\"?",
+                    input.get("query").and_then(Value::as_str).unwrap_or("")
+                )
+            } else if tool == "WebFetch" {
                 format!(
                     "Fetch {}?",
                     input
@@ -976,6 +1003,69 @@ impl ChatBroker<'_> {
                 } else {
                     format!("fetch_failed: {e}")
                 })
+            }
+        }
+    }
+
+    /// WebSearch through the configured backend; result URLs join the session's web index.
+    async fn web_search(&mut self, request: &ToolRequest) -> ToolResponse {
+        let query = request
+            .arguments
+            .get("query")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        let count = request
+            .arguments
+            .get("count")
+            .and_then(Value::as_u64)
+            .map_or(crate::search::DEFAULT_RESULTS, |c| c.min(20) as u32);
+        if let Err(e) = crate::search::check_query(&query, &[]) {
+            self.ui.tool_result(false, &first_line(Some(&e)));
+            return deny(e);
+        }
+        let input = json!({"query": query});
+        if let Err(reason) = permit_in(self.session, &mut *self.ui, "WebSearch", &input, None) {
+            self.ui.tool_result(false, &first_line(Some(&reason)));
+            return deny(reason);
+        }
+        let Some(config) = self.session.search.clone() else {
+            return deny("unavailable: web search is not set up; run `nova search set brave`");
+        };
+        if self.session.search_key.is_none() {
+            match crate::search::key(&config, &crate::vault::NativeVault) {
+                Ok(key) => {
+                    harness_core::redaction::register_secret(&key);
+                    self.session.search_key = Some(key);
+                }
+                Err(e) => {
+                    self.ui.tool_result(false, &e);
+                    return deny(format!("unavailable: {e}"));
+                }
+            }
+        }
+        self.ui.tool_started("WebSearch", &query);
+        let key = self.session.search_key.clone().unwrap_or_default();
+        match crate::search::brave(&key, config.endpoint.as_deref(), &query, count).await {
+            Ok(hits) => {
+                if let Err(e) = self.session.cache_search(&query, &hits) {
+                    self.ui.tool_result(false, &e);
+                }
+                self.ui
+                    .tool_result(true, &format!("{} results", hits.len()));
+                ToolResponse {
+                    ok: true,
+                    result: Some(json!({
+                        "output": crate::search::render(&query, &hits),
+                        "results": hits,
+                    })),
+                    error: None,
+                }
+            }
+            Err(e) => {
+                self.ui.tool_result(false, &first_line(Some(&e)));
+                deny(format!("search_failed: {e}"))
             }
         }
     }
@@ -1101,6 +1191,7 @@ impl ToolBroker for ChatBroker<'_> {
             }
             "browser.run" => self.browser(request).await,
             "web.fetch" => self.web_fetch(request).await,
+            "web.search" => self.web_search(request).await,
             "agent.spawn" => {
                 task::spawn(
                     &mut *self.session,

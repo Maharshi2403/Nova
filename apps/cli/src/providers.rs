@@ -25,6 +25,63 @@ pub enum ProviderCommand {
         name: String,
     },
 }
+/// Web search setup for chat's WebSearch tool.
+#[derive(Debug, Subcommand)]
+pub enum SearchCommand {
+    /// Save a search API key (prompted, hidden) in the OS credential vault.
+    Set {
+        /// Search backend; only `brave` (Brave Search API) is supported.
+        backend: String,
+    },
+    /// Show whether web search is set up.
+    Status,
+    /// Forget the search setup and its saved key.
+    Remove,
+}
+
+pub fn search(root: &Path, command: SearchCommand) -> Result<String, String> {
+    use harness_runtime::search;
+    match command {
+        SearchCommand::Set { backend } => {
+            if backend != "brave" {
+                return Err("only the brave backend is supported".into());
+            }
+            let key = rpassword::prompt_password(
+                "Brave Search API key (hidden, saved in your OS credential vault): ",
+            )
+            .map_err(|_| "cannot read hidden API key from terminal")?;
+            validate_key(&key)?;
+            NativeVault.put(search::BRAVE_ACCOUNT, key.trim())?;
+            search::save(
+                root,
+                &search::SearchConfig {
+                    backend,
+                    endpoint: None,
+                    key_env: None,
+                },
+            )?;
+            Ok("Web search is set up. Chat now offers the WebSearch tool.".into())
+        }
+        SearchCommand::Status => Ok(match search::load(root) {
+            Some(config) => format!(
+                "Web search: {}{}",
+                config.backend,
+                if std::env::var(search::BRAVE_KEY_ENV).is_ok() {
+                    format!(" (key from {})", search::BRAVE_KEY_ENV)
+                } else {
+                    String::new()
+                }
+            ),
+            None => "Web search is not set up; run `nova search set brave`.".into(),
+        }),
+        SearchCommand::Remove => {
+            let _ = NativeVault.delete(search::BRAVE_ACCOUNT);
+            search::remove(root)?;
+            Ok("Web search setup removed.".into())
+        }
+    }
+}
+
 #[derive(Debug, Subcommand)]
 pub enum ModelCommand {
     List,

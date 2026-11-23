@@ -1981,3 +1981,24 @@ without the test override).
 Tests: `crates/harness-runtime/tests/documents.rs` (5: page markers from a generated
 2-page PDF, scanned and malformed PDFs, DOCX headings/lists/tables and entities,
 extension detection, Read through the broker with the size cap).
+
+## F-04b: WebSearch through a brokered backend (Brave)
+
+- `harness_runtime::search`: Brave Search API client (`q`, `count` 1-20, key header,
+  `<strong>` and entities stripped from titles and snippets, non-http result URLs
+  dropped, 401/403/429 explained). `check_query` refuses empty, over-long or
+  secret-bearing queries, and queries containing private profile terms (wired to the
+  profile in F-06). Results render as a numbered `<search-results>` block marked
+  untrusted, telling the model to WebFetch before relying on a page.
+- Setup: `nova search set brave` (hidden prompt, key in the OS vault as `search:brave`,
+  `search.json` without secrets), `nova search status`, `nova search remove`. The key
+  can come from `search.json`'s `key_env`, then `NOVA_BRAVE_API_KEY`, then the vault.
+  The vault is read on the first search, not at session start.
+- Chat offers WebSearch only when search is set up. It asks `Search the web for "q"?`;
+  "always" covers searching for the session; headless needs a `WebSearch` allow rule;
+  plan mode permits it (F-03). Each search's query and results are cached in
+  `sessions/<id>/web/search-<sha256(query)>.json`.
+- Not done: F-04a native Anthropic search (see the handover for the privacy issue).
+Tests: `crates/harness-runtime/tests/search.rs` (5) and 2 chat tests (asks once with
+"always", results reach the model and the index; offered only when set up, headless
+refused without a rule). No real Brave call was made.

@@ -1057,3 +1057,108 @@ async fn plan_mode_can_read_the_web_but_private_addresses_stay_refused() {
     let sent = seen.lock().unwrap()[1]["messages"].to_string();
     assert!(sent.contains("private or local address"), "{sent}");
 }
+
+/// A Brave-compatible endpoint with two results, and the session's search setup.
+async fn setup_search(f: &Fixture, key_env: &str) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let mut chunk = [0u8; 4096];
+                let _ = socket.read(&mut chunk).await;
+                let body = r#"{"web":{"results":[{"title":"Tokio tutorial","url":"https://tokio.rs/tokio/tutorial","description":"Learn Tokio"},{"title":"Async book","url":"https://rust-lang.github.io/async-book/","description":"The book"}]}}"#;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+                     Connection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    // SAFETY: test-only variable, unique per test.
+    unsafe { std::env::set_var(key_env, "search-fixture-key") };
+    std::fs::write(
+        f.data.join("search.json"),
+        json!({"backend":"brave","endpoint":format!("http://127.0.0.1:{port}/res/v1/web/search"),
+            "key_env":key_env})
+        .to_string(),
+    )
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn web_search_asks_once_per_session_and_indexes_result_urls() {
+    let (port, seen) = fake(vec![
+        (call("WebSearch", json!({"query":"tokio tutorial"})), 0),
+        (
+            call("WebSearch", json!({"query":"async book","count":2})),
+            0,
+        ),
+        (say("Found them."), 0),
+    ])
+    .await;
+    let f = fixture(port, "NOVA_CHAT_KEY_SEARCH").await;
+    setup_search(&f, "NOVA_TEST_SEARCH_KEY_CHAT").await;
+    let mut session = ChatSession::open(options(&f, true, None), None).unwrap();
+    let mut ui = Ui {
+        answers: vec![Approval::Always],
+        ..Ui::default()
+    };
+    let reply = session
+        .send("find tokio docs", &mut ui, idle())
+        .await
+        .unwrap();
+    assert_eq!(reply.text, "Found them.");
+    assert_eq!(ui.asked, ["Search the web for \"tokio tutorial\"?"]);
+    let seen = seen.lock().unwrap();
+    assert!(tool_names_of(&seen[0]).contains(&"WebSearch".to_owned()));
+    let sent = seen[1]["messages"].to_string();
+    assert!(
+        sent.contains("Tokio tutorial") && sent.contains("https://tokio.rs/tokio/tutorial"),
+        "{sent}"
+    );
+    let indexed: Vec<String> = std::fs::read_dir(session.web_cache_dir())
+        .unwrap()
+        .flatten()
+        .map(|e| std::fs::read_to_string(e.path()).unwrap())
+        .collect();
+    assert_eq!(indexed.len(), 2);
+    assert!(
+        indexed
+            .iter()
+            .all(|t| t.contains("https://tokio.rs/tokio/tutorial"))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn web_search_is_offered_only_when_set_up_and_headless_needs_a_rule() {
+    let (port, seen) = fake(vec![(say("hi"), 0)]).await;
+    let f = fixture(port, "NOVA_CHAT_KEY_NO_SEARCH").await;
+    let mut session = ChatSession::open(options(&f, true, None), None).unwrap();
+    session
+        .send("hi", &mut Ui::default(), idle())
+        .await
+        .unwrap();
+    assert!(!tool_names_of(&seen.lock().unwrap()[0]).contains(&"WebSearch".to_owned()));
+
+    let (port, seen) = fake(vec![
+        (call("WebSearch", json!({"query":"tokio"})), 0),
+        (say("done"), 0),
+    ])
+    .await;
+    let f = fixture(port, "NOVA_CHAT_KEY_SEARCH_HEADLESS").await;
+    setup_search(&f, "NOVA_TEST_SEARCH_KEY_HEADLESS").await;
+    let mut session = ChatSession::open(options(&f, false, None), None).unwrap();
+    session
+        .send("search", &mut Ui::default(), idle())
+        .await
+        .unwrap();
+    let denied = seen.lock().unwrap()[1]["messages"].to_string();
+    assert!(
+        denied.contains("headless") && !denied.contains("Tokio tutorial"),
+        "{denied}"
+    );
+}

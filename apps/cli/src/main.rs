@@ -124,6 +124,11 @@ enum Command {
         #[command(subcommand)]
         command: providers::ModelCommand,
     },
+    /// Set up web search for chat (WebSearch tool).
+    Search {
+        #[command(subcommand)]
+        command: providers::SearchCommand,
+    },
     /// Save daemon-owned execution settings.
     Config {
         #[command(subcommand)]
@@ -406,6 +411,9 @@ fn execute(cli: Cli) -> Result<String, CliError> {
         Command::Models { command } => {
             return providers::models(&data_dir, command).map_err(CliError::Startup);
         }
+        Command::Search { command } => {
+            return providers::search(&data_dir, command).map_err(CliError::Startup);
+        }
         Command::Config { command } => {
             return settings::config(&data_dir, command, cli.json).map_err(CliError::Startup);
         }
@@ -421,6 +429,7 @@ fn execute(cli: Cli) -> Result<String, CliError> {
         | Command::Routes { .. }
         | Command::Providers { .. }
         | Command::Models { .. }
+        | Command::Search { .. }
         | Command::Config { .. }
         | Command::Budget { .. }
         | Command::Start

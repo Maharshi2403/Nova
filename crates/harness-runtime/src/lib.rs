@@ -28,6 +28,7 @@ pub mod review;
 pub mod routing;
 pub mod sandbox;
 pub mod scheduler;
+pub mod search;
 pub mod subagents;
 pub mod supervisor;
 pub mod teams;
