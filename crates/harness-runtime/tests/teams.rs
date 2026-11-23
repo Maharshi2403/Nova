@@ -127,3 +127,29 @@ fn the_builtin_research_team_has_its_roles_and_checker() {
         "research"
     );
 }
+
+#[test]
+fn the_builtin_explain_team_reads_the_learning_profile() {
+    use harness_runtime::profile::Section;
+    let dir = tempfile::tempdir().unwrap();
+    let explain = teams::find("explain", dir.path(), None).unwrap();
+    assert_eq!(explain.profile, [Section::About, Section::Learning]);
+    assert_eq!(explain.checker, Checker::Citations);
+    assert_eq!(explain.roles[0].name, "searcher");
+    assert!(explain.prompt.contains("check questions"));
+    let (all, _) = teams::load(dir.path(), None);
+    assert_eq!(
+        route(
+            "Can you explain how does TLS work, in simple terms?",
+            &all,
+            true
+        )
+        .team,
+        "explain"
+    );
+    assert_eq!(
+        route("hi", &all, false).team,
+        "explain",
+        "default outside a repository"
+    );
+}

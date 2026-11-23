@@ -1483,3 +1483,37 @@ async fn research_answers_must_quote_fetched_pages() {
     );
     assert!(system_of(&seen[0]).contains("# Team: research"));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_explain_team_sees_what_the_user_knows_and_records_progress() {
+    let update = call(
+        "ProfileUpdate",
+        json!({"section":"learning","content":"- TCP: knows the handshake (2026-11-23)\n"}),
+    );
+    let (port, seen) = fake(vec![(update, 0), (say("Noted what you know."), 0)]).await;
+    let f = fixture(port, "NOVA_CHAT_KEY_EXPLAIN").await;
+    harness_runtime::profile::write(
+        &f.data,
+        harness_runtime::profile::Section::Learning,
+        "- Networking: beginner\n",
+    )
+    .unwrap();
+    let mut opts = options(&f, true, None);
+    opts.team = Some("explain".into());
+    let mut session = ChatSession::open(opts, None).unwrap();
+    let mut ui = Ui {
+        answers: vec![Approval::Yes],
+        ..Ui::default()
+    };
+    let reply = session
+        .send("I get the TCP handshake now", &mut ui, idle())
+        .await
+        .unwrap();
+    assert_eq!(reply.text, "Noted what you know.");
+    let system = system_of(&seen.lock().unwrap()[0]);
+    assert!(system.contains("# Team: explain") && system.contains("Networking: beginner"));
+    assert!(
+        harness_runtime::profile::read(&f.data, harness_runtime::profile::Section::Learning)
+            .contains("TCP: knows the handshake")
+    );
+}

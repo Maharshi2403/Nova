@@ -355,6 +355,9 @@ checker when it uses the web.
 - Checker: `citations` when sources were used, otherwise `none`.
 - Evals: explanations of the same topic at three levels; rubric scores accuracy,
   level fit and structure.
+- **Done** (see PROGRESS.md): built-in `explain` team with its own `searcher` role (the
+  same brief as research's, scoped to fact-checking). Mermaid on `/export` is left to
+  the model, which writes Mermaid when asked; there is no special renderer.
 
 **J-01 Resume parser.** Depends F-05, F-06.
 - `schemas/resume.schema.json`: contact (private), summary, roles

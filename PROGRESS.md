@@ -2086,3 +2086,16 @@ runs a check passes; exhausted rounds mark the answer unverified).
 Tests: 3 checker tests (exact quotes pass; every problem named; web use without
 sources), the built-in research team and its routing, a chat test where a wrong quote
 is sent back and the corrected answer passes, and a CLI test for `/export`.
+
+## E-01: Explain team
+
+- Built-in team `explain` (`crates/harness-runtime/teams/explain/`): profile `about` and
+  `learning`, checker `citations` (only bites when the web was used), $0.30 per message,
+  router keywords such as explain, what is, how does, teach me, in simple terms. The lead
+  calibrates from the learning profile (one question when the level is unknown),
+  explains in layers (answer, intuition with an analogy and where it breaks, mechanism,
+  formal detail only when wanted), uses ASCII diagrams, ends with check questions and
+  "Go deeper" directions, grades answers, and proposes dated ProfileUpdate lines for
+  the learning section. Its `searcher` role checks facts that may have changed.
+Tests: the built-in team, its routing and the outside-a-repository default; a chat test
+where the learning profile reaches the model and an approved update is saved.

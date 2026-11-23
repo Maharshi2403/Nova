@@ -58,7 +58,12 @@ tool call is printed as it runs with its result below it.
 `research` (answers from several web sources; it starts parallel searcher subagents for
 bigger questions and a critic for contested ones, and every citation must quote a page
 it fetched: Nova checks each quote against the page and sends the answer back when one
-does not match). Research needs WebFetch approvals and, for searching, `nova search set
+does not match). Also built in: `explain` (teaching at your level: it checks your profile's learning
+section, asks one calibration question when needed, explains in layers from intuition to
+detail, ends with check questions and "go deeper" directions, and proposes updates to
+what you know, which you approve; facts it looks up on the web are cited and checked
+like research). Outside a repository, new sessions default to `explain`.
+Research needs WebFetch approvals and, for searching, `nova search set
 brave`. `/export` saves the last answer as Markdown. The first message of a new interactive session picks
 the team by keyword and says which it chose; `--team NAME` or `/team NAME` choose
 directly, and `/team` lists them. Headless runs use `--team` or `dev`. A team is a

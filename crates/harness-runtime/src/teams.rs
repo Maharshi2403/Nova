@@ -75,6 +75,14 @@ const BUILTIN: &[Builtin] = &[
             ),
         ],
     ),
+    (
+        "explain",
+        include_str!("../teams/explain/team.md"),
+        &[(
+            "searcher.md",
+            include_str!("../teams/explain/agents/searcher.md"),
+        )],
+    ),
 ];
 
 /// Model-facing tools a team may grant its lead.
