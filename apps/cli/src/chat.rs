@@ -388,6 +388,13 @@ impl ChatUi for TerminalUi {
         let fallback = format!("{verb} {short}").trim_end().to_owned() + &more;
         screen.label = screen.task_label(&fallback);
     }
+    fn subagent(&mut self, agent: &str, event: &str) {
+        let short: String = event.chars().take(100).collect();
+        let line = self.style.paint("2", &format!("    ↳ {agent} · {short}"));
+        let mut screen = self.screen();
+        screen.line(&line);
+        screen.label = screen.task_label(&format!("{agent}: {short}"));
+    }
     fn tool_result(&mut self, ok: bool, summary: &str) {
         let line = self
             .style
@@ -959,6 +966,9 @@ impl ChatUi for HeadlessUi {
     }
     fn todos(&mut self, todos: &Value) {
         self.emit(json!({"type":"todos","todos":todos["todos"]}));
+    }
+    fn subagent(&mut self, agent: &str, event: &str) {
+        self.emit(json!({"type":"system","subtype":"subagent","agent":agent,"event":event}));
     }
     fn ask(&mut self, _question: &str) -> Approval {
         Approval::No

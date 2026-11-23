@@ -54,6 +54,15 @@ works, a status line shows what it is doing: the in-progress todo (with `2/5 tas
 or the running tool, plus elapsed time. Todo lists render as a ☐/◼/☒ checklist, and each
 tool call is printed as it runs with its result below it.
 
+**Subagents.** The agent can hand self-contained work to subagents with the Task tool:
+`explore` (fast, read-only search), `reviewer`, `debugger`, `general`, or a type from
+`.nova/agents` / `.claude/agents`. Each starts with a fresh context, runs at its type's
+model tier, and spends from a share of the session's budget; only its final report
+returns. Several run in parallel, and parallel ones are read-only. A subagent's
+approvals are asked in your terminal, prefixed with its name (`[general#1] Run ...?`),
+and "always" answers apply to the whole session. Subagents in chat cannot start their
+own subagents.
+
 **Browser.** If [Ego Lite](https://github.com/citrolabs/ego-lite) is installed (its
 `ego-browser` command on `PATH`, or `NOVA_EGO_BROWSER=/path/to/ego-browser`), chat
 gets a Browser tool. The agent can open pages, read them as text snapshots, click,

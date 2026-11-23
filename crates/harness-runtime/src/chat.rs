@@ -34,6 +34,9 @@ use std::{
 };
 use tokio::sync::watch;
 
+#[path = "chat_task.rs"]
+mod task;
+
 /// Model turns per user message unless `--max-turns` says otherwise.
 pub const DEFAULT_MAX_TURNS: u32 = 200;
 const SESSION_TIMEOUT_SECONDS: u32 = 6 * 3600;
@@ -63,6 +66,8 @@ pub trait ChatUi {
     fn model_turn(&mut self) {}
     /// A tool call is about to run.
     fn tool_started(&mut self, _name: &str, _summary: &str) {}
+    /// Progress inside a running subagent (`agent` is its label, such as `explore#1`).
+    fn subagent(&mut self, _agent: &str, _event: &str) {}
 }
 
 pub struct ChatOptions {
@@ -124,6 +129,11 @@ pub struct ChatSession {
     resumed: bool,
     session_started: bool,
     stop_rounds: u32,
+    /// Custom subagent types from `.nova/agents` and `.claude/agents`.
+    agents: Vec<crate::subagents::AgentDefinition>,
+    /// Provider settings, and connections read so far (each read can prompt the vault).
+    live_config: crate::live::LiveConfig,
+    connections: std::collections::BTreeMap<String, crate::provider_config::Connection>,
 }
 
 /// Times a Stop hook may send the agent back to work for one user message.
@@ -142,6 +152,7 @@ fn chat_tools() -> Vec<String> {
         "model.turn",
         "model.compact",
         "todo.write",
+        "agent.spawn",
     ]
     .iter()
     .map(|t| (*t).to_owned())
@@ -309,6 +320,7 @@ impl ChatSession {
             },
             score: 0,
         };
+        let model_provider = model.provider.clone();
         let mut live = LiveBroker::new(model, &task, python.clone(), connection.key.clone())
             .with_profile(connection.profile.clone())
             .with_routing(policy, live_config.registry.clone(), &decision);
@@ -351,7 +363,7 @@ impl ChatSession {
         sections.extend(options.append_system);
         sections.retain(|s| !s.trim().is_empty());
         let project_memory = sections.join("\n\n");
-        let (_, agent_errors) = crate::subagents::load_custom(&options.root);
+        let (agents, agent_errors) = crate::subagents::load_custom(&options.root);
         warnings.extend(agent_errors);
         let resumed = saved.is_some();
         let id = saved
@@ -390,7 +402,24 @@ impl ChatSession {
             resumed,
             session_started: false,
             stop_rounds: 0,
+            agents,
+            connections: [(model_provider, connection)].into_iter().collect(),
+            live_config,
         })
+    }
+
+    /// The connection for `provider`, read from the vault once per session.
+    fn connection_for(
+        &mut self,
+        provider: &str,
+    ) -> Result<&crate::provider_config::Connection, String> {
+        if !self.connections.contains_key(provider) {
+            let connection = crate::provider_config::ProviderStore::new(&self.data_dir)
+                .connection(&self.live_config, provider)?
+                .ok_or_else(|| format!("provider {provider} is not connected"))?;
+            self.connections.insert(provider.to_owned(), connection);
+        }
+        Ok(&self.connections[provider])
     }
 
     pub fn model_name(&self) -> &str {
@@ -506,6 +535,7 @@ impl ChatSession {
             message,
             interrupted,
             turns: 0,
+            cancel: cancel.clone(),
         };
         let result = async {
             worker
@@ -745,6 +775,7 @@ struct ChatBroker<'a> {
     message: String,
     interrupted: bool,
     turns: u32,
+    cancel: watch::Receiver<bool>,
 }
 
 fn deny(message: impl Into<String>) -> ToolResponse {
@@ -758,101 +789,117 @@ fn deny(message: impl Into<String>) -> ToolResponse {
 impl ChatBroker<'_> {
     /// Allow, ask the user, or deny one mutation. Returns the error to give the model.
     fn permit(&mut self, tool: &str, input: &Value) -> Result<(), String> {
-        let mut settings = self.session.permissions.clone();
-        settings.mode = Some(self.session.mode);
-        // The user is present and approving, so the project counts as trusted here;
-        // deny rules and plan mode still apply.
-        let engine = PermissionEngine::new(settings, true)?;
-        let argv: Vec<String> = input
-            .get("argv")
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
-            .unwrap_or_default();
-        let decision = engine.decide_with_grant(tool, input, false);
-        let decision = match decision {
-            PermissionDecision::Ask
-                if tool == "Bash" && crate::subagents::is_read_only_command(&argv) =>
-            {
-                PermissionDecision::Allow
+        permit_in(self.session, &mut *self.ui, tool, input, None)
+    }
+}
+
+/// The permission decision for one tool call by the chat agent or, with `child` set to
+/// its label, one of its subagents. Children share the session's "always" answers.
+fn permit_in(
+    session: &mut ChatSession,
+    ui: &mut dyn ChatUi,
+    tool: &str,
+    input: &Value,
+    child: Option<&str>,
+) -> Result<(), String> {
+    let mut settings = session.permissions.clone();
+    settings.mode = Some(session.mode);
+    // The user is present and approving, so the project counts as trusted here;
+    // deny rules and plan mode still apply.
+    let engine = PermissionEngine::new(settings, true)?;
+    let argv: Vec<String> = input
+        .get("argv")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+    let decision = engine.decide_with_grant(tool, input, false);
+    let decision = match decision {
+        PermissionDecision::Ask
+            if tool == "Bash" && crate::subagents::is_read_only_command(&argv) =>
+        {
+            PermissionDecision::Allow
+        }
+        other => other,
+    };
+    match decision {
+        PermissionDecision::Allow => Ok(()),
+        PermissionDecision::Deny { reason } => Err(format!("permission_denied: {reason}")),
+        PermissionDecision::Ask => {
+            let domain = input
+                .get("domain")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            if tool == "Browser" && domain.is_some() && domain == session.browser_page_ok {
+                return Ok(());
             }
-            other => other,
-        };
-        match decision {
-            PermissionDecision::Allow => Ok(()),
-            PermissionDecision::Deny { reason } => Err(format!("permission_denied: {reason}")),
-            PermissionDecision::Ask => {
-                let domain = input
-                    .get("domain")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
-                if tool == "Browser" && domain.is_some() && domain == self.session.browser_page_ok {
-                    return Ok(());
-                }
-                let key = if tool == "Browser" {
-                    format!("Browser({})", domain.clone().unwrap_or_default())
-                } else if tool == "Bash" {
-                    // "always" covers the same program and subcommand, except for shell
-                    // scripts and risky commands, where it covers only this exact command.
-                    let exact = harness_core::permissions::shell_script(&argv).is_some()
-                        || harness_core::approval::classify(&argv).is_some();
-                    let count = if exact { argv.len() } else { 2 };
-                    let words: Vec<&str> = argv.iter().take(count).map(String::as_str).collect();
-                    format!("Bash({})", words.join(" "))
-                } else {
-                    "edits".to_owned()
-                };
-                if self.session.always.contains(&key) {
-                    return Ok(());
-                }
-                if !self.session.interactive {
-                    return Err(format!(
-                        "permission_denied: {tool} needs approval, which a headless run cannot \
-                         ask for; rerun with --permission-mode acceptEdits or add an allow rule"
-                    ));
-                }
-                let question = if tool == "Browser" {
-                    match input.get("url").and_then(Value::as_str) {
-                        Some(url) => format!("Let the browser (Ego Lite) open {url}?"),
-                        None => format!(
-                            "Let the browser {} on {}?",
-                            input.get("action").and_then(Value::as_str).unwrap_or("act"),
-                            domain.as_deref().unwrap_or("the current page")
-                        ),
-                    }
-                } else if tool == "Bash" {
-                    let shown = if argv.len() == 3 && argv[0] == "sh" && argv[1] == "-c" {
-                        argv[2].clone()
-                    } else {
-                        shlex::try_join(argv.iter().map(String::as_str))
-                            .unwrap_or_else(|_| argv.join(" "))
-                    };
-                    format!("Run `{shown}`?")
-                } else {
-                    let path = input
-                        .get("path")
-                        .and_then(Value::as_str)
-                        .unwrap_or("a file");
-                    match edit_preview(input) {
-                        preview if preview.is_empty() => format!("Allow {tool} to {path}?"),
-                        preview => format!("{preview}\nAllow {tool} to {path}?"),
-                    }
-                };
-                match self.ui.ask(&question) {
-                    Approval::Yes => {
-                        if tool == "Browser" {
-                            self.session.browser_page_ok = domain;
-                        }
-                        Ok(())
-                    }
-                    Approval::Always => {
-                        self.session.always.push(key);
-                        Ok(())
-                    }
-                    Approval::No => Err(
-                        "permission_denied: the user declined. Ask what they want instead of \
-                         retrying the same action."
-                            .into(),
+            let key = if tool == "Browser" {
+                format!("Browser({})", domain.clone().unwrap_or_default())
+            } else if tool == "Bash" {
+                // "always" covers the same program and subcommand, except for shell
+                // scripts and risky commands, where it covers only this exact command.
+                let exact = harness_core::permissions::shell_script(&argv).is_some()
+                    || harness_core::approval::classify(&argv).is_some();
+                let count = if exact { argv.len() } else { 2 };
+                let words: Vec<&str> = argv.iter().take(count).map(String::as_str).collect();
+                format!("Bash({})", words.join(" "))
+            } else {
+                "edits".to_owned()
+            };
+            if session.always.contains(&key) {
+                return Ok(());
+            }
+            if !session.interactive {
+                return Err(format!(
+                    "permission_denied: {tool} needs approval, which a headless run cannot \
+                     ask for; rerun with --permission-mode acceptEdits or add an allow rule"
+                ));
+            }
+            let question = if tool == "Browser" {
+                match input.get("url").and_then(Value::as_str) {
+                    Some(url) => format!("Let the browser (Ego Lite) open {url}?"),
+                    None => format!(
+                        "Let the browser {} on {}?",
+                        input.get("action").and_then(Value::as_str).unwrap_or("act"),
+                        domain.as_deref().unwrap_or("the current page")
                     ),
                 }
+            } else if tool == "Bash" {
+                let shown = if argv.len() == 3 && argv[0] == "sh" && argv[1] == "-c" {
+                    argv[2].clone()
+                } else {
+                    shlex::try_join(argv.iter().map(String::as_str))
+                        .unwrap_or_else(|_| argv.join(" "))
+                };
+                format!("Run `{shown}`?")
+            } else {
+                let path = input
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .unwrap_or("a file");
+                match edit_preview(input) {
+                    preview if preview.is_empty() => format!("Allow {tool} to {path}?"),
+                    preview => format!("{preview}\nAllow {tool} to {path}?"),
+                }
+            };
+            let question = match child {
+                Some(label) => format!("[{label}] {question}"),
+                None => question,
+            };
+            match ui.ask(&question) {
+                Approval::Yes => {
+                    if tool == "Browser" {
+                        session.browser_page_ok = domain;
+                    }
+                    Ok(())
+                }
+                Approval::Always => {
+                    session.always.push(key);
+                    Ok(())
+                }
+                Approval::No => Err(
+                    "permission_denied: the user declined. Ask what they want instead of \
+                     retrying the same action."
+                        .into(),
+                ),
             }
         }
     }
@@ -979,6 +1026,15 @@ impl ToolBroker for ChatBroker<'_> {
                 response
             }
             "browser.run" => self.browser(request).await,
+            "agent.spawn" => {
+                task::spawn(
+                    &mut *self.session,
+                    &mut *self.ui,
+                    request,
+                    self.cancel.clone(),
+                )
+                .await
+            }
             "plan.present" => {
                 let plan = request
                     .arguments
@@ -1030,37 +1086,13 @@ impl ToolBroker for ChatBroker<'_> {
                         return response;
                     }
                 };
-                let tool = match normalized.tool.as_str() {
-                    "repo.read" => "Read",
-                    "repo.glob" => "Glob",
-                    "repo.search" => "Grep",
-                    "repo.patch" if normalized.arguments.contains_key("content") => "Write",
-                    "repo.patch" if normalized.arguments.contains_key("edits") => "MultiEdit",
-                    "repo.patch" => "Edit",
-                    "cmd.run" => "Bash",
-                    _ => "BashOutput",
-                };
+                let tool = repo_tool_name(&normalized);
                 let input = Value::Object(normalized.arguments.clone());
                 if let Err(reason) = self.permit(tool, &input) {
                     self.ui.tool_result(false, &first_line(Some(&reason)));
                     return deny(reason);
                 }
-                let shown = match tool {
-                    "Bash" => input
-                        .get("argv")
-                        .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok())
-                        .map(|argv| match argv.as_slice() {
-                            [sh, c, script] if sh == "sh" && c == "-c" => script.clone(),
-                            _ => argv.join(" "),
-                        })
-                        .unwrap_or_default(),
-                    _ => input
-                        .get("path")
-                        .or_else(|| input.get("pattern"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned(),
-                };
+                let shown = shown_input(tool, &input);
                 let root = self.session.root.clone();
                 let hook_input = hook_tool_input(&root, tool, &input, &shown);
                 let pre = self
@@ -1098,40 +1130,77 @@ impl ToolBroker for ChatBroker<'_> {
                 let mut hook_notes = pre.context;
                 hook_notes.extend(post.context);
                 hook_notes.extend(post.blocked.map(|r| format!("PostToolUse hook: {r}")));
-                if !hook_notes.is_empty() {
-                    match (&mut response.result, &mut response.error) {
-                        (Some(Value::Object(result)), _) => {
-                            result.insert("hook_context".into(), hook_notes.into());
-                        }
-                        (_, Some(error)) => error.push_str(&format!("\n{}", hook_notes.join("\n"))),
-                        _ => {}
-                    }
-                }
-                let summary = if !response.ok {
-                    first_line(response.error.as_deref())
-                } else if let Some(code) = response
-                    .result
-                    .as_ref()
-                    .and_then(|r| r.get("exit_code"))
-                    .filter(|c| !c.is_null())
-                {
-                    format!("exit code {code}")
-                } else {
-                    "ok".to_owned()
-                };
-                let failed = !response.ok
-                    || response
-                        .result
-                        .as_ref()
-                        .and_then(|r| r.get("exit_code"))
-                        .and_then(Value::as_i64)
-                        .is_some_and(|c| c != 0);
-                self.ui.tool_result(!failed, &summary);
+                attach_hook_notes(&mut response, hook_notes);
+                let (ok, summary) = response_summary(&response);
+                self.ui.tool_result(ok, &summary);
                 response
             }
             other => deny(format!("tool_not_allowed: {other}")),
         }
     }
+}
+
+/// Model-facing name of a normalized repo or command request.
+fn repo_tool_name(request: &ToolRequest) -> &'static str {
+    match request.tool.as_str() {
+        "repo.read" => "Read",
+        "repo.glob" => "Glob",
+        "repo.search" => "Grep",
+        "repo.patch" if request.arguments.contains_key("content") => "Write",
+        "repo.patch" if request.arguments.contains_key("edits") => "MultiEdit",
+        "repo.patch" => "Edit",
+        "cmd.run" => "Bash",
+        _ => "BashOutput",
+    }
+}
+
+/// What the terminal shows for a tool call: the command, path or pattern.
+fn shown_input(tool: &str, input: &Value) -> String {
+    match tool {
+        "Bash" => input
+            .get("argv")
+            .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok())
+            .map(|argv| match argv.as_slice() {
+                [sh, c, script] if sh == "sh" && c == "-c" => script.clone(),
+                _ => argv.join(" "),
+            })
+            .unwrap_or_default(),
+        _ => input
+            .get("path")
+            .or_else(|| input.get("pattern"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
+    }
+}
+
+/// Give the model what hooks added, on the result or the error.
+fn attach_hook_notes(response: &mut ToolResponse, notes: Vec<String>) {
+    if notes.is_empty() {
+        return;
+    }
+    match (&mut response.result, &mut response.error) {
+        (Some(Value::Object(result)), _) => {
+            result.insert("hook_context".into(), notes.into());
+        }
+        (_, Some(error)) => error.push_str(&format!("\n{}", notes.join("\n"))),
+        _ => {}
+    }
+}
+
+/// Whether a tool call succeeded (a non-zero exit code counts as failure) and its
+/// one-line summary.
+fn response_summary(response: &ToolResponse) -> (bool, String) {
+    let code = response.result.as_ref().and_then(|r| r.get("exit_code"));
+    let summary = if !response.ok {
+        first_line(response.error.as_deref())
+    } else if let Some(code) = code.filter(|c| !c.is_null()) {
+        format!("exit code {code}")
+    } else {
+        "ok".to_owned()
+    };
+    let failed = !response.ok || code.and_then(Value::as_i64).is_some_and(|c| c != 0);
+    (!failed, summary)
 }
 
 fn first_line(text: Option<&str>) -> String {

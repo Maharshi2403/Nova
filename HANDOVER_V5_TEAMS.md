@@ -149,6 +149,13 @@ in CI; leave it unless the user asks.
   elapsed time). The parent sees only each child's final report (≤ `MAX_RESULT_BYTES`).
 - Tests: chat Task with a scripted provider runs 2 explore children in parallel; a child
   can't exceed its carved budget; a child's write needs approval; depth 2 refuses.
+- **Done** (see PROGRESS.md), with these differences: the engine's spawn code was not
+  extracted behind a trait, because the daemon child broker depends on the store,
+  leases and the approval store. Chat has its own child broker (`chat_task.rs`). It shares
+  `permit_in`, the tool helpers and `subagents::join_all`. Chat children get no `Task`
+  (depth 1), so "depth 2 refuses" does not apply. Progress goes through a new
+  `ChatUi::subagent` event; headless emits `{"type":"system","subtype":"subagent"}`.
+  R-01 needs team roles as subagent types: F-07 adds them to `resolve`.
 
 **F-03 WebFetch (brokered by Rust).** Depends T-00. Parallel with F-02.
 - Add an HTTP client to `harness-runtime`: `reqwest` with `rustls-tls` and default

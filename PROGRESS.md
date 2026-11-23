@@ -1913,3 +1913,29 @@ for compatible providers. No live provider call was made for any new preset.
 Tests: 4 new in `crates/harness-runtime/tests/chat.rs`, 3 in
 `intelligence/tests/test_chat_prompt.py`. Gate: fmt, clippy -D warnings, 461 Rust tests,
 228 Python tests, ruff, mypy.
+
+## F-02: Task subagents in chat
+
+- Chat grants `agent.spawn`. `harness_runtime::chat` gains a child broker
+  (`chat_task.rs`) that applies the same rules as the daemon's Task tool: built-in or
+  custom type (`.nova/agents`, `.claude/agents`), the type's tier capped at the parent's,
+  a budget carved from the session's remaining cap (reserved, then settled with actual
+  spend), at most 8 per batch and 4 running at once, and no writes for parallel
+  children or in plan mode. Chat children cannot spawn.
+- Children share the session's permission state and terminal. Approvals are asked
+  with the child's label (`[general#1] ...`), "always" applies session-wide, headless
+  children follow the same rule-only policy, read-only children may run only read-only
+  commands, and project Pre/PostToolUse and SubagentStop hooks run for child tool calls.
+  Children run concurrently on the current task and borrow the shared state only
+  synchronously.
+- Children's models come from the session's routing policy for their tier; a provider's
+  connection is read from the vault once per session and cached.
+- Shared helpers: `permit_in`, `repo_tool_name`, `shown_input`, `attach_hook_notes`,
+  `response_summary`; `subagents::join_all` is now generic and used by the engine too.
+- New `ChatUi::subagent` progress event: the terminal shows `↳ explore#1 · Read src/x.rs`;
+  headless stream-json emits `{"type":"system","subtype":"subagent","agent","event"}`.
+- The dev team prompt says to delegate broad searches to explore.
+Tests: 5 new in `crates/harness-runtime/tests/chat.rs` (explore on the fast tier with
+spend counted, parallel children read-only with both reports returned, a labelled
+approval for a child write, headless child write denied, unknown type lists the
+available ones).

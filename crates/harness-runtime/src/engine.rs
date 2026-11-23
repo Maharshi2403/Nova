@@ -431,30 +431,6 @@ struct ChildReport {
 
 type ChildFuture = std::pin::Pin<Box<dyn std::future::Future<Output = ChildReport> + Send>>;
 
-/// Poll every child future to completion on the current task (no `Send` + `'static`
-/// spawn needed), returning results in input order.
-async fn join_all(mut futures: Vec<ChildFuture>) -> Vec<ChildReport> {
-    let mut done: Vec<Option<ChildReport>> = futures.iter().map(|_| None).collect();
-    std::future::poll_fn(|cx| {
-        let mut pending = false;
-        for (slot, future) in done.iter_mut().zip(futures.iter_mut()) {
-            if slot.is_none() {
-                match future.as_mut().poll(cx) {
-                    std::task::Poll::Ready(report) => *slot = Some(report),
-                    std::task::Poll::Pending => pending = true,
-                }
-            }
-        }
-        if pending {
-            std::task::Poll::Pending
-        } else {
-            std::task::Poll::Ready(())
-        }
-    })
-    .await;
-    done.into_iter().flatten().collect()
-}
-
 /// Run one child agent to completion in its own worker process. Boxed so the
 /// recursion Broker::handle -> child supervise -> Broker::handle has a finite type.
 fn run_child(
@@ -628,7 +604,7 @@ impl Broker {
                 prompt,
             ) {
                 Ok(child) => {
-                    let report = join_all(vec![child]).await.pop();
+                    let report = crate::subagents::join_all(vec![child]).await.pop();
                     let used = report.as_ref().map_or((0.0, 0), |r| r.used);
                     if let Some(live) = self.live.as_mut() {
                         live.settle_children(reserved, used);
@@ -973,7 +949,7 @@ impl Broker {
                 }
             }
         }
-        let reports = join_all(children).await;
+        let reports = crate::subagents::join_all(children).await;
         let used = reports
             .iter()
             .fold((0.0, 0u64), |acc, r| (acc.0 + r.used.0, acc.1 + r.used.1));

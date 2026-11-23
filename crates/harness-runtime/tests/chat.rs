@@ -169,6 +169,9 @@ impl ChatUi for Ui {
     fn tool_result(&mut self, ok: bool, summary: &str) {
         self.lines.push(format!("result:{ok}:{summary}"));
     }
+    fn subagent(&mut self, agent: &str, event: &str) {
+        self.lines.push(format!("sub:{agent}:{event}"));
+    }
     fn ask(&mut self, question: &str) -> Approval {
         self.asked.push(question.to_owned());
         if self.answers.is_empty() {
@@ -698,5 +701,210 @@ async fn chat_works_in_a_directory_that_is_not_a_repository() {
         seen.lock().unwrap()[1]["messages"]
             .to_string()
             .contains("hello")
+    );
+}
+
+fn calls(list: &[(&str, Value)]) -> Value {
+    let tool_calls: Vec<Value> = list
+        .iter()
+        .enumerate()
+        .map(|(i, (name, input))| {
+            json!({"id":format!("m{i}"),"type":"function",
+                "function":{"name":name,"arguments":input.to_string()}})
+        })
+        .collect();
+    json!({"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":null,
+        "tool_calls":tool_calls}}],"usage":{"prompt_tokens":100,"completion_tokens":10}})
+}
+
+fn system_of(request: &Value) -> String {
+    request["messages"][0]["content"].to_string()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn chat_task_runs_an_explore_subagent_on_the_fast_tier() {
+    let (port, seen) = fake(vec![
+        (
+            call(
+                "Task",
+                json!({"description":"find readme","prompt":"Where is the README?",
+                    "subagent_type":"explore"}),
+            ),
+            0,
+        ),
+        (say("README.md:1 says chat fixture"), 0),
+        (say("The README is at the root."), 0),
+    ])
+    .await;
+    let f = fixture(port, "NOVA_CHAT_KEY_TASK_EXPLORE").await;
+    let mut session = ChatSession::open(options(&f, true, None), None).unwrap();
+    let mut ui = Ui::default();
+    let reply = session
+        .send("where is the readme?", &mut ui, idle())
+        .await
+        .unwrap();
+    assert_eq!(reply.text, "The README is at the root.");
+    let seen = seen.lock().unwrap();
+    assert!(tool_names_of(&seen[0]).contains(&"Task".to_owned()));
+    assert!(
+        system_of(&seen[1]).contains("explore subagent"),
+        "{}",
+        system_of(&seen[1])
+    );
+    assert_eq!(seen[1]["model"], "small", "explore runs on the fast tier");
+    let child_tools = tool_names_of(&seen[1]);
+    assert!(!child_tools.contains(&"Edit".to_owned()) && !child_tools.contains(&"Task".to_owned()));
+    assert!(
+        seen[2]["messages"]
+            .to_string()
+            .contains("README.md:1 says chat fixture")
+    );
+    assert!(
+        ui.lines
+            .iter()
+            .any(|l| l.starts_with("result:true:explore finished")),
+        "{:?}",
+        ui.lines
+    );
+    assert!(
+        ui.lines
+            .iter()
+            .any(|l| l.starts_with("sub:explore#1:started: find readme")),
+        "{:?}",
+        ui.lines
+    );
+    let (spent, _) = session.cost();
+    assert!(spent > 0.0, "child spend counts toward the session");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn parallel_chat_subagents_are_read_only_and_both_report() {
+    let task = |d: &str| {
+        (
+            "Task",
+            json!({"description":d,"prompt":format!("Look into {d}"),"subagent_type":"general"}),
+        )
+    };
+    let (port, seen) = fake(vec![
+        (calls(&[task("alpha"), task("beta")]), 0),
+        (say("first report"), 0),
+        (say("second report"), 0),
+        (say("Both done."), 0),
+    ])
+    .await;
+    let f = fixture(port, "NOVA_CHAT_KEY_TASK_PARALLEL").await;
+    let mut session = ChatSession::open(options(&f, true, None), None).unwrap();
+    let reply = session
+        .send("look at two things", &mut Ui::default(), idle())
+        .await
+        .unwrap();
+    assert_eq!(reply.text, "Both done.");
+    let seen = seen.lock().unwrap();
+    for child in &seen[1..3] {
+        let tools = tool_names_of(child);
+        assert!(tools.contains(&"Read".to_owned()), "{tools:?}");
+        assert!(
+            !tools.contains(&"Write".to_owned()) && !tools.contains(&"Edit".to_owned()),
+            "parallel children must not write: {tools:?}"
+        );
+    }
+    let last = seen[3]["messages"].to_string();
+    assert!(
+        last.contains("first report") && last.contains("second report"),
+        "{last}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_writing_subagent_asks_in_the_terminal_with_its_label() {
+    let (port, _) = fake(vec![
+        (
+            call(
+                "Task",
+                json!({"description":"write a note","prompt":"Create NOTE.md saying hi",
+                    "subagent_type":"general"}),
+            ),
+            0,
+        ),
+        (
+            call("Write", json!({"file_path":"NOTE.md","content":"hi\n"})),
+            0,
+        ),
+        (say("Created NOTE.md."), 0),
+        (say("Your note is written."), 0),
+    ])
+    .await;
+    let f = fixture(port, "NOVA_CHAT_KEY_TASK_WRITE").await;
+    let mut session = ChatSession::open(options(&f, true, None), None).unwrap();
+    let mut ui = Ui {
+        answers: vec![Approval::Yes],
+        ..Ui::default()
+    };
+    let reply = session.send("make a note", &mut ui, idle()).await.unwrap();
+    assert_eq!(reply.text, "Your note is written.");
+    assert_eq!(ui.asked.len(), 1, "{:?}", ui.asked);
+    assert!(ui.asked[0].starts_with("[general#1] "), "{}", ui.asked[0]);
+    assert_eq!(
+        std::fs::read_to_string(f.repo.join("NOTE.md")).unwrap(),
+        "hi\n"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn headless_subagent_writes_are_denied_without_a_rule() {
+    let (port, seen) = fake(vec![
+        (
+            call(
+                "Task",
+                json!({"description":"write","prompt":"Create NOTE.md","subagent_type":"general"}),
+            ),
+            0,
+        ),
+        (
+            call("Write", json!({"file_path":"NOTE.md","content":"hi\n"})),
+            0,
+        ),
+        (say("I could not write it."), 0),
+        (say("The subagent was not allowed to write."), 0),
+    ])
+    .await;
+    let f = fixture(port, "NOVA_CHAT_KEY_TASK_HEADLESS").await;
+    let mut session = ChatSession::open(options(&f, false, None), None).unwrap();
+    let reply = session
+        .send("make a note", &mut Ui::default(), idle())
+        .await
+        .unwrap();
+    assert_eq!(reply.text, "The subagent was not allowed to write.");
+    assert!(!f.repo.join("NOTE.md").exists());
+    assert!(
+        seen.lock().unwrap()[2]["messages"]
+            .to_string()
+            .contains("headless")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unknown_subagent_type_lists_the_available_ones() {
+    let (port, seen) = fake(vec![
+        (
+            call(
+                "Task",
+                json!({"description":"x","prompt":"y","subagent_type":"wizard"}),
+            ),
+            0,
+        ),
+        (say("ok"), 0),
+    ])
+    .await;
+    let f = fixture(port, "NOVA_CHAT_KEY_TASK_UNKNOWN").await;
+    let mut session = ChatSession::open(options(&f, true, None), None).unwrap();
+    session
+        .send("go", &mut Ui::default(), idle())
+        .await
+        .unwrap();
+    let result = seen.lock().unwrap()[1]["messages"].to_string();
+    assert!(
+        result.contains("unknown subagent_type") && result.contains("explore"),
+        "{result}"
     );
 }

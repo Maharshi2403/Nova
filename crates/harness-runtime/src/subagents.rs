@@ -257,6 +257,30 @@ fn load_dir(dir: &Path, claude: bool, defs: &mut Vec<AgentDefinition>, errors: &
     }
 }
 
+/// Poll every future to completion on the current task (no `Send` + `'static` spawn
+/// needed), returning results in input order.
+pub async fn join_all<F: std::future::Future + Unpin>(mut futures: Vec<F>) -> Vec<F::Output> {
+    let mut done: Vec<Option<F::Output>> = futures.iter().map(|_| None).collect();
+    std::future::poll_fn(|cx| {
+        let mut pending = false;
+        for (slot, future) in done.iter_mut().zip(futures.iter_mut()) {
+            if slot.is_none() {
+                match std::pin::Pin::new(future).poll(cx) {
+                    std::task::Poll::Ready(output) => *slot = Some(output),
+                    std::task::Poll::Pending => pending = true,
+                }
+            }
+        }
+        if pending {
+            std::task::Poll::Pending
+        } else {
+            std::task::Poll::Ready(())
+        }
+    })
+    .await;
+    done.into_iter().flatten().collect()
+}
+
 /// Resolve a subagent type: built-ins first, then custom definitions.
 pub fn resolve(name: &str, custom: &[AgentDefinition]) -> Option<AgentDefinition> {
     builtin(name).or_else(|| custom.iter().find(|d| d.name == name).cloned())
