@@ -1,0 +1,654 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nova Harness Architecture</title>
+<style>
+:root {
+  --bg: #f7f6f2; --surface: #ffffff; --surface-2: #f0eee8; --text: #1d1c1a; --muted: #6a675f;
+  --line: #d9d5cb; --accent: #b4532a; --accent-soft: #f6e4da;
+  --rust: #b4532a; --rust-soft: #f8e6dc; --py: #2f6f9f; --py-soft: #e0edf6;
+  --ext: #5c6b2f; --ext-soft: #ebefdc; --user: #6b4a9b; --user-soft: #ece4f6;
+  --code-bg: #efece5;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #161514; --surface: #1f1e1c; --surface-2: #282724; --text: #ebe8e1; --muted: #a29e94;
+    --line: #3a3834; --accent: #e08a5f; --accent-soft: #3a2a21;
+    --rust: #e08a5f; --rust-soft: #36261d; --py: #73a9d4; --py-soft: #1d2c38;
+    --ext: #a9bb6c; --ext-soft: #282e1b; --user: #b495e0; --user-soft: #2c2338;
+    --code-bg: #2a2926;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #161514; --surface: #1f1e1c; --surface-2: #282724; --text: #ebe8e1; --muted: #a29e94;
+  --line: #3a3834; --accent: #e08a5f; --accent-soft: #3a2a21;
+  --rust: #e08a5f; --rust-soft: #36261d; --py: #73a9d4; --py-soft: #1d2c38;
+  --ext: #a9bb6c; --ext-soft: #282e1b; --user: #b495e0; --user-soft: #2c2338;
+  --code-bg: #2a2926;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0; background: var(--bg); color: var(--text);
+  font: 16px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, system-ui, sans-serif;
+}
+.wrap { max-width: 1040px; margin: 0 auto; padding: 40px 16px 80px; }
+header h1 { font-size: 2.1rem; margin: 0 0 6px; letter-spacing: -0.02em; }
+header p { color: var(--muted); margin: 0; max-width: 720px; }
+nav { display: flex; flex-wrap: wrap; gap: 8px; margin: 24px 0 8px; }
+nav a {
+  font-size: 0.85rem; color: var(--text); text-decoration: none; padding: 5px 12px;
+  border: 1px solid var(--line); border-radius: 999px; background: var(--surface);
+}
+nav a:hover { border-color: var(--accent); color: var(--accent); }
+section { margin-top: 56px; }
+h2 { font-size: 1.45rem; margin: 0 0 6px; letter-spacing: -0.01em; }
+h2 .num { color: var(--accent); font-variant-numeric: tabular-nums; margin-right: 8px; }
+.lede { color: var(--muted); margin: 0 0 20px; max-width: 760px; }
+code, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.86em; }
+code { background: var(--code-bg); padding: 1px 5px; border-radius: 4px; }
+.card { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 20px; }
+.split { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+@media (max-width: 720px) { .split { grid-template-columns: 1fr; } }
+.half h3 { margin: 0 0 8px; font-size: 1.05rem; display: flex; align-items: center; gap: 8px; }
+.half ul { margin: 0; padding-left: 18px; }
+.half li { margin: 4px 0; }
+.dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
+.half.rust { border-top: 4px solid var(--rust); }
+.half.py { border-top: 4px solid var(--py); }
+.callout {
+  margin-top: 16px; padding: 14px 18px; border-left: 4px solid var(--accent);
+  background: var(--accent-soft); border-radius: 0 10px 10px 0;
+}
+.figure { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 16px; overflow-x: auto; }
+.figure svg { display: block; width: 100%; min-width: 700px; height: auto; }
+.caption { color: var(--muted); font-size: 0.88rem; margin-top: 10px; }
+.legend { display: flex; flex-wrap: wrap; gap: 14px; font-size: 0.85rem; color: var(--muted); margin-bottom: 10px; }
+.legend span { display: inline-flex; align-items: center; gap: 6px; }
+
+/* SVG theming */
+svg text { fill: var(--text); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif; }
+svg .muted { fill: var(--muted); }
+svg .small { font-size: 12px; }
+svg .label { font-size: 13px; }
+svg .title { font-size: 14px; font-weight: 600; }
+svg .mono { font-family: ui-monospace, Menlo, monospace; font-size: 12px; }
+svg .box-rust { fill: var(--rust-soft); stroke: var(--rust); stroke-width: 1.5; }
+svg .box-py { fill: var(--py-soft); stroke: var(--py); stroke-width: 1.5; }
+svg .box-ext { fill: var(--ext-soft); stroke: var(--ext); stroke-width: 1.5; }
+svg .box-user { fill: var(--user-soft); stroke: var(--user); stroke-width: 1.5; }
+svg .box-plain { fill: var(--surface-2); stroke: var(--line); stroke-width: 1.2; }
+svg .lifeline { stroke: var(--line); stroke-width: 1.5; stroke-dasharray: 4 5; }
+svg .arrow { stroke: var(--text); stroke-width: 1.4; fill: none; }
+svg .arrow-rust { stroke: var(--rust); stroke-width: 1.6; fill: none; }
+svg .arrow-py { stroke: var(--py); stroke-width: 1.6; fill: none; }
+svg .arrow-ext { stroke: var(--ext); stroke-width: 1.6; fill: none; }
+svg .arrow-user { stroke: var(--user); stroke-width: 1.6; fill: none; }
+svg .loop { fill: none; stroke: var(--muted); stroke-width: 1.2; stroke-dasharray: 6 4; }
+svg .head-text { fill: var(--text); }
+svg .m-rust { fill: var(--rust); } svg .m-py { fill: var(--py); } svg .m-ext { fill: var(--ext); }
+svg .m-user { fill: var(--user); } svg .m-text { fill: var(--text); }
+
+/* pipeline */
+.pipeline { display: flex; flex-wrap: wrap; gap: 10px; align-items: stretch; }
+.step {
+  flex: 1 1 170px; background: var(--surface); border: 1px solid var(--line); border-radius: 10px;
+  padding: 12px 14px; position: relative;
+}
+.step .n { font-size: 0.75rem; font-weight: 700; color: var(--accent); letter-spacing: 0.04em; }
+.step h4 { margin: 2px 0 4px; font-size: 0.98rem; }
+.step p { margin: 0; font-size: 0.86rem; color: var(--muted); }
+.step.human { border-color: var(--user); background: var(--user-soft); }
+.step.loop { border-style: dashed; border-color: var(--rust); }
+
+/* tables & details */
+details { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; margin-bottom: 10px; }
+summary {
+  cursor: pointer; padding: 14px 18px; font-weight: 600; list-style: none;
+  display: flex; justify-content: space-between; align-items: center; gap: 12px;
+}
+summary::-webkit-details-marker { display: none; }
+summary::after { content: "+"; color: var(--muted); font-size: 1.2rem; font-weight: 400; }
+details[open] summary::after { content: "–"; }
+summary .tag { font-weight: 400; font-size: 0.82rem; color: var(--muted); margin-left: auto; margin-right: 6px; }
+.tbl-wrap { overflow-x: auto; padding: 0 18px 14px; }
+table { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
+th, td { text-align: left; padding: 8px 10px; border-top: 1px solid var(--line); vertical-align: top; }
+th { color: var(--muted); font-weight: 600; font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.04em; border-top: none; }
+td:first-child { white-space: nowrap; }
+.folders { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 12px; }
+.folder { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; }
+.folder .path { font-family: ui-monospace, Menlo, monospace; font-size: 0.88rem; font-weight: 600; }
+.folder p { margin: 6px 0 0; font-size: 0.88rem; color: var(--muted); }
+.folder.rust { border-left: 4px solid var(--rust); }
+.folder.py { border-left: 4px solid var(--py); }
+.folder.misc { border-left: 4px solid var(--line); }
+
+.limits { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 12px; }
+.limit { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; }
+.limit .v { font-size: 1.6rem; font-weight: 700; color: var(--accent); font-variant-numeric: tabular-nums; }
+.limit .k { font-size: 0.85rem; color: var(--muted); }
+.note-warn { margin-top: 14px; padding: 12px 16px; border-radius: 10px; border: 1px solid var(--line); background: var(--surface-2); font-size: 0.92rem; }
+footer { margin-top: 64px; color: var(--muted); font-size: 0.85rem; border-top: 1px solid var(--line); padding-top: 16px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header>
+  <h1>How Nova works</h1>
+  <p>Nova is a local coding-agent harness. The model reads, edits and runs commands in your repository, and a Rust core checks each of those steps before it happens. This page covers the code layout, how your prompt reaches the agent, how background goals run, and how subagents are created.</p>
+  <nav>
+    <a href="#big-idea">The big idea</a>
+    <a href="#layers">System map</a>
+    <a href="#folders">Folders</a>
+    <a href="#prompt">Prompt → agent</a>
+    <a href="#goal">Goal pipeline</a>
+    <a href="#subagents">Subagents</a>
+    <a href="#files">File reference</a>
+  </nav>
+</header>
+
+<section id="big-idea">
+  <h2><span class="num">01</span>The big idea: Rust decides, Python acts on its behalf</h2>
+  <p class="lede">The harness has two halves that talk only through newline-delimited JSON (JSONL) over stdin/stdout.</p>
+  <div class="split">
+    <div class="card half rust">
+      <h3><span class="dot" style="background:var(--rust)"></span>Rust: the authority</h3>
+      <ul>
+        <li>Owns the conversation transcript and session state</li>
+        <li>Holds API keys (vault) and makes every model call</li>
+        <li>Enforces permissions, approvals, budgets, timeouts</li>
+        <li>Executes every file read/write and command through <em>brokers</em></li>
+        <li>Runs tests itself, commits, merges, writes SQLite</li>
+      </ul>
+    </div>
+    <div class="card half py">
+      <h3><span class="dot" style="background:var(--py)"></span>Python: the agent loop</h3>
+      <ul>
+        <li>Runs the loop: ask the model → execute tool calls → repeat</li>
+        <li>Presents Claude Code-style tools (Read, Edit, Bash, Task…)</li>
+        <li>Turns each tool call into a <em>request</em> to Rust (<code>repo.read</code>, <code>cmd.run</code>…)</li>
+        <li>Never sees API keys, never touches files or the network directly</li>
+      </ul>
+    </div>
+  </div>
+  <div class="callout">The model only <strong>proposes</strong>. Before anything happens, Rust checks scope, rules, budget and user approval. If Rust refuses, the model gets a refusal message as the tool result.</div>
+</section>
+
+<section id="layers">
+  <h2><span class="num">02</span>System map</h2>
+  <p class="lede">The parts of the system and how they connect. Chat runs the runtime in-process; background goals go through the daemon.</p>
+  <div class="legend">
+    <span><span class="dot" style="background:var(--user)"></span>User-facing</span>
+    <span><span class="dot" style="background:var(--rust)"></span>Rust</span>
+    <span><span class="dot" style="background:var(--py)"></span>Python</span>
+    <span><span class="dot" style="background:var(--ext)"></span>External</span>
+  </div>
+  <div class="figure">
+  <svg viewBox="0 0 960 560" role="img" aria-label="System map of Nova components">
+    <defs>
+      <marker id="a1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="m-text"/></marker>
+      <marker id="a1p" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="m-py"/></marker>
+      <marker id="a1e" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="m-ext"/></marker>
+    </defs>
+
+    <!-- user layer -->
+    <rect x="30" y="20" width="250" height="70" rx="10" class="box-user"/>
+    <text x="155" y="50" text-anchor="middle" class="title">nova CLI</text>
+    <text x="155" y="70" text-anchor="middle" class="small muted">apps/cli · chat, -p, goal, approve…</text>
+
+    <rect x="320" y="20" width="250" height="70" rx="10" class="box-user"/>
+    <text x="445" y="50" text-anchor="middle" class="title">macOS dashboard</text>
+    <text x="445" y="70" text-anchor="middle" class="small muted">apps/desktop · Swift</text>
+
+    <!-- daemon -->
+    <rect x="320" y="130" width="250" height="62" rx="10" class="box-rust"/>
+    <text x="445" y="157" text-anchor="middle" class="title">harness-daemon</text>
+    <text x="445" y="176" text-anchor="middle" class="small muted">loopback HTTP /v1 + bearer token</text>
+
+    <line x1="445" y1="90" x2="445" y2="128" class="arrow" marker-end="url(#a1)"/>
+    <path d="M230,90 L230,110 L400,110 L400,128" class="arrow" marker-end="url(#a1)"/>
+    <text x="300" y="104" class="small muted">goal / plan / run</text>
+
+    <!-- runtime -->
+    <rect x="30" y="230" width="610" height="190" rx="12" class="box-rust"/>
+    <text x="50" y="256" class="title">harness-runtime</text>
+    <text x="190" y="256" class="small muted">the engine</text>
+
+    <g class="small">
+      <rect x="50" y="272" width="135" height="34" rx="6" class="box-plain"/><text x="117" y="294" text-anchor="middle" class="label">chat.rs session</text>
+      <rect x="195" y="272" width="135" height="34" rx="6" class="box-plain"/><text x="262" y="294" text-anchor="middle" class="label">planner.rs</text>
+      <rect x="340" y="272" width="135" height="34" rx="6" class="box-plain"/><text x="407" y="294" text-anchor="middle" class="label">engine.rs</text>
+      <rect x="485" y="272" width="135" height="34" rx="6" class="box-plain"/><text x="552" y="294" text-anchor="middle" class="label">subagents.rs</text>
+
+      <rect x="50" y="316" width="135" height="34" rx="6" class="box-plain"/><text x="117" y="338" text-anchor="middle" class="label">live.rs (model)</text>
+      <rect x="195" y="316" width="135" height="34" rx="6" class="box-plain"/><text x="262" y="338" text-anchor="middle" class="label">broker/ (tools)</text>
+      <rect x="340" y="316" width="135" height="34" rx="6" class="box-plain"/><text x="407" y="338" text-anchor="middle" class="label">supervisor.rs</text>
+      <rect x="485" y="316" width="135" height="34" rx="6" class="box-plain"/><text x="552" y="338" text-anchor="middle" class="label">hooks / perms</text>
+
+      <rect x="50" y="360" width="135" height="34" rx="6" class="box-plain"/><text x="117" y="382" text-anchor="middle" class="label">verifier/feedback</text>
+      <rect x="195" y="360" width="135" height="34" rx="6" class="box-plain"/><text x="262" y="382" text-anchor="middle" class="label">review.rs</text>
+      <rect x="340" y="360" width="135" height="34" rx="6" class="box-plain"/><text x="407" y="382" text-anchor="middle" class="label">worktree / git</text>
+      <rect x="485" y="360" width="135" height="34" rx="6" class="box-plain"/><text x="552" y="382" text-anchor="middle" class="label">scheduler / pool</text>
+    </g>
+
+    <line x1="445" y1="192" x2="445" y2="228" class="arrow" marker-end="url(#a1)"/>
+    <path d="M100,90 L100,228" class="arrow" marker-end="url(#a1)"/>
+    <text x="108" y="170" class="small muted">chat (in-process)</text>
+
+    <!-- core + store -->
+    <rect x="30" y="460" width="295" height="70" rx="10" class="box-rust"/>
+    <text x="177" y="489" text-anchor="middle" class="title">harness-core</text>
+    <text x="177" y="509" text-anchor="middle" class="small muted">pure types, rules, contracts (no I/O)</text>
+
+    <rect x="345" y="460" width="295" height="70" rx="10" class="box-rust"/>
+    <text x="492" y="489" text-anchor="middle" class="title">harness-store</text>
+    <text x="492" y="509" text-anchor="middle" class="small muted">SQLite (WAL) · all SQL lives here</text>
+
+    <line x1="177" y1="420" x2="177" y2="458" class="arrow" marker-end="url(#a1)"/>
+    <line x1="492" y1="420" x2="492" y2="458" class="arrow" marker-end="url(#a1)"/>
+
+    <!-- python worker -->
+    <rect x="700" y="230" width="230" height="110" rx="12" class="box-py"/>
+    <text x="815" y="258" text-anchor="middle" class="title">Python worker</text>
+    <text x="815" y="280" text-anchor="middle" class="small muted">harness_ai.agent_loop</text>
+    <text x="815" y="300" text-anchor="middle" class="small muted">agent_tools · prompts/*.md</text>
+    <text x="815" y="320" text-anchor="middle" class="small muted">no keys, no file access</text>
+
+    <line x1="642" y1="290" x2="698" y2="290" class="arrow-py" marker-start="url(#a1p)" marker-end="url(#a1p)"/>
+    <text x="670" y="280" text-anchor="middle" class="small muted">JSONL</text>
+
+    <!-- provider -->
+    <rect x="700" y="380" width="230" height="62" rx="10" class="box-py"/>
+    <text x="815" y="407" text-anchor="middle" class="title">provider_stdio.py</text>
+    <text x="815" y="427" text-anchor="middle" class="small muted">one process per model call</text>
+
+    <path d="M642,410 L698,410" class="arrow-py" marker-end="url(#a1p)"/>
+    <text x="670" y="400" text-anchor="middle" class="small muted">key via stdin</text>
+
+    <rect x="700" y="475" width="230" height="55" rx="10" class="box-ext"/>
+    <text x="815" y="500" text-anchor="middle" class="title">LLM API</text>
+    <text x="815" y="518" text-anchor="middle" class="small muted">Anthropic · OpenAI · compatible</text>
+    <line x1="815" y1="442" x2="815" y2="473" class="arrow-ext" marker-end="url(#a1e)"/>
+    <text x="823" y="462" class="small muted">HTTPS / SSE</text>
+  </svg>
+  </div>
+  <p class="caption"><code>live.rs</code> starts <code>provider_stdio.py</code> for each model call, so the agent-loop worker never holds a key.</p>
+</section>
+
+<section id="folders">
+  <h2><span class="num">03</span>Folders</h2>
+  <p class="lede">Top-level layout of the repository.</p>
+  <div class="folders">
+    <div class="folder rust"><div class="path">apps/cli</div><p>The <code>nova</code> command: interactive chat, headless <code>-p</code>, provider setup, goal/plan/approve/run commands.</p></div>
+    <div class="folder rust"><div class="path">apps/daemon</div><p>Background server on localhost (bearer token). Hosts background goal and task runs for the CLI and dashboard.</p></div>
+    <div class="folder misc"><div class="path">apps/desktop</div><p>Native macOS dashboard written in Swift.</p></div>
+    <div class="folder rust"><div class="path">crates/harness-core</div><p>Pure types and rules: message formats, state machine, permission logic, model routing. No I/O.</p></div>
+    <div class="folder rust"><div class="path">crates/harness-runtime</div><p>The engine: sessions, tool brokers, supervisor, subagents, verifier, worktrees, Git integration.</p></div>
+    <div class="folder rust"><div class="path">crates/harness-store</div><p>SQLite store with 14 migrations. The only place SQL exists.</p></div>
+    <div class="folder py"><div class="path">intelligence/</div><p>Python worker: agent loop, tool definitions, provider adapters, system prompts, evals.</p></div>
+    <div class="folder misc"><div class="path">schemas/</div><p>JSON Schemas both languages mirror: agent-turn, plan, task, worker-envelope, permissions.</p></div>
+    <div class="folder misc"><div class="path">tests/fixtures</div><p>Valid and invalid sample messages used by contract tests.</p></div>
+    <div class="folder misc"><div class="path">docs/ · docs/adr</div><p>Operations, API, providers, trust boundary; 8 architecture decision records.</p></div>
+    <div class="folder misc"><div class="path">scripts/</div><p>CI checks, offline demo, desktop build/install, release packaging.</p></div>
+    <div class="folder misc"><div class="path">config/</div><p>Example default and live configuration files.</p></div>
+  </div>
+</section>
+
+<section id="prompt">
+  <h2><span class="num">04</span>How your prompt reaches the agent</h2>
+  <p class="lede">What happens when you type into <code>nova chat</code> (or run <code>nova -p "…"</code>). Read top to bottom; the dashed box repeats until the model replies without calling a tool.</p>
+  <div class="figure">
+  <svg viewBox="0 0 940 860" role="img" aria-label="Sequence diagram of a chat prompt">
+    <defs>
+      <marker id="s-u" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" class="m-user"/></marker>
+      <marker id="s-r" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" class="m-rust"/></marker>
+      <marker id="s-p" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" class="m-py"/></marker>
+      <marker id="s-e" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" class="m-ext"/></marker>
+    </defs>
+
+    <!-- heads -->
+    <rect x="30" y="16" width="170" height="50" rx="8" class="box-user"/>
+    <text x="115" y="38" text-anchor="middle" class="title">You + CLI</text>
+    <text x="115" y="56" text-anchor="middle" class="small muted">apps/cli/chat.rs</text>
+
+    <rect x="260" y="16" width="190" height="50" rx="8" class="box-rust"/>
+    <text x="355" y="38" text-anchor="middle" class="title">ChatSession + Broker</text>
+    <text x="355" y="56" text-anchor="middle" class="small muted">runtime/chat.rs, live.rs</text>
+
+    <rect x="510" y="16" width="170" height="50" rx="8" class="box-py"/>
+    <text x="595" y="38" text-anchor="middle" class="title">Python worker</text>
+    <text x="595" y="56" text-anchor="middle" class="small muted">agent_loop.py</text>
+
+    <rect x="740" y="16" width="170" height="50" rx="8" class="box-ext"/>
+    <text x="825" y="38" text-anchor="middle" class="title">Model provider</text>
+    <text x="825" y="56" text-anchor="middle" class="small muted">via provider_stdio.py</text>
+
+    <!-- lifelines -->
+    <line x1="115" y1="66" x2="115" y2="845" class="lifeline"/>
+    <line x1="355" y1="66" x2="355" y2="845" class="lifeline"/>
+    <line x1="595" y1="66" x2="595" y2="845" class="lifeline"/>
+    <line x1="825" y1="66" x2="825" y2="845" class="lifeline"/>
+
+    <!-- 1 -->
+    <line x1="115" y1="110" x2="350" y2="110" class="arrow-user" marker-end="url(#s-u)"/>
+    <text x="232" y="102" text-anchor="middle" class="label">① send(prompt)</text>
+    <text x="232" y="126" text-anchor="middle" class="small muted">/cmd, !shell, # note handled in CLI</text>
+
+    <!-- 2 self note -->
+    <rect x="370" y="140" width="210" height="52" rx="6" class="box-plain"/>
+    <text x="380" y="160" class="label">② Hooks: SessionStart,</text>
+    <text x="380" y="178" class="label">UserPromptSubmit → reminders</text>
+
+    <!-- 3 -->
+    <line x1="355" y1="222" x2="590" y2="222" class="arrow-rust" marker-end="url(#s-r)"/>
+    <text x="472" y="214" text-anchor="middle" class="label">③ spawn worker · hello</text>
+    <line x1="595" y1="252" x2="360" y2="252" class="arrow-py" marker-end="url(#s-p)"/>
+    <text x="477" y="244" text-anchor="middle" class="label">hello_ack</text>
+
+    <!-- 4 -->
+    <line x1="355" y1="290" x2="590" y2="290" class="arrow-rust" marker-end="url(#s-r)"/>
+    <text x="472" y="282" text-anchor="middle" class="label">④ StartTask</text>
+    <text x="472" y="306" text-anchor="middle" class="small muted">allowed tools · cost cap · turn limit</text>
+
+    <!-- 5 -->
+    <line x1="595" y1="336" x2="360" y2="336" class="arrow-py" marker-end="url(#s-p)"/>
+    <text x="477" y="328" text-anchor="middle" class="label">⑤ task.describe</text>
+    <line x1="355" y1="366" x2="590" y2="366" class="arrow-rust" marker-end="url(#s-r)"/>
+    <text x="472" y="358" text-anchor="middle" class="label">prompt + project memory</text>
+
+    <!-- loop box -->
+    <rect x="20" y="390" width="905" height="345" rx="10" class="loop"/>
+    <rect x="20" y="390" width="210" height="24" rx="6" class="box-plain"/>
+    <text x="30" y="407" class="small">loop until end_turn w/o tools</text>
+
+    <!-- 6 -->
+    <line x1="595" y1="442" x2="360" y2="442" class="arrow-py" marker-end="url(#s-p)"/>
+    <text x="477" y="434" text-anchor="middle" class="label">⑥ model.turn</text>
+
+    <!-- 7 -->
+    <line x1="355" y1="482" x2="820" y2="482" class="arrow-rust" marker-end="url(#s-r)"/>
+    <text x="700" y="474" text-anchor="middle" class="label">⑦ transcript + tools (key on stdin)</text>
+    <text x="700" y="498" text-anchor="middle" class="small muted">budget checked first</text>
+
+    <!-- 8 -->
+    <line x1="825" y1="528" x2="360" y2="528" class="arrow-ext" marker-end="url(#s-e)"/>
+    <text x="700" y="520" text-anchor="middle" class="label">⑧ streamed text + tool_use</text>
+
+    <!-- 9 -->
+    <line x1="355" y1="560" x2="120" y2="560" class="arrow-rust" marker-end="url(#s-r)"/>
+    <text x="232" y="552" text-anchor="middle" class="label">⑨ live text, tool calls</text>
+
+    <line x1="355" y1="592" x2="590" y2="592" class="arrow-rust" marker-end="url(#s-r)"/>
+    <text x="472" y="584" text-anchor="middle" class="label">TurnResult</text>
+
+    <!-- 10 -->
+    <line x1="595" y1="628" x2="360" y2="628" class="arrow-py" marker-end="url(#s-p)"/>
+    <text x="477" y="620" text-anchor="middle" class="label">⑩ repo.patch / cmd.run …</text>
+
+    <!-- 11 approval -->
+    <line x1="355" y1="660" x2="120" y2="660" class="arrow-rust" marker-end="url(#s-r)"/>
+    <text x="232" y="652" text-anchor="middle" class="label">⑪ ask: y / a / n ?</text>
+    <line x1="115" y1="688" x2="350" y2="688" class="arrow-user" marker-end="url(#s-u)"/>
+    <text x="232" y="680" text-anchor="middle" class="label">answer</text>
+
+    <!-- 12 -->
+    <line x1="355" y1="718" x2="590" y2="718" class="arrow-rust" marker-end="url(#s-r)"/>
+    <text x="472" y="710" text-anchor="middle" class="label">⑫ ToolResponse</text>
+
+    <!-- 13 -->
+    <line x1="595" y1="772" x2="360" y2="772" class="arrow-py" marker-end="url(#s-p)"/>
+    <text x="477" y="764" text-anchor="middle" class="label">⑬ Completed</text>
+
+    <!-- 14 -->
+    <line x1="355" y1="812" x2="120" y2="812" class="arrow-rust" marker-end="url(#s-r)"/>
+    <text x="232" y="804" text-anchor="middle" class="label">⑭ final reply</text>
+    <text x="232" y="830" text-anchor="middle" class="small muted">save transcript · Stop hook</text>
+  </svg>
+  </div>
+
+  <div class="split" style="margin-top:16px">
+    <div class="card">
+      <h3 style="margin-top:0;font-size:1.02rem">What Rust checks on a tool call (⑩ → ⑫)</h3>
+      <ol style="margin:0;padding-left:20px;font-size:0.93rem">
+        <li><code>permit()</code>: deny rules always win; plan mode blocks writes; read-only Bash (<code>ls</code>, <code>git status</code>, <code>grep</code>) is allowed without asking</li>
+        <li>Otherwise asks you: <strong>y</strong> once, <strong>a</strong> always this session, <strong>n</strong> refuse (headless runs never ask; they refuse)</li>
+        <li><code>PreToolUse</code> hook may block</li>
+        <li>Broker runs it: path policy (no escaping the repo, no <code>.git</code>, no secret files), argv only, no shell</li>
+        <li><code>PostToolUse</code> hook; output is size-limited and secrets redacted</li>
+      </ol>
+    </div>
+    <div class="card">
+      <h3 style="margin-top:0;font-size:1.02rem">Tool name mapping</h3>
+      <table>
+        <tr><th>Model sees</th><th>Rust broker</th></tr>
+        <tr><td>Read</td><td><code>repo.read</code></td></tr>
+        <tr><td>Glob / Grep</td><td><code>repo.glob</code> / <code>repo.search</code></td></tr>
+        <tr><td>Edit / Write</td><td><code>repo.patch</code></td></tr>
+        <tr><td>Bash / BashOutput / KillShell</td><td><code>cmd.run</code> / <code>cmd.output</code> / <code>cmd.kill</code></td></tr>
+        <tr><td>TodoWrite</td><td><code>todo.write</code></td></tr>
+        <tr><td>PresentPlan</td><td><code>plan.present</code></td></tr>
+        <tr><td>Browser</td><td><code>browser.run</code></td></tr>
+        <tr><td>Task</td><td><code>agent.spawn</code></td></tr>
+      </table>
+    </div>
+  </div>
+</section>
+
+<section id="goal">
+  <h2><span class="num">05</span>Background goals: <code>nova goal</code> → plan → verified commits</h2>
+  <p class="lede">Bigger jobs run through the daemon. A planner agent breaks the goal into subtasks. Each subtask runs in its own git worktree, and Rust has to see the tests pass before it commits.</p>
+  <div class="pipeline">
+    <div class="step human"><div class="n">STEP 1</div><h4>nova goal "…"</h4><p>You state the goal. CLI sends it to the daemon.</p></div>
+    <div class="step"><div class="n">STEP 2</div><h4>Planner agent</h4><p><code>planner.rs</code>: main agent in plan mode, read-only tools, explores the repo.</p></div>
+    <div class="step"><div class="n">STEP 3</div><h4>ExitPlanMode</h4><p>Subtasks with files, test command, complexity, risk, dependencies.</p></div>
+    <div class="step"><div class="n">STEP 4</div><h4>Rust validates</h4><p>DAG checked, plan stored in SQLite as <em>proposed</em>.</p></div>
+    <div class="step human"><div class="n">STEP 5</div><h4>nova approve</h4><p>Nothing runs until you approve the plan.</p></div>
+    <div class="step"><div class="n">STEP 6</div><h4>Schedule</h4><p>Ready tasks leased; budget reserved; path locks; model chosen by tier.</p></div>
+    <div class="step"><div class="n">STEP 7</div><h4>Worktree + agent</h4><p>One git worktree per attempt; agent writes only inside its assigned files.</p></div>
+    <div class="step loop"><div class="n">STEP 8 · LOOP</div><h4>Rust runs tests</h4><p><code>feedback.rs</code>: if tests fail, the agent gets the output back (limited rounds).</p></div>
+    <div class="step loop"><div class="n">STEP 9 · LOOP</div><h4>Reviewer subagent</h4><p><code>review.rs</code>: read-only review; requested changes go back to the coder.</p></div>
+    <div class="step"><div class="n">STEP 10</div><h4>Commit + integrate</h4><p>Diff gate → task commit → merged into the integration branch one task at a time.</p></div>
+  </div>
+  <div class="callout">The model saying "tests pass" counts for nothing. Rust runs the acceptance commands itself and keeps the results as evidence.</div>
+</section>
+
+<section id="subagents">
+  <h2><span class="num">06</span>How subagents are created</h2>
+  <p class="lede">When an agent calls the <strong>Task</strong> tool, Python turns it into an <code>agent.spawn</code> request, and Rust (<code>engine.rs</code> + <code>subagents.rs</code>) decides whether and how each child runs.</p>
+  <div class="figure">
+  <svg viewBox="0 0 940 600" role="img" aria-label="Subagent spawn flow">
+    <defs>
+      <marker id="b-r" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" class="m-rust"/></marker>
+      <marker id="b-p" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" class="m-py"/></marker>
+      <marker id="b-t" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" class="m-text"/></marker>
+    </defs>
+
+    <!-- parent -->
+    <rect x="300" y="16" width="340" height="70" rx="10" class="box-py"/>
+    <text x="470" y="44" text-anchor="middle" class="title">Parent agent (depth 0)</text>
+    <text x="470" y="66" text-anchor="middle" class="mono">Task {tasks:[{description, prompt, subagent_type}]}</text>
+
+    <line x1="470" y1="86" x2="470" y2="122" class="arrow-py" marker-end="url(#b-p)"/>
+    <text x="480" y="110" class="small muted">agent.spawn</text>
+
+    <!-- gate -->
+    <rect x="120" y="124" width="700" height="230" rx="12" class="box-rust"/>
+    <text x="140" y="150" class="title">Rust engine: decides every spawn</text>
+
+    <g class="label">
+      <rect x="140" y="164" width="320" height="40" rx="6" class="box-plain"/>
+      <text x="152" y="189">depth &lt; 2? · batch 1–8 tasks?</text>
+      <rect x="480" y="164" width="320" height="40" rx="6" class="box-plain"/>
+      <text x="492" y="189">resolve type: built-in or .nova/.claude agents</text>
+
+      <rect x="140" y="214" width="320" height="40" rx="6" class="box-plain"/>
+      <text x="152" y="239">budget = share of parent's remaining cap</text>
+      <rect x="480" y="214" width="320" height="40" rx="6" class="box-plain"/>
+      <text x="492" y="239">model tier = child_tier(def, parent)</text>
+
+      <rect x="140" y="264" width="320" height="40" rx="6" class="box-plain"/>
+      <text x="152" y="289">tool grants per type (read-only or write)</text>
+      <rect x="480" y="264" width="320" height="40" rx="6" class="box-plain"/>
+      <text x="492" y="289">fresh LiveBroker + transcript (id d1-type-n)</text>
+    </g>
+    <text x="140" y="336" class="small muted">same worktree · at most 4 subagents at once (shared semaphore) · each gets subagent.md + its own prompt</text>
+
+    <!-- children -->
+    <line x1="230" y1="354" x2="190" y2="402" class="arrow-rust" marker-end="url(#b-r)"/>
+    <line x1="470" y1="354" x2="470" y2="402" class="arrow-rust" marker-end="url(#b-r)"/>
+    <line x1="710" y1="354" x2="750" y2="402" class="arrow-rust" marker-end="url(#b-r)"/>
+
+    <rect x="60" y="404" width="260" height="92" rx="10" class="box-py"/>
+    <text x="190" y="430" text-anchor="middle" class="title">explore</text>
+    <text x="190" y="452" text-anchor="middle" class="small muted">fast tier · read-only</text>
+    <text x="190" y="472" text-anchor="middle" class="small muted">search &amp; report file:line</text>
+
+    <rect x="340" y="404" width="260" height="92" rx="10" class="box-py"/>
+    <text x="470" y="430" text-anchor="middle" class="title">reviewer</text>
+    <text x="470" y="452" text-anchor="middle" class="small muted">main tier · read-only</text>
+    <text x="470" y="472" text-anchor="middle" class="small muted">VERDICT: approve / request_changes</text>
+
+    <rect x="620" y="404" width="260" height="92" rx="10" class="box-py"/>
+    <text x="750" y="430" text-anchor="middle" class="title">debugger / general</text>
+    <text x="750" y="452" text-anchor="middle" class="small muted">main tier · can write</text>
+    <text x="750" y="472" text-anchor="middle" class="small muted">may spawn depth-2 children</text>
+
+    <!-- return -->
+    <path d="M190,496 L190,548 L750,548 L750,496" class="arrow" fill="none"/>
+    <line x1="470" y1="496" x2="470" y2="548" class="arrow"/>
+    <path d="M900,548 L920,548 L920,51 L645,51" class="arrow" marker-end="url(#b-t)"/>
+    <line x1="750" y1="548" x2="900" y2="548" class="arrow"/>
+    <text x="470" y="574" text-anchor="middle" class="label">only each child's final text (≤ 16 KB) goes back as the Task result</text>
+  </svg>
+  </div>
+
+  <div class="limits" style="margin-top:16px">
+    <div class="limit"><div class="v">2</div><div class="k">max nesting depth</div></div>
+    <div class="limit"><div class="v">8</div><div class="k">max subagents per Task call</div></div>
+    <div class="limit"><div class="v">4</div><div class="k">run concurrently</div></div>
+    <div class="limit"><div class="v">25%</div><div class="k">of parent's output tokens, split between children</div></div>
+    <div class="limit"><div class="v">16 KB</div><div class="k">max result returned to parent</div></div>
+    <div class="limit"><div class="v">32</div><div class="k">max custom agent definitions</div></div>
+  </div>
+  <div class="note-warn"><strong>Note:</strong> in the current code, <code>chat_tools()</code> in <code>runtime/chat.rs</code> doesn't grant <code>agent.spawn</code>. So only background task runs (<code>engine.rs</code>) can create subagents; interactive chat can't yet. The reviewer stage starts a reviewer subagent automatically.</div>
+</section>
+
+<section id="files">
+  <h2><span class="num">07</span>File reference</h2>
+  <p class="lede">What each source file does, grouped by package. Click a group to expand.</p>
+
+  <details open>
+    <summary>apps/cli/src <span class="tag">the nova command</span></summary>
+    <div class="tbl-wrap"><table>
+      <tr><th>File</th><th>Purpose</th></tr>
+      <tr><td><code>main.rs</code></td><td>clap command tree (chat, providers, goal, plan, approve, run, status…). Bare <code>nova</code> in a terminal opens chat.</td></tr>
+      <tr><td><code>chat.rs</code></td><td>Terminal UI for <code>nova chat</code> and <code>nova -p</code>: streaming text, status line, todos, approval prompts, JSON output.</td></tr>
+      <tr><td><code>editor.rs</code></td><td>Bordered input box: history, multi-line, paste, <code>/command</code> and <code>@file</code> suggestions, approval menu.</td></tr>
+      <tr><td><code>term.rs</code></td><td>Raw terminal mode (restored on exit), width, stdin reader thread, key decoding.</td></tr>
+      <tr><td><code>providers.rs</code></td><td><code>nova providers add</code>: hidden API-key prompt, model discovery.</td></tr>
+      <tr><td><code>settings.rs</code></td><td>Worker Python interpreter and live spend limits.</td></tr>
+      <tr><td><code>startup.rs</code></td><td>Starts or stops the detached daemon; detects a stale binary.</td></tr>
+      <tr><td><code>desktop.rs</code> · <code>ui.rs</code></td><td>Connection to the native macOS UI; credentials only go over stdin.</td></tr>
+    </table></div>
+  </details>
+
+  <details>
+    <summary>apps/daemon · apps/desktop <span class="tag">server &amp; native UI</span></summary>
+    <div class="tbl-wrap"><table>
+      <tr><th>File</th><th>Purpose</th></tr>
+      <tr><td><code>daemon/src/lib.rs</code></td><td>Localhost HTTP API <code>/v1</code> with bearer token: projects, runs, plans, approvals, budgets, agents.</td></tr>
+      <tr><td><code>daemon/src/main.rs</code></td><td>Daemon entry point.</td></tr>
+      <tr><td><code>desktop/Nova.swift</code> · <code>Panel.swift</code> · <code>Icon.swift</code></td><td>SwiftUI dashboard app, panel views and icon.</td></tr>
+    </table></div>
+  </details>
+
+  <details>
+    <summary>crates/harness-core/src <span class="tag">pure types &amp; rules</span></summary>
+    <div class="tbl-wrap"><table>
+      <tr><th>File</th><th>Purpose</th></tr>
+      <tr><td><code>agent.rs</code></td><td>Agent-turn format: <code>TurnRequest</code>/<code>TurnResult</code>, content blocks, transcript checks.</td></tr>
+      <tr><td><code>protocol.rs</code> · <code>framing.rs</code> · <code>handshake.rs</code></td><td>JSONL envelope v1, 8 MiB line limit, hello/hello_ack version check.</td></tr>
+      <tr><td><code>messages.rs</code></td><td><code>AssignmentSession</code>: checks each worker reply belongs to the right attempt (one outstanding tool request, no duplicate ids).</td></tr>
+      <tr><td><code>permissions.rs</code></td><td>Allow/deny/ask rules, permission modes, settings precedence.</td></tr>
+      <tr><td><code>approval.rs</code></td><td>Typed risky operations that need explicit approval.</td></tr>
+      <tr><td><code>hooks.rs</code></td><td>Hook configuration and event matching.</td></tr>
+      <tr><td><code>redaction.rs</code></td><td>Masks secrets in diagnostics and transcripts.</td></tr>
+      <tr><td><code>domain.rs</code> · <code>plan.rs</code> · <code>dag.rs</code> · <code>state.rs</code></td><td>Projects/runs/tasks, plan checks, dependency order, allowed task state changes.</td></tr>
+      <tr><td><code>registry.rs</code> · <code>routing.rs</code> · <code>routing_tiers.rs</code></td><td>Model catalog and prices; picks fast/main/strong tier from complexity and risk.</td></tr>
+      <tr><td><code>config.rs</code></td><td>Layered config: CLI &gt; env &gt; file &gt; defaults.</td></tr>
+    </table></div>
+  </details>
+
+  <details>
+    <summary>crates/harness-runtime/src <span class="tag">the engine</span></summary>
+    <div class="tbl-wrap"><table>
+      <tr><th>File</th><th>Purpose</th></tr>
+      <tr><td><code>chat.rs</code></td><td>Interactive or headless session; owns the transcript; <code>ChatBroker</code> answers every tool request.</td></tr>
+      <tr><td><code>planner.rs</code></td><td><code>nova goal</code>: main agent in plan mode, ends with ExitPlanMode subtasks.</td></tr>
+      <tr><td><code>orchestrator.rs</code></td><td>Older one-shot goal → plan path.</td></tr>
+      <tr><td><code>engine.rs</code></td><td>Background task execution: worker, subagent spawning, test feedback loop, reviewer, commit, integration.</td></tr>
+      <tr><td><code>live.rs</code></td><td><code>LiveBroker</code>: transcript, routing, budget, credentials, one provider process per model call, streaming.</td></tr>
+      <tr><td><code>subagents.rs</code></td><td>Built-in agent types, custom definitions, depth/budget/tool limits.</td></tr>
+      <tr><td><code>compaction.rs</code></td><td>Summarizes older history to free up context.</td></tr>
+      <tr><td><code>worker.rs</code> · <code>supervisor.rs</code></td><td>Starts Python without a shell; heartbeats, timeouts, cancellation, message/turn limits.</td></tr>
+      <tr><td><code>broker/read.rs</code></td><td>Read, glob, search with size limits.</td></tr>
+      <tr><td><code>broker/write.rs</code></td><td><code>repo.patch</code>: the only way to change files, limited to assigned paths.</td></tr>
+      <tr><td><code>broker/command.rs</code> · <code>shell.rs</code></td><td><code>cmd.run</code> with an allowlist or single approval; Bash parsing; limited output.</td></tr>
+      <tr><td><code>broker/paths.rs</code> · <code>ledger.rs</code></td><td>Blocks escaping the folder, Git internals and secret files; records what was read.</td></tr>
+      <tr><td><code>hooks.rs</code></td><td>Runs lifecycle hooks as argv with a timeout.</td></tr>
+      <tr><td><code>permissions.rs</code> · <code>claude_compat.rs</code></td><td>Loads <code>.nova</code> and <code>.claude</code> settings; folder trust.</td></tr>
+      <tr><td><code>project_memory.rs</code></td><td>Loads NOVA.md / CLAUDE.md / AGENTS.md into the pinned prompt prefix.</td></tr>
+      <tr><td><code>commands.rs</code></td><td>Custom slash commands and skills from <code>.nova</code>/<code>.claude</code>.</td></tr>
+      <tr><td><code>todos.rs</code></td><td>Validates TodoWrite lists.</td></tr>
+      <tr><td><code>browser.rs</code></td><td>Browser tool backed by Ego Lite with fixed, escaped actions.</td></tr>
+      <tr><td><code>verifier.rs</code> · <code>feedback.rs</code></td><td>Rust runs acceptance tests itself; failures go back to the agent.</td></tr>
+      <tr><td><code>review.rs</code></td><td>Reviewer subagent stage after tests pass.</td></tr>
+      <tr><td><code>diff_gate.rs</code></td><td>Checks the diff stays inside the task's declared scope before commit.</td></tr>
+      <tr><td><code>worktree.rs</code> · <code>committer.rs</code> · <code>integration.rs</code> · <code>git.rs</code></td><td>Worktree per attempt, idempotent commits, merging one task at a time, shell-free git.</td></tr>
+      <tr><td><code>pool.rs</code> · <code>scheduler.rs</code> · <code>readiness.rs</code> · <code>priority.rs</code> · <code>locks.rs</code> · <code>budget.rs</code></td><td>Picks ready tasks by priority, path locks, budget reserved before a worker starts.</td></tr>
+      <tr><td><code>catalog.rs</code> · <code>provider_config.rs</code> · <code>vault.rs</code></td><td>Account model discovery, provider settings, key store.</td></tr>
+      <tr><td><code>routing.rs</code> · <code>context.rs</code></td><td>Measures task complexity; fetches limited context with ripgrep.</td></tr>
+      <tr><td><code>recovery.rs</code> · <code>sandbox.rs</code></td><td>Safe restart reconciliation; execution trust boundary.</td></tr>
+    </table></div>
+  </details>
+
+  <details>
+    <summary>crates/harness-store/src <span class="tag">SQLite</span></summary>
+    <div class="tbl-wrap"><table>
+      <tr><th>File</th><th>Purpose</th></tr>
+      <tr><td><code>lib.rs</code></td><td>Connection setup, migrations, failure and audit events.</td></tr>
+      <tr><td><code>repository.rs</code></td><td>Projects, runs, tasks and dependency edges.</td></tr>
+      <tr><td><code>plans.rs</code></td><td>Immutable plan versions with an explicit approval step.</td></tr>
+      <tr><td><code>leases.rs</code></td><td>Exclusive, expiring ownership of a task attempt.</td></tr>
+      <tr><td><code>approvals.rs</code></td><td>Single-use approvals tied to exact argv, cwd and attempt.</td></tr>
+      <tr><td><code>budgets.rs</code> · <code>usage.rs</code></td><td>Spend reservations before dispatch; settlement per call.</td></tr>
+      <tr><td><code>agents.rs</code></td><td>Append-only, redacted transcripts (compaction hides, never deletes).</td></tr>
+      <tr><td><code>trust.rs</code> · <code>permissions.rs</code> · <code>verification.rs</code> · <code>git_artifacts.rs</code> · <code>execution.rs</code> · <code>dashboard.rs</code></td><td>Project trust, stored permissions, test evidence, commit identities, pinned revision, dashboard queries.</td></tr>
+    </table></div>
+  </details>
+
+  <details>
+    <summary>intelligence/src/harness_ai <span class="tag">Python worker</span></summary>
+    <div class="tbl-wrap"><table>
+      <tr><th>File</th><th>Purpose</th></tr>
+      <tr><td><code>agent_loop.py</code></td><td>The agent loop: model.turn → run tool calls → repeat until a reply with no tool calls. Batches Task calls.</td></tr>
+      <tr><td><code>agent_tools.py</code></td><td>Model-facing tools and their mapping to Rust broker requests.</td></tr>
+      <tr><td><code>agent_types.py</code> · <code>assignment.py</code> · <code>protocol.py</code> · <code>framing.py</code> · <code>handshake.py</code></td><td>Python copies of the Rust message formats.</td></tr>
+      <tr><td><code>worker.py</code> · <code>__main__.py</code> · <code>broker_stdio.py</code></td><td>Worker main loop over stdin/stdout; one reader, futures per request.</td></tr>
+      <tr><td><code>provider_stdio.py</code></td><td>One model call with credentials, started and supervised by Rust.</td></tr>
+      <tr><td><code>providers/turns.py</code> · <code>sse.py</code></td><td>Anthropic / OpenAI / compatible request builders and parsers; streaming.</td></tr>
+      <tr><td><code>providers/multi.py</code> · <code>openai.py</code> · <code>retry.py</code> · <code>http_json.py</code> · <code>base.py</code></td><td>Provider adapters, bounded retries, HTTP transport, interface.</td></tr>
+      <tr><td><code>providers/mock.py</code></td><td>Offline mock provider for CI; fails if it touches the network.</td></tr>
+      <tr><td><code>planner.py</code> · <code>orchestrator.py</code> · <code>coder.py</code> · <code>plan.py</code> · <code>context.py</code> · <code>memory.py</code></td><td>Older structured planning and coding path.</td></tr>
+      <tr><td><code>prompts/*.md</code></td><td>System prompts: <code>chat.md</code>, <code>agent.md</code>, <code>planner.md</code>, <code>subagent.md</code>.</td></tr>
+    </table></div>
+  </details>
+</section>
+
+<footer>Generated from the Nova source tree (branch <span class="mono">agent/cc-10</span>, including uncommitted changes). Worked out from module docs and the main flow code in <span class="mono">chat.rs</span>, <span class="mono">engine.rs</span>, <span class="mono">subagents.rs</span> and <span class="mono">agent_loop.py</span>.</footer>
+</div>
+</body>
+</html>
