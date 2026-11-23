@@ -194,9 +194,13 @@ pub async fn fetch(
         let text = match mime {
             "text/html" | "application/xhtml+xml" => html_to_text(&raw_text, &url),
             "" if raw_text.trim_start().starts_with('<') => html_to_text(&raw_text, &url),
-            "application/pdf" => {
-                return Err("PDF pages cannot be read yet".into());
+            "application/pdf" if truncated => {
+                return Err(format!(
+                    "the PDF is larger than {} MB",
+                    MAX_BYTES / 1024 / 1024
+                ));
             }
+            "application/pdf" => crate::documents::pdf_text(body.clone())?,
             m if m.starts_with("text/")
                 || m.ends_with("json")
                 || m.ends_with("xml")

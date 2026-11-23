@@ -175,7 +175,9 @@ SPECS: dict[str, tuple[str, type[_Input], str]] = {
         "up to 2000 lines are returned from the start; for large files pass offset (first "
         "line, 1-based) and limit. Always Read a file before you Edit or overwrite it, and "
         "do not re-read a file you already read unless it changed. When several files are "
-        "relevant, request all the Reads in one response.",
+        "relevant, request all the Reads in one response. PDF and DOCX files are returned "
+        "as extracted text (PDF pages start with a --- page N --- line); they cannot be "
+        "edited.",
     ),
     "Edit": (
         "repo.patch",
@@ -412,6 +414,9 @@ async def _dispatch(name: str, args: Any, tool: Tool, state: ToolState) -> ToolO
         if response.result.get("truncated"):
             end = response.result.get("end_line")
             text += f"\n[output truncated at line {end}; Read again with offset to continue]"
+        document = response.result.get("document")
+        if isinstance(document, str):
+            text += f"\n[text extracted from a {document.upper()} document; it cannot be edited]"
         return ToolOutcome(text)
     if isinstance(args, (EditInput, WriteInput, MultiEditInput)):
         path = _relative(state, args.file_path)

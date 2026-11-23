@@ -215,6 +215,9 @@ everywhere else.** The user may override this.
 - Applies to repo reads and to profile files (F-06). Max 200 pages.
 - Tests: fixture PDF with 2 pages, fixture DOCX with a table, a scanned (text-less) PDF
   returns "no extractable text; OCR not supported".
+- **Done** (see PROGRESS.md): `pdf-extract` 0.12 (run on its own thread, because it can
+  panic on malformed files) and `zip` 9 with deflate only. No `pdftotext` fallback was
+  needed. WebFetch uses the same PDF path.
 
 **F-06 User profile.** Depends F-05.
 - `data_dir/profile/`: `about.md` (who the user is, goals, private-fields list),

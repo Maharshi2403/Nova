@@ -148,11 +148,20 @@ impl RepoReadBroker {
             Ok(p) => p,
             Err(e) => return fail("error", e),
         };
-        let (bytes, file_truncated) = match read_bounded(&full) {
-            Ok(v) => v,
-            Err(e) => return fail("error", e),
+        // PDF and DOCX files are read as their extracted text (F-05). They never enter
+        // the read-before-edit ledger, so they cannot be edited as text.
+        let document = crate::documents::kind(&full);
+        let (bytes, file_truncated) = match document {
+            Some(kind) => match crate::documents::extract(&full, kind) {
+                Ok(text) => (text.into_bytes(), false),
+                Err(e) => return fail("unreadable_document", e),
+            },
+            None => match read_bounded(&full) {
+                Ok(v) => v,
+                Err(e) => return fail("error", e),
+            },
         };
-        if bytes.contains(&0) {
+        if document.is_none() && bytes.contains(&0) {
             return fail("binary_file", "binary files cannot be read as text");
         }
         let start = args.start_line.unwrap_or(1).max(1);
@@ -192,25 +201,30 @@ impl RepoReadBroker {
             line_clipped |= clipped;
         }
         let truncated = file_truncated || visible_to < lines.len() || line_clipped;
-        let unchanged = if !file_truncated && std::str::from_utf8(&bytes).is_ok() {
-            self.ledger
-                .record(&full, &bytes, lines.len(), (from, visible_to))
-        } else {
-            false
-        };
+        let unchanged =
+            if document.is_none() && !file_truncated && std::str::from_utf8(&bytes).is_ok() {
+                self.ledger
+                    .record(&full, &bytes, lines.len(), (from, visible_to))
+            } else {
+                false
+            };
         // Keep content for v1 consumers; native Read uses numbered_content.
         if unchanged && !line_clipped {
             numbered = "Unchanged since last read (same range).".into();
         }
 
-        success(json!({
+        let mut result = json!({
             "content": content,
             "numbered_content": numbered,
             "unchanged": unchanged,
             "start_line": start,
             "end_line": output_to,
             "truncated": truncated,
-        }))
+        });
+        if let Some(kind) = document {
+            result["document"] = kind.as_str().into();
+        }
+        success(result)
     }
 
     fn walk(&self) -> WalkBuilder {

@@ -1964,3 +1964,20 @@ requested, private addresses refused, redirect loop, size cap, PDF refusal, untr
 wrapping and redaction, plan-mode permission rules) and 3 chat tests (ask, wrap and
 cache; headless needs a domain rule; plan mode with a rule, private address refused
 without the test override).
+
+## F-05: Reading PDF and DOCX
+
+- `harness_runtime::documents`: PDF text per page with `--- page N ---` markers (at most
+  200 pages, 20 MB files), using `pdf-extract` on its own thread so a malformed file
+  becomes an error instead of a panic; encrypted and text-less (scanned) PDFs get clear
+  errors. DOCX: `word/document.xml` from the zip (32 MB uncompressed cap), one line per
+  paragraph, `#` for Title/HeadingN styles, `- ` for numbered or bulleted paragraphs,
+  ` | ` between table cells.
+- `repo.read` returns extracted text for `.pdf`/`.docx` with normal line numbers and a
+  `document` field; such reads never enter the read-before-edit ledger, so they cannot
+  be edited. The Read tool description and output say so.
+- WebFetch now reads `application/pdf` responses through the same extractor.
+- New dependencies: `pdf-extract` 0.12.1 and `zip` 9.8.2 (deflate only).
+Tests: `crates/harness-runtime/tests/documents.rs` (5: page markers from a generated
+2-page PDF, scanned and malformed PDFs, DOCX headings/lists/tables and entities,
+extension detection, Read through the broker with the size cap).

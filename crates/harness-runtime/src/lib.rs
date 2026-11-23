@@ -7,6 +7,7 @@ pub mod committer;
 pub mod compaction;
 pub mod context;
 pub mod diff_gate;
+pub mod documents;
 pub mod engine;
 pub mod feedback;
 pub mod git;

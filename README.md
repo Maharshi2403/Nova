@@ -63,6 +63,12 @@ approvals are asked in your terminal, prefixed with its name (`[general#1] Run .
 and "always" answers apply to the whole session. Subagents in chat cannot start their
 own subagents.
 
+**Documents.** Read also opens PDF and DOCX files (up to 20 MB, 200 PDF pages) as
+extracted text, so the agent can work with resumes, papers and specifications. PDF
+pages are marked `--- page N ---`; DOCX headings, list items and table rows are kept.
+Extraction is local; scanned PDFs without a text layer are reported, not OCRed. These
+files cannot be edited. WebFetch reads PDF links the same way.
+
 **Web pages.** The agent can read a page with WebFetch when it knows the URL. Nova
 fetches it (http/https only, no private or local addresses, at most 5 redirects, 2 MB),
 turns HTML into text, and marks it as untrusted web content. Each new site asks first:
