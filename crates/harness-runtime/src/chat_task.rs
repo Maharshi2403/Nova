@@ -490,6 +490,10 @@ impl Child<'_, '_> {
             self.inner.approve(argv);
         }
         let mut response = self.inner.handle(&normalized).await;
+        self.shared
+            .borrow_mut()
+            .session
+            .record(tool, &input, &response);
         let post = self
             .hook(
                 HookEvent::PostToolUse,

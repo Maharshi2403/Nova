@@ -2043,3 +2043,17 @@ strict errors as warnings, the router) and 5 chat tests (tools narrowed and prof
 shown, a team role fetching with a labelled approval, roles scoped to their team, the
 budget stops a message, profile updates ask even when trusted and headless cannot change
 them).
+
+## F-08: Checkers at Stop
+
+- `harness_runtime::checks`: `Verdict`, `Activity` (edits and finished commands that
+  Rust observed during the message, from the lead and its subagents) and the `tests`
+  checker: if files changed, a test, build or check command must have exited 0 after the
+  last change; the feedback names the edited files and the last failing check.
+- Chat runs the team's checker when the lead finishes. A failure returns as a
+  `<system-reminder>` and the lead continues (at most 2 rounds); after that the answer
+  gets a visible `⚠ Unverified:` section in the terminal and in the returned text.
+  Citations and grounding are placeholders that pass until R-02 and J-04.
+- README: teams can declare `checker: tests`.
+Tests: `crates/harness-runtime/tests/checks.rs` (2) and 2 chat tests (a fix round that
+runs a check passes; exhausted rounds mark the answer unverified).

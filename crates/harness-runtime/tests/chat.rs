@@ -1375,3 +1375,74 @@ async fn profile_updates_always_ask_and_headless_cannot_change_them() {
         ""
     );
 }
+
+fn checked_team(f: &Fixture) -> ChatOptions {
+    let folder = f.repo.join(".nova/teams/checked");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(
+        folder.join("team.md"),
+        "---\nname: checked\ndescription: Verified changes\nchecker: tests\n---\nChange code.\n",
+    )
+    .unwrap();
+    let mut opts = options(f, true, Some("trusted"));
+    opts.team = Some("checked".into());
+    opts
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_tests_checker_sends_the_agent_back_until_a_check_passes() {
+    let (port, seen) = fake(vec![
+        (
+            call("Write", json!({"file_path":"NOTE.md","content":"hi\n"})),
+            0,
+        ),
+        (say("done"), 0),
+        (call("Bash", json!({"command":"test -f NOTE.md"})), 0),
+        (say("verified"), 0),
+    ])
+    .await;
+    let f = fixture(port, "NOVA_CHAT_KEY_CHECK_PASS").await;
+    let mut session = ChatSession::open(checked_team(&f), None).unwrap();
+    let reply = session
+        .send("add a note", &mut Ui::default(), idle())
+        .await
+        .unwrap();
+    assert_eq!(reply.text, "verified");
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 4);
+    let feedback = seen[2]["messages"].to_string();
+    assert!(
+        feedback.contains("Nova checked your answer (round 1 of 2)")
+            && feedback.contains("NOTE.md"),
+        "{feedback}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn exhausted_checks_mark_the_answer_unverified() {
+    let (port, seen) = fake(vec![
+        (
+            call("Write", json!({"file_path":"NOTE.md","content":"hi\n"})),
+            0,
+        ),
+        (say("done"), 0),
+        (say("still done"), 0),
+        (say("really done"), 0),
+    ])
+    .await;
+    let f = fixture(port, "NOVA_CHAT_KEY_CHECK_FAIL").await;
+    let mut session = ChatSession::open(checked_team(&f), None).unwrap();
+    let mut ui = Ui::default();
+    let reply = session.send("add a note", &mut ui, idle()).await.unwrap();
+    assert!(
+        reply.text.starts_with("really done\n\n⚠ Unverified"),
+        "{}",
+        reply.text
+    );
+    assert_eq!(seen.lock().unwrap().len(), 4, "two fix rounds, then stop");
+    assert!(
+        ui.lines.iter().any(|l| l.starts_with("text:⚠ Unverified")),
+        "{:?}",
+        ui.lines
+    );
+}

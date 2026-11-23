@@ -42,5 +42,6 @@ pub mod worktree;
 
 pub mod catalog;
 pub mod chat;
+pub mod checks;
 pub mod claude_compat;
 pub mod commands;

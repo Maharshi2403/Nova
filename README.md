@@ -63,7 +63,10 @@ folder, `.nova/teams/<name>/` in a project or `~/.nova/teams/<name>/`, with a `t
 `budget_usd`, `keywords`, then the team's instructions) and optional `agents/*.md`
 roles that only that team can start, which may also use WebFetch and WebSearch. Project
 teams override personal ones, which override built-ins. `budget_usd` caps what one
-message may spend, enforced by Nova.
+message may spend, enforced by Nova. `checker: tests` makes Nova check, when the agent
+finishes, that a test, build or check command passed after its last edit; if not, the
+agent is sent back (twice at most) and an answer that still fails is marked
+`⚠ Unverified`.
 
 **Subagents.** The agent can hand self-contained work to subagents with the Task tool:
 `explore` (fast, read-only search), `reviewer`, `debugger`, `general`, or a type from

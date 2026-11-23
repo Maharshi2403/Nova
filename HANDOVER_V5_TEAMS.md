@@ -275,6 +275,11 @@ everywhere else.** The user may override this.
   appends a visible `⚠ Unverified:` section listing what failed.
 - Tests: a failing checker returns feedback, the fix round passes, exhausted rounds
   produce the warning section.
+- **Done** (see PROGRESS.md): `harness_runtime::checks`. The chat records each message's
+  edits and commands (lead and subagents) as `Activity`. `tests` requires a successful
+  test, build or check command after the last edit (matched by words such as test,
+  pytest, cargo test, check, lint, build). Citations and grounding pass until R-02 and
+  J-04 replace them. Fix rounds reuse the Stop-hook continuation path.
 
 **F-09 Domain evals.** Depends F-07. Extend as each team lands.
 - `intelligence/evals/cases.py`: new `AnswerCase` (prompt, team, fixtures, expected

@@ -142,6 +142,9 @@ pub struct ChatSession {
     search_key: Option<String>,
     /// Session spend when the current user message started (team per-message budget).
     message_start_usd: f64,
+    /// Edits and commands during the current user message, for the team's checker.
+    activity: Vec<crate::checks::Activity>,
+    check_rounds: u32,
 }
 
 /// Times a Stop hook may send the agent back to work for one user message.
@@ -462,6 +465,8 @@ impl ChatSession {
             search,
             search_key: None,
             message_start_usd: 0.0,
+            activity: Vec::new(),
+            check_rounds: 0,
         })
     }
 
@@ -492,6 +497,24 @@ impl ChatSession {
         let bytes = serde_json::to_vec(page).map_err(|e| e.to_string())?;
         std::fs::write(dir.join(format!("{name}.json")), bytes)
             .map_err(|e| format!("web cache: {e}"))
+    }
+
+    /// The team's checker on the lead's final answer for this message.
+    fn check(&self, _answer: &str) -> crate::checks::Verdict {
+        use crate::{checks, teams::Checker};
+        match self.team.checker {
+            Checker::None => checks::Verdict::Pass,
+            Checker::Tests => checks::tests(&self.activity),
+            // Citations (R-02) and grounding (J-04) land with their teams.
+            Checker::Citations | Checker::Grounding => checks::Verdict::Pass,
+        }
+    }
+
+    /// Note an edit or command for the team's checker.
+    fn record(&mut self, tool: &str, input: &Value, response: &ToolResponse) {
+        if let Some(activity) = activity_of(tool, input, response) {
+            self.activity.push(activity);
+        }
     }
 
     /// The search key, read from the vault once per session.
@@ -564,8 +587,9 @@ impl ChatSession {
     ) -> Result<TurnSummary, String> {
         use harness_core::hooks::HookEvent;
         let before = self.live.transcript().len();
-        if self.stop_rounds == 0 {
+        if self.stop_rounds == 0 && self.check_rounds == 0 {
             self.message_start_usd = self.live.spent().0;
+            self.activity.clear();
         }
         let mut notes = Vec::new();
         if !self.session_started {
@@ -660,7 +684,7 @@ impl ChatSession {
         worker.shutdown(Duration::from_millis(500)).await;
         self.live.set_delta_sink(None);
         let cancelled = *cancel.borrow();
-        let outcome = match result {
+        let mut outcome = match result {
             _ if cancelled => {
                 self.inner.shutdown_background().await;
                 self.live.repair_interrupted();
@@ -686,6 +710,33 @@ impl ChatSession {
             }
         };
         self.save()?;
+        if let Ok(summary) = &outcome
+            && !summary.interrupted
+        {
+            use crate::checks::{MAX_CHECK_ROUNDS, Verdict};
+            match self.check(&summary.text) {
+                Verdict::Pass => {}
+                Verdict::Fail(feedback) if self.check_rounds < MAX_CHECK_ROUNDS => {
+                    self.check_rounds += 1;
+                    let again = format!(
+                        "<system-reminder>Nova checked your answer (round {} of {}) and it does \
+                         not pass yet:\n{feedback}\nFix this, then give your final answer \
+                         again.</system-reminder>",
+                        self.check_rounds, MAX_CHECK_ROUNDS
+                    );
+                    let result = Box::pin(self.send(&again, ui, cancel)).await;
+                    self.check_rounds = 0;
+                    return result;
+                }
+                Verdict::Fail(feedback) => {
+                    let warning = crate::checks::unverified_section(&feedback);
+                    ui.assistant_text(warning.trim_start());
+                    if let Ok(summary) = &mut outcome {
+                        summary.text.push_str(&warning);
+                    }
+                }
+            }
+        }
         if outcome.as_ref().is_ok_and(|s| !s.interrupted) {
             let active = self.stop_rounds > 0;
             let stop = self
@@ -1403,6 +1454,7 @@ impl ToolBroker for ChatBroker<'_> {
                     self.session.inner.approve(argv);
                 }
                 let mut response = self.session.inner.handle(&normalized).await;
+                self.session.record(tool, &input, &response);
                 let post = self
                     .session
                     .run_hook(
@@ -1424,6 +1476,36 @@ impl ToolBroker for ChatBroker<'_> {
             }
             other => deny(format!("tool_not_allowed: {other}")),
         }
+    }
+}
+
+/// What a finished tool call contributes to the checker's view of the message.
+fn activity_of(
+    tool: &str,
+    input: &Value,
+    response: &ToolResponse,
+) -> Option<crate::checks::Activity> {
+    use crate::checks::Activity;
+    match tool {
+        "Edit" | "Write" | "MultiEdit" if response.ok => Some(Activity::Edit {
+            path: input
+                .get("path")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+        }),
+        "Bash" => Some(Activity::Command {
+            argv: input
+                .get("argv")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default(),
+            exit_code: response
+                .result
+                .as_ref()
+                .and_then(|r| r.get("exit_code"))
+                .and_then(Value::as_i64),
+        }),
+        _ => None,
     }
 }
 
