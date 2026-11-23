@@ -162,6 +162,31 @@ class ProfileUpdateInput(_Input):
     content: str = Field(max_length=40_000)
 
 
+class ResumeSaveInput(_Input):
+    resume: dict[str, Any]
+
+
+class JobSaveInput(_Input):
+    job: dict[str, Any]
+    source: Literal["url", "message"]
+    url: str | None = Field(default=None, max_length=4000)
+
+
+class EvidenceInput(_Input):
+    strength: Literal["strong", "partial", "none"]
+    bullets: list[str] = Field(default_factory=list, max_length=20)
+    note: str | None = Field(default=None, max_length=500)
+
+
+class MatchScoreInput(_Input):
+    job_id: str = Field(min_length=1, max_length=64)
+    evidence: dict[str, EvidenceInput]
+
+
+class AtsCheckInput(_Input):
+    job_id: str | None = Field(default=None, max_length=64)
+
+
 class TaskInput(_Input):
     description: str = Field(min_length=1, max_length=200)
     prompt: str = Field(min_length=1, max_length=32_000)
@@ -313,6 +338,38 @@ SPECS: dict[str, tuple[str, type[_Input], str]] = {
         "Replace the about or learning section of the user's profile with content (the "
         "whole new text, Markdown). The user sees the change and must approve it. Keep what "
         "is still true; record only what the user said or showed, never guesses.",
+    ),
+    "ResumeSave": (
+        "career.resume_save",
+        ResumeSaveInput,
+        "Save the user's parsed resume. resume has name, summary, roles and projects "
+        "(each {id, title, org, start, end, bullets:[{id, text}]}), skills, education and "
+        "certifications. Use stable ids such as r1, r1.b1, p1.b2. Copy every bullet "
+        "exactly from the resume text; Nova rejects bullets it cannot find there.",
+    ),
+    "JobSave": (
+        "career.job_save",
+        JobSaveInput,
+        "Save a job description analysis. job has id (short slug), title, company, "
+        "seniority, requirements [{id, text, kind: must|nice, category: skill|experience|"
+        "education|domain|soft, years}] and keywords. Each requirement text must be quoted "
+        "from the posting. source is url (give the URL you fetched with WebFetch) or "
+        "message (the user pasted the posting in this conversation).",
+    ),
+    "MatchScore": (
+        "career.match",
+        MatchScoreInput,
+        "Score the saved resume against a saved job. evidence maps every requirement id to "
+        "{strength: strong|partial|none, bullets: [resume bullet ids that show it], note}. "
+        "Nova checks the evidence and computes the score (must-haves 70%, nice-to-haves "
+        "20%, keywords 10%), the requirement table and the hard gaps.",
+    ),
+    "AtsCheck": (
+        "career.ats",
+        AtsCheckInput,
+        "Run Nova's deterministic applicant-tracking-system checks on the user's resume: "
+        "text extraction, section headings, tables or columns, length, contact details, "
+        "date ranges and, with job_id, the job's keyword coverage.",
     ),
     "Task": (
         "agent.spawn",
@@ -555,6 +612,17 @@ async def _dispatch(name: str, args: Any, tool: Tool, state: ToolState) -> ToolO
     if isinstance(args, (ProfileReadInput, ProfileUpdateInput)):
         broker = "profile.read" if isinstance(args, ProfileReadInput) else "profile.update"
         response = await call_tool(tool, broker, args.model_dump())
+        if not response.ok or not isinstance(response.result, dict):
+            return _error(response)
+        return ToolOutcome(_clip(str(response.result.get("output", ""))))
+    if isinstance(args, (ResumeSaveInput, JobSaveInput, MatchScoreInput, AtsCheckInput)):
+        broker = {
+            ResumeSaveInput: "career.resume_save",
+            JobSaveInput: "career.job_save",
+            MatchScoreInput: "career.match",
+            AtsCheckInput: "career.ats",
+        }[type(args)]
+        response = await call_tool(tool, broker, args.model_dump(exclude_none=True))
         if not response.ok or not isinstance(response.result, dict):
             return _error(response)
         return ToolOutcome(_clip(str(response.result.get("output", ""))))

@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://nova.local/schemas/job.schema.json",
+  "title": "Job description analysis (career team, JobSave)",
+  "description": "Mirrors harness_runtime::career::Job. Every requirement text must occur in the posting (a fetched page or the user's messages).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["id", "title", "requirements"],
+  "properties": {
+    "id": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$"},
+    "title": {"type": "string"},
+    "company": {"type": ["string", "null"]},
+    "seniority": {"type": ["string", "null"]},
+    "requirements": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "text", "kind", "category"],
+        "properties": {
+          "id": {"type": "string"},
+          "text": {"type": "string"},
+          "kind": {"enum": ["must", "nice"]},
+          "category": {"enum": ["skill", "experience", "education", "domain", "soft"]},
+          "years": {"type": ["number", "null"]}
+        }
+      }
+    },
+    "keywords": {"type": "array", "items": {"type": "string"}}
+  }
+}

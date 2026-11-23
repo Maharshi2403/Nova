@@ -145,6 +145,10 @@ pub struct ChatSession {
     /// Edits and commands during the current user message, for the team's checker.
     activity: Vec<crate::checks::Activity>,
     check_rounds: u32,
+    /// The profile as it was when the session opened. The system prompt is pinned for
+    /// the whole conversation, so changes reach the model in the next session (and
+    /// through ProfileRead at once).
+    profile_block: String,
 }
 
 /// Times a Stop hook may send the agent back to work for one user message.
@@ -405,6 +409,7 @@ impl ChatSession {
                 .filter(|c| !team.roles.iter().any(|r| r.name == c.name)),
         );
         let resumed = saved.is_some();
+        let profile_block = crate::profile::prompt_block(&options.data_dir, &team.profile);
         let id = saved
             .map(|s| s.id)
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
@@ -422,6 +427,14 @@ impl ChatSession {
         }
         if !team.profile.is_empty() {
             tools.extend(["profile.read".to_owned(), "profile.update".to_owned()]);
+        }
+        // Career tools exist only for teams that list them.
+        for tool in team.tools.iter().flatten() {
+            for broker in crate::teams::broker_names(tool) {
+                if broker.starts_with("career.") && !tools.iter().any(|t| t == broker) {
+                    tools.push((*broker).to_owned());
+                }
+            }
         }
         let browser = options
             .browser
@@ -467,6 +480,7 @@ impl ChatSession {
             message_start_usd: 0.0,
             activity: Vec::new(),
             check_rounds: 0,
+            profile_block,
         })
     }
 
@@ -522,8 +536,203 @@ impl ChatSession {
                     ),
                 )
             }
-            // Grounding lands with the career team (J-04).
-            Checker::Grounding => checks::Verdict::Pass,
+            Checker::Grounding => {
+                crate::career::grounding(answer, self.saved_resume().ok().as_ref())
+            }
+        }
+    }
+
+    /// What the user typed in this conversation (pasted resumes and postings).
+    fn user_text(&self) -> String {
+        self.live
+            .transcript()
+            .iter()
+            .filter(|m| m.role == harness_core::agent::Role::User)
+            .flat_map(|m| m.content.iter())
+            .filter_map(|b| match b {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn jobs_dir(&self) -> PathBuf {
+        sessions_dir(&self.data_dir).join(&self.id).join("jobs")
+    }
+
+    fn load_job(&self, id: &str) -> Result<crate::career::Job, String> {
+        if id.is_empty()
+            || !id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            return Err("invalid job id".into());
+        }
+        let bytes = std::fs::read(self.jobs_dir().join(format!("{id}.json")))
+            .map_err(|_| format!("no saved job {id}; save it with JobSave first"))?;
+        serde_json::from_slice(&bytes).map_err(|_| format!("saved job {id} is corrupt"))
+    }
+
+    fn saved_resume(&self) -> Result<crate::career::Resume, String> {
+        let json = crate::profile::resume_json(&self.data_dir)
+            .ok_or_else(|| "no parsed resume; save it with ResumeSave first".to_owned())?;
+        serde_json::from_str(&json).map_err(|_| "the saved resume is corrupt; save it again".into())
+    }
+
+    /// The career team's Rust-checked tools (J-01..J-05).
+    fn career(&mut self, request: &ToolRequest) -> ToolResponse {
+        use crate::career;
+        let args = &request.arguments;
+        let done = |output: String| ToolResponse {
+            ok: true,
+            result: Some(json!({ "output": output })),
+            error: None,
+        };
+        match request.tool.as_str() {
+            "career.resume_save" => {
+                let Some(resume) = args.get("resume") else {
+                    return deny("invalid_arguments: resume is required");
+                };
+                let source = format!(
+                    "{}\n{}",
+                    crate::profile::resume_text(&self.data_dir),
+                    self.user_text()
+                );
+                match career::validate_resume(&resume.to_string(), &source) {
+                    Ok(resume) => {
+                        let json = serde_json::to_string_pretty(&resume).unwrap_or_default();
+                        if let Err(e) = crate::profile::write_resume_json(&self.data_dir, &json) {
+                            return deny(e);
+                        }
+                        done(format!(
+                            "Saved the parsed resume: {} roles, {} projects, {} bullets.",
+                            resume.roles.len(),
+                            resume.projects.len(),
+                            resume.bullets().count()
+                        ))
+                    }
+                    Err(e) => deny(format!("invalid_resume: {e}")),
+                }
+            }
+            "career.job_save" => {
+                let Some(job) = args.get("job") else {
+                    return deny("invalid_arguments: job is required");
+                };
+                let posting = match args.get("source").and_then(Value::as_str) {
+                    Some("url") => {
+                        let Some(url) = args.get("url").and_then(Value::as_str) else {
+                            return deny("invalid_arguments: url is required for source url");
+                        };
+                        match self.fetched_pages().get(url) {
+                            Some(text) => text.clone(),
+                            None => {
+                                return deny(format!(
+                                    "invalid_job: {url} was not fetched in this conversation; WebFetch it first"
+                                ));
+                            }
+                        }
+                    }
+                    Some("message") => self.user_text(),
+                    _ => return deny("invalid_arguments: source must be url or message"),
+                };
+                match career::validate_job(&job.to_string(), &posting) {
+                    Ok(job) => {
+                        let dir = self.jobs_dir();
+                        let saved = std::fs::create_dir_all(&dir).and_then(|()| {
+                            std::fs::write(
+                                dir.join(format!("{}.json", job.id)),
+                                serde_json::to_vec_pretty(&job).unwrap_or_default(),
+                            )
+                        });
+                        if let Err(e) = saved {
+                            return deny(format!("cannot save the job: {e}"));
+                        }
+                        let must = job
+                            .requirements
+                            .iter()
+                            .filter(|r| r.kind == career::Kind::Must)
+                            .count();
+                        done(format!(
+                            "Saved job {}: {} requirements ({must} must-have), {} keywords.",
+                            job.id,
+                            job.requirements.len(),
+                            job.keywords.len()
+                        ))
+                    }
+                    Err(e) => deny(format!("invalid_job: {e}")),
+                }
+            }
+            "career.match" => {
+                let resume = match self.saved_resume() {
+                    Ok(r) => r,
+                    Err(e) => return deny(format!("unavailable: {e}")),
+                };
+                let id = args
+                    .get("job_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let job = match self.load_job(id) {
+                    Ok(j) => j,
+                    Err(e) => return deny(format!("unavailable: {e}")),
+                };
+                let evidence: std::collections::BTreeMap<String, career::Evidence> = match args
+                    .get("evidence")
+                    .map(|e| serde_json::from_value(e.clone()))
+                {
+                    Some(Ok(e)) => e,
+                    _ => return deny("invalid_arguments: evidence must map requirement ids"),
+                };
+                match career::score(&resume, &job, &evidence) {
+                    Ok(report) => done(format!(
+                        "Match score computed by Nova: {}/100 for {}.\nMust-haves covered: {:.0}%. Nice-to-haves: {:.0}%. Keywords: {:.0}%{}.\nHard gaps: {}\n\n{}",
+                        report.score,
+                        job.title,
+                        report.must_coverage * 100.0,
+                        report.nice_coverage * 100.0,
+                        report.keyword_coverage * 100.0,
+                        if report.missing_keywords.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" (missing: {})", report.missing_keywords.join(", "))
+                        },
+                        if report.hard_gaps.is_empty() {
+                            "none".to_owned()
+                        } else {
+                            report.hard_gaps.join("; ")
+                        },
+                        report.table
+                    )),
+                    Err(e) => deny(format!("invalid_match: {e}")),
+                }
+            }
+            _ => {
+                let job = match args.get("job_id").and_then(Value::as_str) {
+                    Some(id) => match self.load_job(id) {
+                        Ok(j) => Some(j),
+                        Err(e) => return deny(format!("unavailable: {e}")),
+                    },
+                    None => None,
+                };
+                let sources = crate::profile::resume_sources(&self.data_dir);
+                let Some(first) = sources.first() else {
+                    return deny(
+                        "unavailable: no resume file in the profile; run `nova profile add-resume`",
+                    );
+                };
+                let name = first
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                match crate::profile::source_text(first) {
+                    Ok(text) => done(format!(
+                        "ATS checks for {name} (computed by Nova):\n\n{}",
+                        career::ats_table(&career::ats(&name, &text, job.as_ref()))
+                    )),
+                    Err(e) => deny(format!("unreadable_document: {e}")),
+                }
+            }
         }
     }
 
@@ -1208,9 +1417,11 @@ impl ChatBroker<'_> {
                     .tool_result(true, &format!("saved {} profile", section.as_str()));
                 ToolResponse {
                     ok: true,
-                    result: Some(
-                        json!({"output": format!("Saved the {} profile.", section.as_str())}),
-                    ),
+                    result: Some(json!({"output": format!(
+                        "Saved the {} profile. This conversation keeps the profile it \
+                         started with; ProfileRead shows the new text.",
+                        section.as_str()
+                    )})),
                     error: None,
                 }
             }
@@ -1351,10 +1562,7 @@ impl ToolBroker for ChatBroker<'_> {
                             "name": self.session.team.name,
                             "prompt": self.session.team.prompt,
                         },
-                        "profile": crate::profile::prompt_block(
-                            &self.session.data_dir,
-                            &self.session.team.profile,
-                        ),
+                        "profile": self.session.profile_block,
                     },
                     "runtime": self.session.live.runtime_context(),
                 });
@@ -1408,6 +1616,19 @@ impl ToolBroker for ChatBroker<'_> {
             "web.fetch" => self.web_fetch(request).await,
             "web.search" => self.web_search(request).await,
             "profile.read" | "profile.update" => self.profile(request),
+            "career.resume_save" | "career.job_save" | "career.match" | "career.ats" => {
+                let name = match request.tool.as_str() {
+                    "career.resume_save" => "ResumeSave",
+                    "career.job_save" => "JobSave",
+                    "career.match" => "MatchScore",
+                    _ => "AtsCheck",
+                };
+                self.ui.tool_started(name, "");
+                let response = self.session.career(request);
+                let (ok, summary) = response_summary(&response);
+                self.ui.tool_result(ok, &summary);
+                response
+            }
             "agent.spawn" => {
                 task::spawn(
                     &mut *self.session,

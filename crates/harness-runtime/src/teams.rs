@@ -75,6 +75,7 @@ const BUILTIN: &[Builtin] = &[
             ),
         ],
     ),
+    ("career", include_str!("../teams/career/team.md"), &[]),
     (
         "explain",
         include_str!("../teams/explain/team.md"),
@@ -86,7 +87,7 @@ const BUILTIN: &[Builtin] = &[
 ];
 
 /// Model-facing tools a team may grant its lead.
-const TEAM_TOOLS: [&str; 14] = [
+const TEAM_TOOLS: [&str; 18] = [
     "Read",
     "Glob",
     "Grep",
@@ -101,6 +102,10 @@ const TEAM_TOOLS: [&str; 14] = [
     "Browser",
     "BashOutput",
     "KillShell",
+    "ResumeSave",
+    "JobSave",
+    "MatchScore",
+    "AtsCheck",
 ];
 
 /// Broker grants for a lead's model-facing tools.
@@ -118,6 +123,10 @@ pub fn broker_names(tool: &str) -> &'static [&'static str] {
         "WebFetch" => &["web.fetch"],
         "WebSearch" => &["web.search"],
         "Browser" => &["browser.run"],
+        "ResumeSave" => &["career.resume_save"],
+        "JobSave" => &["career.job_save"],
+        "MatchScore" => &["career.match"],
+        "AtsCheck" => &["career.ats"],
         _ => &[],
     }
 }

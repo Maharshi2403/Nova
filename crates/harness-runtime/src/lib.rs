@@ -3,6 +3,7 @@
 pub mod broker;
 pub mod browser;
 pub mod budget;
+pub mod career;
 pub mod committer;
 pub mod compaction;
 pub mod context;

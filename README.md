@@ -63,6 +63,14 @@ section, asks one calibration question when needed, explains in layers from intu
 detail, ends with check questions and "go deeper" directions, and proposes updates to
 what you know, which you approve; facts it looks up on the web are cited and checked
 like research). Outside a repository, new sessions default to `explain`.
+And `career` (resume review and job matching): add your resume with
+`nova profile add-resume cv.pdf`, then paste a posting or give its URL. The agent saves a
+structured resume and job analysis, and Nova rejects any bullet or requirement that is
+not in the source text. Nova computes the match score itself (must-haves 70%,
+nice-to-haves 20%, keywords 10%) from evidence that must point at real resume bullets,
+runs deterministic ATS checks, and rejects rewritten bullets that add a number, tool,
+employer or other name the resume does not contain. It can search for openings without
+putting your personal details in queries, and never applies for you.
 Research needs WebFetch approvals and, for searching, `nova search set
 brave`. `/export` saves the last answer as Markdown. The first message of a new interactive session picks
 the team by keyword and says which it chose; `--team NAME` or `/team NAME` choose

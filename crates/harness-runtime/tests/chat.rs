@@ -1517,3 +1517,93 @@ async fn the_explain_team_sees_what_the_user_knows_and_records_progress() {
             .contains("TCP: knows the handshake")
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_career_flow_is_checked_end_to_end() {
+    let resume = json!({
+        "name": "Jane Doe",
+        "roles": [{"id":"r1","title":"Backend Engineer","org":"Acme","bullets":[
+            {"id":"r1.b1","text":"Built a payments API in Rust serving 2M requests a day"}]}],
+        "skills": ["Rust", "PostgreSQL"]
+    });
+    let job = json!({
+        "id":"globex","title":"Backend Engineer",
+        "requirements":[
+            {"id":"q1","text":"Strong Rust experience","kind":"must","category":"skill"},
+            {"id":"q2","text":"Kubernetes is a plus","kind":"nice","category":"skill"}],
+        "keywords":["Rust","Kubernetes"]
+    });
+    let invented = "Good fit.\n\n## Rewritten bullets\n- Built a Rust payments API serving 9M requests a day [from r1.b1]";
+    let honest = "Good fit.\n\n## Rewritten bullets\n- Built a Rust payments API serving 2M requests a day [from r1.b1]";
+    let (port, seen) = fake(vec![
+        (call("ResumeSave", json!({"resume": resume})), 0),
+        (call("JobSave", json!({"job": job, "source": "message"})), 0),
+        (
+            call(
+                "MatchScore",
+                json!({"job_id":"globex","evidence":{
+                    "q1":{"strength":"strong","bullets":["r1.b1"]},
+                    "q2":{"strength":"none"}}}),
+            ),
+            0,
+        ),
+        (say(invented), 0),
+        (say(honest), 0),
+    ])
+    .await;
+    let f = fixture(port, "NOVA_CHAT_KEY_CAREER").await;
+    let cv = f.data.parent().unwrap().join("cv.md");
+    std::fs::write(
+        &cv,
+        "# Jane Doe\n## Experience\nBackend Engineer, Acme\n- Built a payments API in Rust serving 2M requests a day\n",
+    )
+    .unwrap();
+    harness_runtime::profile::add_resume(&f.data, &cv).unwrap();
+    let mut opts = options(&f, true, None);
+    opts.team = Some("career".into());
+    let mut session = ChatSession::open(opts, None).unwrap();
+    let reply = session
+        .send(
+            "Match me to this posting: Backend Engineer. Strong Rust experience. Kubernetes is a plus.",
+            &mut Ui::default(),
+            idle(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply.text, honest);
+    let seen = seen.lock().unwrap();
+    assert!(tool_names_of(&seen[0]).contains(&"MatchScore".to_owned()));
+    let flow = seen[3]["messages"].to_string();
+    assert!(flow.contains("Saved the parsed resume: 1 roles"), "{flow}");
+    assert!(
+        flow.contains("Saved job globex: 2 requirements (1 must-have)"),
+        "{flow}"
+    );
+    // must 1.0 * 70 + nice 0 + keywords 1/2 * 10 = 75
+    assert!(
+        flow.contains("Match score computed by Nova: 75/100"),
+        "{flow}"
+    );
+    let feedback = seen[4]["messages"].to_string();
+    assert!(
+        feedback.contains("Grounding check failed") && feedback.contains("adds the number 9m"),
+        "{feedback}"
+    );
+    assert!(harness_runtime::profile::resume_json(&f.data).is_some());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn career_tools_belong_to_the_career_team() {
+    let (port, seen) = fake(vec![(say("hi"), 0)]).await;
+    let f = fixture(port, "NOVA_CHAT_KEY_CAREER_SCOPE").await;
+    let mut session = ChatSession::open(options(&f, true, None), None).unwrap();
+    session
+        .send("hi", &mut Ui::default(), idle())
+        .await
+        .unwrap();
+    let tools = tool_names_of(&seen.lock().unwrap()[0]);
+    assert!(
+        !tools.iter().any(|t| t == "MatchScore" || t == "ResumeSave"),
+        "{tools:?}"
+    );
+}

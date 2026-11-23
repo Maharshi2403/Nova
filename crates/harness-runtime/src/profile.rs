@@ -85,6 +85,15 @@ pub fn source_text(path: &Path) -> Result<String, String> {
     }
 }
 
+/// Every resume source's extracted text, one after another.
+pub fn resume_text(data_dir: &Path) -> String {
+    resume_sources(data_dir)
+        .iter()
+        .filter_map(|p| source_text(p).ok())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// The parsed resume, when the career team has written one.
 pub fn resume_json(data_dir: &Path) -> Option<String> {
     std::fs::read_to_string(file(data_dir, Section::Resume).join("resume.json")).ok()

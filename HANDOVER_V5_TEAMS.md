@@ -410,6 +410,16 @@ checker when it uses the web.
   url, date, quick fit estimate). It can run J-02/J-03 on a chosen posting. It never
   submits applications or contacts anyone.
 
+**J-01..J-06 status: done** (see PROGRESS.md) in one commit, because they share
+`career.rs` and one end-to-end test. Differences: the parser is not a separate fast role;
+the lead calls ResumeSave itself. Pasted resumes are accepted as a source, as well as
+profile files. Jobs are saved per session (`sessions/<id>/jobs/`). Rewrites go in a
+`## Rewritten bullets` section with `[from r1.b2]` markers. Name checks treat
+capitalised or symbol-bearing words (Rust, C++, Node.js, Acme) as names. J-06 is the
+prompt plus the existing WebSearch privacy gate. Found and fixed: the profile block is
+now snapshotted when a session opens, because the pinned system prompt otherwise broke
+the next turn after ResumeSave or ProfileUpdate.
+
 **S-01 Dev team upgrades.** Depends F-07, F-08.
 - Roles: planner (strong), implementer, test-writer, reviewer, security-reviewer (only
   for risky diffs: auth, crypto, shell, migrations, permission code).

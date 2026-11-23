@@ -2099,3 +2099,28 @@ is sent back and the corrected answer passes, and a CLI test for `/export`.
   the learning section. Its `searcher` role checks facts that may have changed.
 Tests: the built-in team, its routing and the outside-a-repository default; a chat test
 where the learning profile reaches the model and an approved update is saved.
+
+## J-01..J-06: Career team (resume review and job matching)
+
+- Built-in team `career`: profile `about` and `resume`, checker `grounding`, $0.50 per
+  message, tools including ResumeSave, JobSave, MatchScore and AtsCheck, which only
+  teams that list them get. Router keywords: resume, cv, job description, ATS, interview.
+- `harness_runtime::career`:
+  - `validate_resume`: schema (`schemas/resume.schema.json`), unique ids, and every bullet
+    must occur in the profile's resume files or the user's messages.
+  - `validate_job`: schema (`schemas/job.schema.json`), categories, and every requirement
+    must occur in the posting (a page fetched this session or the user's messages).
+  - `score`: evidence must cover every requirement and name existing bullets (strong or
+    partial needs one). Rust computes must 70% + nice 20% + keywords 10%, hard gaps, missing
+    keywords and the evidence table.
+  - `grounding`: each line in `## Rewritten bullets` (`- text [from r1.b2]`) must name
+    existing bullets and may not add numbers (2M, 40%, $1.2k) or names (capitalised or
+    symbol-bearing words) absent from its sources and the resume.
+  - `ats`: text extraction, standard headings, tables or columns, length (pages or
+    words), contact details, date ranges that run backwards, job keyword coverage.
+- Chat stores parsed resumes in `profile/resume/resume.json` and jobs in
+  `sessions/<id>/jobs/`.
+- Fix: the profile block is snapshotted when a session opens. The pinned system prompt
+  made the next turn fail after ResumeSave or ProfileUpdate changed the profile.
+Tests: `crates/harness-runtime/tests/career.rs` (5) and 2 chat tests (the whole flow with
+a computed 75/100 and a rejected invented number; career tools stay with the career team).
