@@ -632,13 +632,26 @@ impl Child<'_, '_> {
                         .search
                         .clone()
                         .ok_or_else(|| "unavailable: web search is not set up".to_owned())?;
+                    if config.backend == "browser" {
+                        // Each child searches in its own Ego Lite task space.
+                        let program = session.ego_program.clone().ok_or_else(|| {
+                            "unavailable: Ego Lite (ego-browser) is not installed".to_owned()
+                        })?;
+                        let id: String = session.id.chars().take(8).collect();
+                        let browser = crate::browser::EgoBrowser::new(
+                            program,
+                            format!("nova search {id} {label}"),
+                            session.data_dir.join("screenshots").join(&session.id),
+                        );
+                        return Ok((config, String::new(), Some(browser)));
+                    }
                     let key = session
                         .search_key(&config)
                         .map_err(|e| format!("unavailable: {e}"))?;
-                    Ok((config, key))
+                    Ok((config, key, None))
                 })
         };
-        let (config, key) = match prepared {
+        let (config, key, browser) = match prepared {
             Ok(v) => v,
             Err(e) => {
                 let shown = first_line(Some(&e));
@@ -654,6 +667,26 @@ impl Child<'_, '_> {
             .push(crate::checks::Activity::Web {
                 url: format!("search:{query}"),
             });
+        if let Some(mut browser) = browser {
+            let url = match crate::search::results_url(config.engine.as_deref(), &query) {
+                Ok(url) => url,
+                Err(e) => return deny(format!("unavailable: {e}")),
+            };
+            return match browser.run(&crate::browser::Action::Open { url }).await {
+                Ok(page) => ToolResponse {
+                    ok: true,
+                    result: Some(json!({
+                        "output": crate::search::render_browser(
+                            &query,
+                            config.engine.as_deref(),
+                            &page
+                        ),
+                    })),
+                    error: None,
+                },
+                Err(e) => deny(format!("search_failed: {e}")),
+            };
+        }
         match crate::search::brave(&key, config.endpoint.as_deref(), &query, count).await {
             Ok(hits) => {
                 let _ = self.shared.borrow().session.cache_search(&query, &hits);

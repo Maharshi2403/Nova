@@ -140,6 +140,10 @@ pub struct ChatSession {
     /// WebSearch setup (`search.json` or the environment key) and its key once read.
     search: Option<crate::search::SearchConfig>,
     search_key: Option<String>,
+    /// `ego-browser`, kept for browser-backed search even when the team has no Browser.
+    ego_program: Option<PathBuf>,
+    /// The lead's Ego Lite task space for search results pages.
+    search_browser: Option<crate::browser::EgoBrowser>,
     /// Session spend when the current user message started (team per-message budget).
     message_start_usd: f64,
     /// Edits and commands during the current user message, for the team's checker.
@@ -415,6 +419,7 @@ impl ChatSession {
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let mut tools = tools;
         let search = crate::search::load(&options.data_dir);
+        let ego_program = options.browser.clone();
         let team_allows = |broker: &str| {
             team.tools.as_ref().is_none_or(|allowed| {
                 allowed
@@ -448,6 +453,14 @@ impl ChatSession {
                 } else {
                     tools.push("web.search.native".into());
                 }
+            }
+            // Browser search (`nova search set browser`): Ego Lite reads a results page.
+            Some(config) if config.backend == "browser" && ego_program.is_none() => {
+                warnings.push(
+                    "web search uses Ego Lite, which is not installed (ego-browser on PATH or \
+                     NOVA_EGO_BROWSER); WebSearch is off"
+                        .into(),
+                );
             }
             Some(_) if team_allows("web.search") => tools.push("web.search".into()),
             _ => {}
@@ -504,6 +517,8 @@ impl ChatSession {
             allow_private_network: options.allow_private_network,
             search,
             search_key: None,
+            ego_program,
+            search_browser: None,
             message_start_usd: 0.0,
             activity: Vec::new(),
             check_rounds: 0,
@@ -1488,6 +1503,49 @@ impl ChatBroker<'_> {
         let Some(config) = self.session.search.clone() else {
             return deny("unavailable: web search is not set up; run `nova search set brave`");
         };
+        if config.backend == "browser" {
+            let Some(program) = self.session.ego_program.clone() else {
+                return deny("unavailable: Ego Lite (ego-browser) is not installed");
+            };
+            let url = match crate::search::results_url(config.engine.as_deref(), &query) {
+                Ok(url) => url,
+                Err(e) => return deny(format!("unavailable: {e}")),
+            };
+            self.ui
+                .tool_started("WebSearch", &format!("{query} (Ego Lite)"));
+            self.session.activity.push(crate::checks::Activity::Web {
+                url: format!("search:{query}"),
+            });
+            let id: String = self.session.id.chars().take(8).collect();
+            let shots = self
+                .session
+                .data_dir
+                .join("screenshots")
+                .join(&self.session.id);
+            let browser = self.session.search_browser.get_or_insert_with(|| {
+                crate::browser::EgoBrowser::new(program, format!("nova search {id}"), shots)
+            });
+            return match browser.run(&crate::browser::Action::Open { url }).await {
+                Ok(page) => {
+                    self.ui.tool_result(true, "results page read");
+                    ToolResponse {
+                        ok: true,
+                        result: Some(json!({
+                            "output": crate::search::render_browser(
+                                &query,
+                                config.engine.as_deref(),
+                                &page
+                            ),
+                        })),
+                        error: None,
+                    }
+                }
+                Err(e) => {
+                    self.ui.tool_result(false, &first_line(Some(&e)));
+                    deny(format!("search_failed: {e}"))
+                }
+            };
+        }
         let key = match self.session.search_key(&config) {
             Ok(key) => key,
             Err(e) => {

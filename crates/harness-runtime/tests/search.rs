@@ -143,6 +143,7 @@ fn setup_round_trips_and_the_configured_variable_supplies_the_key() {
         backend: "brave".into(),
         endpoint: None,
         key_env: Some("NOVA_TEST_SEARCH_KEY_ROUNDTRIP".into()),
+        engine: None,
     };
     search::save(dir.path(), &config).unwrap();
     assert_eq!(search::load(dir.path()), Some(config.clone()));
@@ -163,4 +164,27 @@ fn setup_round_trips_and_the_configured_variable_supplies_the_key() {
     assert_eq!(search::key(&config, &NoVault).unwrap(), "from-env");
     search::remove(dir.path()).unwrap();
     search::remove(dir.path()).unwrap();
+}
+
+#[test]
+fn results_pages_are_built_per_engine() {
+    assert_eq!(
+        search::results_url(None, "rust async").unwrap(),
+        "https://html.duckduckgo.com/html/?q=rust+async"
+    );
+    assert_eq!(
+        search::results_url(Some("brave"), "a&b").unwrap(),
+        "https://search.brave.com/search?q=a%26b"
+    );
+    assert!(
+        search::results_url(Some("google"), "x")
+            .unwrap()
+            .starts_with("https://www.google.com/search?q=x")
+    );
+    assert!(search::results_url(Some("bing"), "x").is_err());
+    let shown = search::render_browser("q", None, "URL: https://x\n- link \"A\"");
+    assert!(
+        shown.contains("engine=\"duckduckgo\" via=\"Ego Lite\"")
+            && shown.contains("WebFetch a page")
+    );
 }

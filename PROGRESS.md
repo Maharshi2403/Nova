@@ -2183,3 +2183,18 @@ Result: scripted pass rate 1.0 (11/11). Tests: 3 Python tests of the runner.
 Not run against the real API (the Anthropic endpoint is pinned to the official URL).
 Tests: contract validation, the seeded continuation, reservation, Python body, parse,
 stream and pause_turn tests, chat gating (team profile, non-Anthropic model, deny rule).
+
+## WebSearch through Ego Lite (no API key)
+
+The user asked for Ego Lite to back web search. `nova search set browser [--engine
+duckduckgo|brave|google]` writes `search.json` with backend `browser`. WebSearch then
+screens the query as before (secrets, profile terms), asks once, and opens the engine's
+results page (`https://html.duckduckgo.com/html/?q=...` by default) in a dedicated Ego
+Lite task space (`nova search <id8>`). The page snapshot returns as untrusted
+`<search-results via="Ego Lite">`. Subagents get their own task space each. It works for
+teams without the Browser tool, such as research. When Ego Lite is missing, WebSearch is
+off with a warning; `nova search status` says so.
+Ego Lite is not installed on this machine, so this ran only against the fake
+`ego-browser` stand-in.
+Tests: results URLs per engine, a chat test with the research team reading a
+DuckDuckGo results page through the stand-in, and the not-installed warning.

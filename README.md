@@ -117,6 +117,12 @@ session under `sessions/<id>/web/`.
 refuses queries that contain a secret, and asks before the first search (`a` allows
 searching for the session). Headless runs need `{"permissions":{"allow":["WebSearch"]}}`.
 `nova search status` and `nova search remove` show or forget the setup.
+Without any search key, `nova search set browser [--engine duckduckgo|brave|google]`
+makes WebSearch open the engine's results page in Ego Lite and read it as text
+(DuckDuckGo's plain HTML page by default). It needs Ego Lite installed; Nova still sees
+and screens every query, and approving the search covers opening that results page.
+Each searcher subagent uses its own Ego Lite task space, so parallel searches don't
+collide.
 Alternatively `nova search set native` uses Anthropic's own web search (no extra key,
 about $0.01 per search, charged to the session budget). The provider writes and runs
 those queries, so Nova cannot screen them. It is offered only with Anthropic models and

@@ -30,9 +30,13 @@ pub enum ProviderCommand {
 pub enum SearchCommand {
     /// Save a search API key (prompted, hidden) in the OS credential vault.
     Set {
-        /// `brave` (Brave Search API, screened by Nova) or `native` (the model
-        /// provider's own search; Anthropic models, teams without profile access).
+        /// `brave` (Brave Search API key), `browser` (Ego Lite reads a search engine's
+        /// results page; no key) or `native` (the model provider's own search; Anthropic
+        /// models, teams without profile access).
         backend: String,
+        /// Results page for `browser`: duckduckgo (default), brave or google.
+        #[arg(long)]
+        engine: Option<String>,
     },
     /// Show whether web search is set up.
     Status,
@@ -43,13 +47,14 @@ pub enum SearchCommand {
 pub fn search(root: &Path, command: SearchCommand) -> Result<String, String> {
     use harness_runtime::search;
     match command {
-        SearchCommand::Set { backend } if backend == "native" => {
+        SearchCommand::Set { backend, .. } if backend == "native" => {
             search::save(
                 root,
                 &search::SearchConfig {
                     backend,
                     endpoint: None,
                     key_env: None,
+                    engine: None,
                 },
             )?;
             Ok(
@@ -59,9 +64,37 @@ pub fn search(root: &Path, command: SearchCommand) -> Result<String, String> {
                     .into(),
             )
         }
-        SearchCommand::Set { backend } => {
+        SearchCommand::Set { backend, engine } if backend == "browser" => {
+            let engine = engine.unwrap_or_else(|| "duckduckgo".into());
+            if !search::ENGINES.contains(&engine.as_str()) {
+                return Err(format!(
+                    "--engine must be one of {}",
+                    search::ENGINES.join(", ")
+                ));
+            }
+            search::save(
+                root,
+                &search::SearchConfig {
+                    backend,
+                    endpoint: None,
+                    key_env: None,
+                    engine: Some(engine.clone()),
+                },
+            )?;
+            let installed = harness_runtime::browser::find().is_some();
+            Ok(format!(
+                "Web search now reads {engine} results pages in Ego Lite (no API key).{}",
+                if installed {
+                    ""
+                } else {
+                    " Ego Lite is not installed yet: install it so `ego-browser` is on PATH, or set \
+                     NOVA_EGO_BROWSER; until then WebSearch stays off."
+                }
+            ))
+        }
+        SearchCommand::Set { backend, .. } => {
             if backend != "brave" {
-                return Err("use `brave` or `native`".into());
+                return Err("use `brave`, `browser` or `native`".into());
             }
             let key = rpassword::prompt_password(
                 "Brave Search API key (hidden, saved in your OS credential vault): ",
@@ -75,11 +108,21 @@ pub fn search(root: &Path, command: SearchCommand) -> Result<String, String> {
                     backend,
                     endpoint: None,
                     key_env: None,
+                    engine: None,
                 },
             )?;
             Ok("Web search is set up. Chat now offers the WebSearch tool.".into())
         }
         SearchCommand::Status => Ok(match search::load(root) {
+            Some(config) if config.backend == "browser" => format!(
+                "Web search: {} results pages read in Ego Lite{}",
+                config.engine.as_deref().unwrap_or("duckduckgo"),
+                if harness_runtime::browser::find().is_some() {
+                    ""
+                } else {
+                    " (Ego Lite is not installed, so WebSearch is off)"
+                }
+            ),
             Some(config) => format!(
                 "Web search: {}{}",
                 config.backend,

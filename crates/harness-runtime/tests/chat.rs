@@ -1728,3 +1728,70 @@ async fn native_search_needs_an_anthropic_model() {
             .any(|w| w.contains("needs an Anthropic model"))
     );
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn browser_search_reads_a_results_page_in_ego_lite() {
+    let (port, seen) = fake(vec![
+        (call("WebSearch", json!({"query":"tokio tutorial"})), 0),
+        (say("Found leads."), 0),
+    ])
+    .await;
+    let f = fixture(port, "NOVA_CHAT_KEY_BROWSER_SEARCH").await;
+    std::fs::write(
+        f.data.join("search.json"),
+        json!({"backend":"browser","engine":"duckduckgo"}).to_string(),
+    )
+    .unwrap();
+    let mut opts = options(&f, true, None);
+    opts.team = Some("research".into()); // a team without the Browser tool still searches
+    opts.browser = Some(fake_ego(&f.data));
+    let mut session = ChatSession::open(opts, None).unwrap();
+    assert!(session.offered_tools().contains(&"web.search".to_owned()));
+    assert!(!session.offered_tools().contains(&"browser.run".to_owned()));
+    let mut ui = Ui {
+        answers: vec![Approval::Yes],
+        ..Ui::default()
+    };
+    session
+        .send("find tokio docs", &mut ui, idle())
+        .await
+        .unwrap();
+    assert_eq!(
+        ui.asked,
+        ["Search the web for \"tokio tutorial\"?"],
+        "one prompt, no browser prompt"
+    );
+    let scripts = std::fs::read_to_string(f.data.join("scripts.log")).unwrap();
+    assert!(
+        scripts.contains("https://html.duckduckgo.com/html/?q=tokio+tutorial"),
+        "{scripts}"
+    );
+    assert!(
+        scripts.contains("nova search "),
+        "its own task space: {scripts}"
+    );
+    let sent = seen.lock().unwrap()[1]["messages"].to_string();
+    assert!(
+        sent.contains("via=\\\"Ego Lite\\\"") && sent.contains("untrusted"),
+        "{sent}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn browser_search_without_ego_lite_is_off_with_a_warning() {
+    let f = fixture(1, "NOVA_CHAT_KEY_BROWSER_SEARCH_MISSING").await;
+    std::fs::write(
+        f.data.join("search.json"),
+        json!({"backend":"browser"}).to_string(),
+    )
+    .unwrap();
+    let session = ChatSession::open(options(&f, true, None), None).unwrap();
+    assert!(!session.offered_tools().contains(&"web.search".to_owned()));
+    assert!(
+        session
+            .warnings
+            .iter()
+            .any(|w| w.contains("Ego Lite, which is not installed"))
+    );
+}
