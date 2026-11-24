@@ -105,3 +105,17 @@ fn browser_needs_a_rule_or_the_user_even_when_trusted() {
         .is_err()
     );
 }
+
+#[test]
+fn closing_a_task_space_tells_ego_lite_whether_to_keep_pages() {
+    // Ego Lite 0.6.3 rejects completeTaskSpace without { keep } (checked on the real app).
+    let script = harness_runtime::browser::script(
+        "nova chat test",
+        &harness_runtime::browser::Action::Close,
+        std::path::Path::new("/tmp/x.png"),
+    );
+    assert!(
+        script.contains("await completeTaskSpace(task.name, { keep: false })"),
+        "{script}"
+    );
+}

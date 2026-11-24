@@ -1,0 +1,225 @@
+URL: https://html.duckduckgo.com/html/?q=rust+programming+language
+root
+  anchor [ref=1]
+  form
+  container
+    container
+      anchor [ref=2, loc=href:/html/, url=https://html.duckduckgo.com/html/]
+      form
+        container
+          textbox [ref=3, loc=css:input[name="q"]]
+            text "rust programming language"
+          button [ref=4, loc=css:input[name="b"]]
+        combobox [ref=5, loc=css:select[name="kl"]]
+          text "All Regions"
+        combobox [ref=6, loc=css:select[name="df"]]
+          text "Any Time"
+    container
+      heading
+        anchor [ref=7, url=https://en.wikipedia.org/wiki/Rust_(programming_language)]
+          text "Rust (programming language)"
+      container
+        anchor [ref=8, url=https://en.wikipedia.org/wiki/Rust_(programming_language)]
+          image
+        text "Rust is a general-purpose programming language that emphasizes performance, type safety, concurrency, and memory safety. Rust supports multiple programming paradigms. It was influenced by ideas from f..."
+        anchor [ref=9, url=https://en.wikipedia.org/wiki/Rust_(programming_language)]
+          text "More at"
+          text "Wikipedia"
+    container
+      container
+        heading
+          anchor [ref=10, url=https://rust-lang.org/]
+            text "Rust Programming Language"
+        container
+          anchor [ref=11, url=https://rust-lang.org/]
+            image
+          anchor [ref=12, url=https://rust-lang.org/]
+            text "rust-lang.org"
+        anchor [ref=13, url=https://rust-lang.org/]
+          text "Rust"
+          text "is a fast, reliable, and productive"
+          text "programming"
+          text "language"
+          text "that can run on embedded devices, web services, and more. Learn how to get started, why"
+          text "Rust"
+          text "is different, and what companies are using it in production."
+      container
+        heading
+          anchor [ref=14, url=https://en.wikipedia.org/wiki/Rust_(programming_language)]
+            text "Rust (programming language) - Wikipedia"
+        container
+          anchor [ref=15, url=https://en.wikipedia.org/wiki/Rust_(programming_language)]
+            image
+          anchor [ref=16, url=https://en.wikipedia.org/wiki/Rust_(programming_language)]
+            text "en.wikipedia.org/wiki/Rust_(programming_language)"
+        anchor [ref=17, url=https://en.wikipedia.org/wiki/Rust_(programming_language)]
+          text "Rust"
+          text "("
+          text "programming"
+          text "language"
+          text ") ..."
+          text "Rust"
+          text "is a general-purpose"
+          text "programming"
+          text "language"
+          text "that emphasizes performance, type safety, concurrency, and memory safety."
+          text "Rust"
+          text "supports multiple"
+          text "programming"
+          text "paradigms. It was influenced by ideas from functional"
+          text "programming"
+          text ", including immutability, higher-order functions, algebraic data types, and pattern matching."
+      container
+        heading
+          anchor [ref=18, url=https://rust-lang.org/tools/install/]
+            text "Install Rust - Rust Programming Language"
+        anchor [ref=19, url=https://rust-lang.org/tools/install/]
+          image
+        anchor [ref=20, url=https://rust-lang.org/tools/install/]
+          text "rust-lang.org/tools/install/"
+        anchor [ref=21, url=https://rust-lang.org/tools/install/]
+          text "A"
+          text "language"
+          text "empowering everyone to build reliable and efficient software."
+      container
+        heading
+          anchor [ref=22, url=https://doc.rust-lang.org/book/]
+            text "The Rust Programming Language"
+        anchor [ref=23, url=https://doc.rust-lang.org/book/]
+          image
+        anchor [ref=24, url=https://doc.rust-lang.org/book/]
+          text "doc.rust-lang.org/book/"
+        anchor [ref=25, url=https://doc.rust-lang.org/book/]
+          text "The"
+          text "Rust"
+          text "Programming"
+          text "Language"
+          text "by Steve Klabnik, Carol Nichols, and Chris Krycho, with contributions from the"
+          text "Rust"
+          text "Community This version of the text assumes you're using"
+          text "Rust"
+          text "1.98.0 (released 2026-08-20) or later with edition = "2024" in the Cargo.toml file of all projects to configure them to use"
+          text "Rust"
+          text "2024 Edition idioms."
+      container
+        heading
+          anchor [ref=26, url=https://www.w3schools.com/rust/]
+            text "Rust Tutorial - W3Schools"
+        anchor [ref=27, url=https://www.w3schools.com/rust/]
+          image
+        anchor [ref=28, url=https://www.w3schools.com/rust/]
+          text "www.w3schools.com/rust/"
+        anchor [ref=29, url=https://www.w3schools.com/rust/]
+          text "Rust"
+          text "is a popular"
+          text "programming"
+          text "language"
+          text "used to build everything from web servers to game engines."
+      container
+        heading
+          anchor [ref=30, url=https://www.geeksforgeeks.org/rust/introduction-to-rust-programming-language/]
+            text "Introduction to Rust Programming Language - GeeksforGeeks"
+        anchor [ref=31, url=https://www.geeksforgeeks.org/rust/introduction-to-rust-programming-language/]
+          image
+        anchor [ref=32, url=https://www.geeksforgeeks.org/rust/introduction-to-rust-programming-language/]
+          text "www.geeksforgeeks.org/rust/introduction-to-rust-programming-language/"
+        anchor [ref=33, url=https://www.geeksforgeeks.org/rust/introduction-to-rust-programming-language/]
+          text "Rust"
+          text "is using"
+          text "Rust"
+          text "which means that all the standard compiler libraries are written in"
+          text "rust"
+          text "; there is a bit of use of the C"
+          text "programming"
+          text "language"
+          text "but most of it is"
+          text "Rust"
+          text ". The big project of"
+          text "Rust"
+          text "is "servo", It is a project to write out the totally parallel layout engine like Gecko in Firefox or WebKit in Safari."
+      container
+        heading
+          anchor [ref=34, url=https://doc.rust-lang.org/rust-by-example/]
+            text "Introduction - Rust By Example"
+        anchor [ref=35, url=https://doc.rust-lang.org/rust-by-example/]
+          image
+        anchor [ref=36, url=https://doc.rust-lang.org/rust-by-example/]
+          text "doc.rust-lang.org/rust-by-example/"
+        anchor [ref=37, url=https://doc.rust-lang.org/rust-by-example/]
+          text "Rust"
+          text "by Example"
+          text "Rust"
+          text "is a modern systems"
+          text "programming"
+          text "language"
+          text "focusing on safety, speed, and concurrency. It accomplishes these goals by being memory safe without using garbage collection."
+          text "Rust"
+          text "by Example (RBE) is a collection of runnable examples that illustrate various"
+          text "Rust"
+          text "concepts and standard libraries."
+      container
+        heading
+          anchor [ref=38, url=https://www.w3schools.com/rust/rust_intro.php]
+            text "Introduction to Rust - W3Schools"
+        anchor [ref=39, url=https://www.w3schools.com/rust/rust_intro.php]
+          image
+        anchor [ref=40, url=https://www.w3schools.com/rust/rust_intro.php]
+          text "www.w3schools.com/rust/rust_intro.php"
+        anchor [ref=41, url=https://www.w3schools.com/rust/rust_intro.php]
+          text "Learn the basics of"
+          text "Rust"
+          text ", a modern"
+          text "programming"
+          text "language"
+          text "for performance, reliability, and safety. Compare"
+          text "Rust"
+          text "with C\\C++ and see how to get started with this tutorial."
+      container
+        heading
+          anchor [ref=42, url=https://learningrust.org/lessons/01-introduction]
+            text "What Is Rust? Beginner Guide · Learn Rust | LearningRust.org"
+        anchor [ref=43, url=https://learningrust.org/lessons/01-introduction]
+          image
+        anchor [ref=44, url=https://learningrust.org/lessons/01-introduction]
+          text "learningrust.org/lessons/01-introduction"
+        anchor [ref=45, url=https://learningrust.org/lessons/01-introduction]
+          text "What is"
+          text "Rust"
+          text "?"
+          text "Rust"
+          text "is a systems"
+          text "programming"
+          text "language"
+          text "that focuses on safety, concurrency, and performance. It began as a Mozilla Research project and is now governed independently by the"
+          text "Rust"
+          text "project and the"
+          text "Rust"
+          text "Foundation. It has topped Stack Overflow's annual developer survey as the most admired"
+          text "language"
+          text "for several years running."
+      container
+        heading
+          anchor [ref=46, url=https://en.wikipedia.org/wiki/Outline_of_the_Rust_programming_language]
+            text "Outline of the Rust programming language - Wikipedia"
+        anchor [ref=47, url=https://en.wikipedia.org/wiki/Outline_of_the_Rust_programming_language]
+          image
+        anchor [ref=48, url=https://en.wikipedia.org/wiki/Outline_of_the_Rust_programming_language]
+          text "en.wikipedia.org/wiki/Outline_of_the_Rust_programming_language"
+        anchor [ref=49, url=https://en.wikipedia.org/wiki/Outline_of_the_Rust_programming_language]
+          text "Rust"
+          text "is a multi-paradigm"
+          text "programming"
+          text "language"
+          text "emphasizing performance, memory safety, and concurrency."
+          text "Rust"
+          text "was initially developed by Graydon Hoare starting in 2006, later sponsored and maintained by Mozilla Research starting in 2009, and first publicly released in 2010, with version 1.0 released in 2015."
+      form
+        button [ref=50]
+          text "Next"
+      anchor [ref=51, loc=href:https://duckduckgo.com/feedback.html, url=https://duckduckgo.com/feedback.html]
+        text "Feedback"
+      table
+        table_row
+          table_cell
+
+

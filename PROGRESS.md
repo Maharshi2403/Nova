@@ -2198,3 +2198,19 @@ Ego Lite is not installed on this machine, so this ran only against the fake
 `ego-browser` stand-in.
 Tests: results URLs per engine, a chat test with the research team reading a
 DuckDuckGo results page through the stand-in, and the not-installed warning.
+
+## Ego Lite installed; browser search checked against the real app
+
+Ego Lite 0.6.3.17 (Apple Silicon DMG, notarized Developer ID "CITRO LABS PTE.
+LIMITED", accepted by Gatekeeper without removing quarantine) was installed to
+`/Applications/ego lite.app` at the user's request. Its onboarding installed
+`~/.local/bin/ego-browser` and an ego-browser skill under `~/.claude/skills` and
+`~/.agents/skills`. The search script Nova generates ran against the real app and read
+a real DuckDuckGo results page. Its snapshot is an accessibility tree (225 lines for 10
+results), so `search::condense_results` now turns it into numbered title/URL/snippet
+results, falling back to the raw page when nothing parses. The real snapshot is kept
+as `crates/harness-runtime/tests/fixtures/ddg_snapshot.txt` for the test.
+Fix found on the real app: Ego Lite 0.6.3 rejects `completeTaskSpace(name)` ("requires
+{ keep: boolean }"), so the Browser tool's `close` action failed. It now sends
+`completeTaskSpace(task.name, { keep: false })`, which closed a real task space. Every
+other helper the Browser tool calls exists in 0.6.3.17 (checked one by one).

@@ -188,3 +188,32 @@ fn results_pages_are_built_per_engine() {
             && shown.contains("WebFetch a page")
     );
 }
+
+#[test]
+fn a_real_duckduckgo_snapshot_condenses_to_numbered_results() {
+    let page = include_str!("fixtures/ddg_snapshot.txt");
+    let shown = search::condense_results(page).unwrap();
+    let first: Vec<&str> = shown.lines().take(6).collect();
+    assert_eq!(first[0], "1. Rust (programming language)", "{shown}");
+    assert_eq!(
+        first[1],
+        "   https://en.wikipedia.org/wiki/Rust_(programming_language)"
+    );
+    assert!(
+        first[2].contains("general-purpose programming language"),
+        "{shown}"
+    );
+    assert_eq!(first[3], "2. Rust Programming Language");
+    assert_eq!(first[4], "   https://rust-lang.org/");
+    assert!(
+        first[5].contains("fast, reliable, and productive"),
+        "{shown}"
+    );
+    assert!(
+        !shown.contains("duckduckgo.com"),
+        "engine links are dropped: {shown}"
+    );
+    assert!(!shown.contains("Next"), "{shown}");
+    assert!(shown.lines().count() < page.lines().count() / 3, "{shown}");
+    assert!(search::condense_results("URL: x\nroot\n  text \"nothing\"").is_none());
+}

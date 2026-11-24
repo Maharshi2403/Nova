@@ -216,7 +216,7 @@ pub fn script(space: &str, action: &Action, screenshot: &Path) -> String {
             js(&screenshot.to_string_lossy()),
             js(&screenshot.to_string_lossy())
         ),
-        Action::Close => "await completeTaskSpace(task.name)\ncliLog('Task space closed.')".into(),
+        Action::Close => "await completeTaskSpace(task.name, { keep: false })\ncliLog('Task space closed.')".into(),
         Action::Scroll { .. } => "cliLog('URL: ' + await js('location.href'))\ncliLog(await snapshotText({ scope: 'only_within_viewport' }))".into(),
         _ => "cliLog('URL: ' + await js('location.href'))\ncliLog(await snapshotText())".into(),
     };
