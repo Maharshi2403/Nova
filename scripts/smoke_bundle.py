@@ -19,9 +19,7 @@ def main() -> None:
     args = parser.parse_args()
     archive = args.archive
     if archive is None:
-        candidates = (
-            list(args.archive_dir.glob("nova-*.zip")) if args.archive_dir else []
-        )
+        candidates = list(args.archive_dir.glob("nova-*.zip")) if args.archive_dir else []
         assert len(candidates) == 1, "specify one native archive"
         archive = candidates[0]
     expected = archive.with_suffix(".zip.sha256").read_text().split()[0]

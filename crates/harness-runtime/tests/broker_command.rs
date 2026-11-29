@@ -328,12 +328,13 @@ async fn simple_command_runs_as_argv() {
         b.normalize_request(&request).unwrap().arguments["argv"],
         json!(["printf", ";|$HOME"])
     );
+    // Shell syntax runs through `sh` (Unix only).
+    #[cfg(unix)]
     for command in ["echo $HOME", "echo `id`", "echo $(id)", "printf x > out"] {
         let request = ToolRequest {
             tool: "cmd.run".into(),
             arguments: json!({"command":command}).as_object().unwrap().clone(),
         };
-        #[cfg(unix)]
         assert_eq!(
             b.normalize_request(&request).unwrap().arguments["argv"][0],
             "sh"

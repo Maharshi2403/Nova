@@ -33,32 +33,14 @@ pub enum Key {
     Paste(String),
 }
 
-static ORIGINAL: OnceLock<Mutex<Option<libc::termios>>> = OnceLock::new();
-
 /// Raw mode: no echo, no line buffering, no signals (Ctrl-C arrives as a key).
 /// Output processing stays on so `\n` still returns the carriage.
 pub struct RawMode;
 
 impl RawMode {
     pub fn enable() -> Option<Self> {
-        // SAFETY: tcgetattr/tcsetattr on stdin with a zeroed, then filled, termios.
-        unsafe {
-            let mut term: libc::termios = std::mem::zeroed();
-            if libc::tcgetattr(libc::STDIN_FILENO, &mut term) != 0 {
-                return None;
-            }
-            let slot = ORIGINAL.get_or_init(|| Mutex::new(None));
-            slot.lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get_or_insert(term);
-            let mut raw = term;
-            raw.c_lflag &= !(libc::ICANON | libc::ECHO | libc::ISIG | libc::IEXTEN);
-            raw.c_iflag &= !(libc::IXON | libc::ICRNL);
-            raw.c_cc[libc::VMIN] = 1;
-            raw.c_cc[libc::VTIME] = 0;
-            if libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &raw) != 0 {
-                return None;
-            }
+        if !platform::enable_raw() {
+            return None;
         }
         print!("\x1b[?2004h"); // bracketed paste
         let _ = std::io::stdout().flush();
@@ -79,28 +61,137 @@ impl Drop for RawMode {
 
 /// Put the terminal back as it was (safe to call more than once).
 pub fn restore() {
-    if let Some(slot) = ORIGINAL.get()
-        && let Some(term) = *slot.lock().unwrap_or_else(|e| e.into_inner())
-    {
+    if platform::saved() {
         print!("\x1b[?2004l");
         let _ = std::io::stdout().flush();
-        // SAFETY: restoring the attributes captured by `RawMode::enable`.
-        unsafe {
-            libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &term);
-        }
+        platform::restore();
     }
 }
 
 /// Terminal columns (80 when unknown).
 pub fn width() -> usize {
-    // SAFETY: TIOCGWINSZ fills a winsize struct for the stdout terminal.
-    unsafe {
-        let mut size: libc::winsize = std::mem::zeroed();
-        if libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut size) == 0 && size.ws_col > 0 {
-            return usize::from(size.ws_col);
+    platform::width().filter(|w| *w > 0).unwrap_or(80)
+}
+
+#[cfg(unix)]
+mod platform {
+    use super::{Mutex, OnceLock};
+
+    static ORIGINAL: OnceLock<Mutex<Option<libc::termios>>> = OnceLock::new();
+
+    pub fn enable_raw() -> bool {
+        // SAFETY: tcgetattr/tcsetattr on stdin with a zeroed, then filled, termios.
+        unsafe {
+            let mut term: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(libc::STDIN_FILENO, &mut term) != 0 {
+                return false;
+            }
+            let slot = ORIGINAL.get_or_init(|| Mutex::new(None));
+            slot.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_or_insert(term);
+            let mut raw = term;
+            raw.c_lflag &= !(libc::ICANON | libc::ECHO | libc::ISIG | libc::IEXTEN);
+            raw.c_iflag &= !(libc::IXON | libc::ICRNL);
+            raw.c_cc[libc::VMIN] = 1;
+            raw.c_cc[libc::VTIME] = 0;
+            libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &raw) == 0
         }
     }
-    80
+
+    pub fn saved() -> bool {
+        ORIGINAL
+            .get()
+            .is_some_and(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).is_some())
+    }
+
+    pub fn restore() {
+        if let Some(slot) = ORIGINAL.get()
+            && let Some(term) = *slot.lock().unwrap_or_else(|e| e.into_inner())
+        {
+            // SAFETY: restoring the attributes captured by `enable_raw`.
+            unsafe {
+                libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &term);
+            }
+        }
+    }
+
+    pub fn width() -> Option<usize> {
+        // SAFETY: TIOCGWINSZ fills a winsize struct for the stdout terminal.
+        unsafe {
+            let mut size: libc::winsize = std::mem::zeroed();
+            (libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut size) == 0)
+                .then_some(usize::from(size.ws_col))
+        }
+    }
+}
+
+/// Windows console: the same raw mode through console modes. Keys arrive as VT
+/// sequences (`ENABLE_VIRTUAL_TERMINAL_INPUT`), so one decoder serves both platforms.
+#[cfg(windows)]
+mod platform {
+    use super::{Mutex, OnceLock};
+    use windows_sys::Win32::System::Console::{
+        CONSOLE_MODE, CONSOLE_SCREEN_BUFFER_INFO, ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT,
+        ENABLE_PROCESSED_INPUT, ENABLE_PROCESSED_OUTPUT, ENABLE_VIRTUAL_TERMINAL_INPUT,
+        ENABLE_VIRTUAL_TERMINAL_PROCESSING, GetConsoleMode, GetConsoleScreenBufferInfo,
+        GetStdHandle, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleMode,
+    };
+
+    /// Input and output modes before raw mode.
+    static ORIGINAL: OnceLock<Mutex<Option<(CONSOLE_MODE, CONSOLE_MODE)>>> = OnceLock::new();
+
+    pub fn enable_raw() -> bool {
+        // SAFETY: console mode calls on the process's own standard handles.
+        unsafe {
+            let (input, output) = (
+                GetStdHandle(STD_INPUT_HANDLE),
+                GetStdHandle(STD_OUTPUT_HANDLE),
+            );
+            let (mut in_mode, mut out_mode) = (0, 0);
+            if GetConsoleMode(input, &mut in_mode) == 0
+                || GetConsoleMode(output, &mut out_mode) == 0
+            {
+                return false;
+            }
+            let slot = ORIGINAL.get_or_init(|| Mutex::new(None));
+            slot.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_or_insert((in_mode, out_mode));
+            let raw_in = (in_mode
+                & !(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_PROCESSED_INPUT))
+                | ENABLE_VIRTUAL_TERMINAL_INPUT;
+            let raw_out = out_mode | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING;
+            SetConsoleMode(input, raw_in) != 0 && SetConsoleMode(output, raw_out) != 0
+        }
+    }
+
+    pub fn saved() -> bool {
+        ORIGINAL
+            .get()
+            .is_some_and(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).is_some())
+    }
+
+    pub fn restore() {
+        if let Some(slot) = ORIGINAL.get()
+            && let Some((in_mode, out_mode)) = *slot.lock().unwrap_or_else(|e| e.into_inner())
+        {
+            // SAFETY: restoring the modes captured by `enable_raw`.
+            unsafe {
+                SetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), in_mode);
+                SetConsoleMode(GetStdHandle(STD_OUTPUT_HANDLE), out_mode);
+            }
+        }
+    }
+
+    pub fn width() -> Option<usize> {
+        // SAFETY: fills a screen buffer info struct for the stdout console.
+        unsafe {
+            let mut info: CONSOLE_SCREEN_BUFFER_INFO = std::mem::zeroed();
+            (GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &mut info) != 0)
+                .then(|| usize::try_from(info.srWindow.Right - info.srWindow.Left + 1).unwrap_or(0))
+        }
+    }
 }
 
 /// Keyboard input decoded from the single stdin reader thread.

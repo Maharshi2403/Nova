@@ -426,6 +426,7 @@ async fn resume_restores_transcript() {
 }
 
 /// A stand-in for Ego Lite's `ego-browser nodejs`: logs each script, reports a page.
+#[cfg(unix)]
 fn fake_ego(dir: &std::path::Path) -> PathBuf {
     let program = dir.join("ego-browser");
     std::fs::write(
