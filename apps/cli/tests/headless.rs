@@ -81,8 +81,7 @@ fn headless_json_schema_stable() {
         "providers":[{"id":"fake","kind":"compatible","base_url":format!("http://127.0.0.1:{port}/v1"),
             "credential":{"source":"environment","variable":"NOVA_HEADLESS_KEY"}}],
         "models":[model("small","low"), model("mid","medium"), model("large","high")],
-        "routes":{},"python":python(),
-        "run_cap_microdollars":5000000,"daily_cap_microdollars":10000000
+        "routes":{},"python":python()
     }).to_string()).unwrap()
     };
     let run = |format: &str| {
@@ -144,6 +143,14 @@ fn headless_json_schema_stable() {
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
+    // Agent observability events are interleaved; the rest of the stream is unchanged.
+    let agent = |l: &Value| l["type"] == "system" && l["subtype"] == "agent";
+    let usage: Vec<&Value> = lines.iter().filter(|l| agent(l)).collect();
+    assert_eq!(usage.len(), 2, "one lead usage event per model turn");
+    assert_eq!(usage[0]["event"], "usage");
+    assert_eq!(usage[0]["id"], "lead");
+    assert!(usage[1]["turns"].as_u64().unwrap() >= 2);
+    let lines: Vec<Value> = lines.into_iter().filter(|l| !agent(l)).collect();
     let kinds: Vec<_> = lines
         .iter()
         .map(|l| l["type"].as_str().unwrap().to_owned())
@@ -182,8 +189,7 @@ fn chat_repl_reads_messages_and_slash_commands() {
         "providers":[{"id":"fake","kind":"compatible","base_url":format!("http://127.0.0.1:{port}/v1"),
             "credential":{"source":"environment","variable":"NOVA_REPL_KEY"}}],
         "models":[model("small","low"), model("mid","medium"), model("large","high")],
-        "routes":{},"python":python(),
-        "run_cap_microdollars":5000000,"daily_cap_microdollars":10000000
+        "routes":{},"python":python()
     }).to_string()).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_nova"))
         .args(["--daemon-dir", data.to_str().unwrap(), "chat"])

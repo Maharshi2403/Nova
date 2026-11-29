@@ -33,7 +33,6 @@ def _start(provider: str = "mock") -> Envelope:
             "max_tool_calls": 5,
             "max_output_tokens": 100,
             "timeout_seconds": 10,
-            "cost_cap_usd": 0.0,
         },
     )
 

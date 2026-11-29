@@ -1,6 +1,6 @@
 [package]
 name = "harness-runtime"
-description = "AI Harness scheduler, worker management and budgets"
+description = "AI Harness scheduler, worker management and usage accounting"
 edition.workspace = true
 version.workspace = true
 license.workspace = true

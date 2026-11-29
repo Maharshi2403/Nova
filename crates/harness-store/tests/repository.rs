@@ -19,7 +19,7 @@ fn spec(id: &str, deps: &[&str]) -> TaskSpec {
         "dependencies": [],
         "candidate_paths": ["api/orders.py"],
         "acceptance": [{"kind": "assertion", "description": "quantity <= 0 yields HTTP 400"}],
-        "limits": {"max_tool_calls": 20, "max_output_tokens": 3000, "timeout_seconds": 180, "cost_cap_usd": 0.2}
+        "limits": {"max_tool_calls": 20, "max_output_tokens": 3000, "timeout_seconds": 180}
     });
     v["dependencies"] = deps.iter().map(|d| serde_json::json!(d)).collect();
     serde_json::from_value(v).unwrap()

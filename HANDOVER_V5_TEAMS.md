@@ -104,8 +104,11 @@ roles: [searcher, critic, synthesizer]        # agents/ files the lead may spawn
 profile: []                                   # any of: about, resume, learning
 checker: citations                            # none | tests | citations | grounding
 tier: main                                    # lead tier: fast | main | strong
-budget_usd: 1.00                              # default per-message cap; the session cap still applies
 ```
+
+**2026-11-29:** spend caps were removed (see `PROGRESS.md`). Cost is estimated and
+reported only; `budget_usd`, session/run/daily caps and subagent dollar carving no
+longer exist. References to them below are history.
 
 Lookup order: `.nova/teams` > `~/.nova/teams` > built-in. Built-ins live in
 `crates/harness-runtime/teams/<name>/` and are embedded with `include_str!`. A team's

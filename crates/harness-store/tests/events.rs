@@ -12,7 +12,7 @@ fn spec(id: &str) -> TaskSpec {
         "agent_priority": 60, "manual_priority": null,
         "dependencies": [], "candidate_paths": [],
         "acceptance": [{"kind": "assertion", "description": "quantity <= 0 yields HTTP 400"}],
-        "limits": {"max_tool_calls": 20, "max_output_tokens": 3000, "timeout_seconds": 180, "cost_cap_usd": 0.2}
+        "limits": {"max_tool_calls": 20, "max_output_tokens": 3000, "timeout_seconds": 180}
     }))
     .unwrap()
 }

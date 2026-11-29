@@ -47,7 +47,7 @@ async fn execute_rejects_caller_interpreter() {
 }
 
 #[tokio::test]
-async fn request_cap_cannot_exceed_saved_cap() {
+async fn execute_rejects_removed_spend_cap_fields() {
     let (data, store, _repo) = fixture().await;
     let app = harness_daemon::api_router_with_settings(
         TOKEN.into(),
@@ -55,21 +55,28 @@ async fn request_cap_cannot_exceed_saved_cap() {
         None,
         data.path().to_path_buf(),
     );
-    let request = |cap: u64| {
+    let request = |body: serde_json::Value| {
         local(Request::post("/v1/runs/missing/execute"))
             .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(
-                json!({"allowed_test_commands":[],"concurrency":1,"run_cap_microdollars":cap})
-                    .to_string(),
-            ))
+            .body(Body::from(body.to_string()))
             .unwrap()
     };
     assert_eq!(
-        send(&app, request(5_000_001)).await.0,
+        send(
+            &app,
+            request(json!({"allowed_test_commands":[],"concurrency":1,"run_cap_microdollars":1}))
+        )
+        .await
+        .0,
         StatusCode::UNPROCESSABLE_ENTITY
     );
     assert_eq!(
-        send(&app, request(4_000_000)).await.0,
+        send(
+            &app,
+            request(json!({"allowed_test_commands":[],"concurrency":1}))
+        )
+        .await
+        .0,
         StatusCode::NOT_FOUND
     );
 }
@@ -228,8 +235,7 @@ fn valid_plan(project_id: &str) -> Value {
             "limits": {
                 "max_tool_calls": 1,
                 "max_output_tokens": 1,
-                "timeout_seconds": 30,
-                "cost_cap_usd": 0.0
+                "timeout_seconds": 30
             }
         }]
     })

@@ -39,7 +39,6 @@ struct Acceptance: Codable {
 }
 struct Limits: Codable {
   let max_tool_calls, max_output_tokens, timeout_seconds: Int
-  let cost_cap_usd: Double
 }
 struct PlanRecord: Decodable {
   let version: Int
@@ -81,7 +80,6 @@ struct Settings: Decodable {
   let providers: [ProviderItem]
   let models: [ModelItem]
   let routes: [String: String]
-  let run_cap_usd, daily_cap_usd: Double
 }
 struct EventItem: Decodable, Identifiable {
   var id: Int { sequence }
@@ -549,7 +547,7 @@ struct ProviderKeyForm: View {
 struct TaskDraft: Identifiable {
   var id = "task-" + UUID().uuidString.lowercased().prefix(8), title = "", description = "",
     paths = "", arguments = "", useCase = "coding", complexity = "medium",
-    risk = "low", cost = 0.5, sequential = true
+    risk = "low", sequential = true
   var argv: [String] { arguments.components(separatedBy: "\n").filter { !$0.isEmpty } }
   var scope: [String] {
     paths.components(separatedBy: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter {
@@ -557,8 +555,7 @@ struct TaskDraft: Identifiable {
     }
   }
   var valid: Bool {
-    title.count >= 3 && description.count >= 10 && !scope.isEmpty && !argv.isEmpty && cost > 0
-      && cost.isFinite
+    title.count >= 3 && description.count >= 10 && !scope.isEmpty && !argv.isEmpty
   }
   func proposal(previous: String?) -> [String: Any] {
     [
@@ -566,10 +563,7 @@ struct TaskDraft: Identifiable {
       "complexity": complexity, "risk": risk, "agent_priority": 50, "manual_priority": NSNull(),
       "dependencies": sequential ? previous.map { [$0] } ?? [] : [], "candidate_paths": scope,
       "acceptance": [["kind": "test", "command": argv]],
-      "limits": [
-        "max_tool_calls": 100, "max_output_tokens": 16000, "timeout_seconds": 900,
-        "cost_cap_usd": cost,
-      ],
+      "limits": ["max_tool_calls": 100, "max_output_tokens": 16000, "timeout_seconds": 900],
     ]
   }
 }
@@ -697,8 +691,6 @@ struct PlanForm: View {
             .caption2
           ).foregroundStyle(.secondary)
           Text("Literal arguments; no shell quoting.").font(.caption2).foregroundStyle(.secondary)
-          TextField("Spend cap (USD)", value: $drafts[selected].cost, format: .number)
-            .textFieldStyle(.roundedBorder)
           if selected > 0 {
             Toggle("Run after previous task", isOn: $drafts[selected].sequential).font(.caption)
           }
@@ -788,8 +780,6 @@ struct ExecuteReview: View {
                 }
                 Text(task.description).font(.caption2).foregroundStyle(.secondary).lineLimit(4)
                 Text("May edit: \(task.candidate_paths.joined(separator: ", "))").font(.caption2)
-                Text(String(format: "Task spend cap $%.2f", task.limits.cost_cap_usd)).font(
-                  .caption)
                 ForEach(Array(task.acceptance.enumerated()), id: \.offset) { criterion in
                   Text(
                     criterion.element.command.map { argvText($0) } ?? criterion.element.description
@@ -801,12 +791,8 @@ struct ExecuteReview: View {
           }.frame(maxWidth: .infinity, alignment: .leading)
         }.frame(maxHeight: 280)
       }
-      Text(
-        String(
-          format:
-            "Saved run cap $%.2f · Daily cap $%.2f. Estimated pricing can differ from provider billing.",
-          model.settings?.run_cap_usd ?? 5, model.settings?.daily_cap_usd ?? 10)
-      ).font(.caption).foregroundStyle(.secondary)
+      Text("Spend is estimated and shown per call; it never stops a run. Estimated pricing can differ from provider billing.")
+        .font(.caption).foregroundStyle(.secondary)
       Toggle("I authorize these exact test commands and this execution mode", isOn: $acknowledged)
       if live && !(model.settings?.models.contains { $0.ready } ?? false) {
         Text("No ready model. Add verified pricing/capabilities in Models before live execution.")

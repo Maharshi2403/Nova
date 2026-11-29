@@ -45,8 +45,6 @@ pub struct Team {
     pub roles: Vec<AgentDefinition>,
     pub checker: Checker,
     pub tier: ModelTier,
-    /// Most one user message may spend, in USD (the session cap still applies).
-    pub budget_usd: Option<f64>,
     /// Words and phrases the router matches against a first message.
     pub keywords: Vec<String>,
     /// Where it came from: `built-in`, or the folder.
@@ -161,8 +159,9 @@ pub fn parse(team_md: &str, roles: &[(String, String)], source: &str) -> Result<
         checker: Option<String>,
         #[serde(default)]
         tier: Option<String>,
-        #[serde(default)]
-        budget_usd: Option<f64>,
+        /// Spend caps were removed; older team files may still name one. Ignored.
+        #[serde(default, rename = "budget_usd")]
+        _budget_usd: serde::de::IgnoredAny,
         #[serde(default)]
         keywords: Vec<String>,
     }
@@ -210,11 +209,6 @@ pub fn parse(team_md: &str, roles: &[(String, String)], source: &str) -> Result<
         Some("strong") => ModelTier::Strong,
         Some(other) => return Err(format!("unknown tier {other:?}")),
     };
-    if let Some(budget) = front.budget_usd
-        && (!budget.is_finite() || budget <= 0.0)
-    {
-        return Err("budget_usd must be a positive number".into());
-    }
     if roles.len() > MAX_ROLES {
         return Err(format!("a team has at most {MAX_ROLES} roles"));
     }
@@ -236,7 +230,6 @@ pub fn parse(team_md: &str, roles: &[(String, String)], source: &str) -> Result<
         roles: parsed,
         checker,
         tier,
-        budget_usd: front.budget_usd,
         keywords: front
             .keywords
             .into_iter()

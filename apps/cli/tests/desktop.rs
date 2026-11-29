@@ -170,7 +170,7 @@ fn verify_workflow(snapshot: bool) {
         "-c",
         "from pathlib import Path; assert Path('output.txt').read_text().strip() == 'Mock task desktop-task'; assert Path('README.md').read_text().strip() == 'fixture'"
     ]);
-    let plan = json!({"schema_version":"1.0","project_id":project["id"],"idea":"Create a disposable desktop fixture","requirements":["Write the expected fixture"],"assumptions":[],"architecture":{"recommended":"A single disposable fixture file","alternatives":[],"risks":[]},"tasks":[{"id":"desktop-task","title":"Create fixture file","description":"Write the expected synthetic fixture file.","use_case":"coding","complexity":"low","risk":"low","agent_priority":50,"manual_priority":null,"dependencies":[],"candidate_paths":["output.txt"],"acceptance":[{"kind":"test","command":command}],"limits":{"max_tool_calls":4,"max_output_tokens":1000,"timeout_seconds":30,"cost_cap_usd":0.01}}]});
+    let plan = json!({"schema_version":"1.0","project_id":project["id"],"idea":"Create a disposable desktop fixture","requirements":["Write the expected fixture"],"assumptions":[],"architecture":{"recommended":"A single disposable fixture file","alternatives":[],"risks":[]},"tasks":[{"id":"desktop-task","title":"Create fixture file","description":"Write the expected synthetic fixture file.","use_case":"coding","complexity":"low","risk":"low","agent_priority":50,"manual_priority":null,"dependencies":[],"candidate_paths":["output.txt"],"acceptance":[{"kind":"test","command":command}],"limits":{"max_tool_calls":4,"max_output_tokens":1000,"timeout_seconds":30}}]});
     let draft = call(&state, json!({"op":"create_plan","plan":plan}));
     let run = draft["run"]["id"].as_str().unwrap();
     let denied = request(

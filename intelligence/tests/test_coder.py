@@ -75,7 +75,6 @@ def exercise(
         max_model_turns=max_model_turns,
         max_output_tokens=budget if task_budget is None else task_budget,
         timeout_seconds=10,
-        cost_cap_usd=1,
     )
     asyncio.run(code_task(assignment, provider, tool, lambda k, p: events.append((k, p))))
     return calls, events, provider
@@ -97,18 +96,18 @@ def test_live_coder_spend_denied_before_any_provider_call() -> None:
     assert events[-1][0] == "failed"
 
 
-def test_live_coder_can_use_task_turn_budget_beyond_sixteen() -> None:
+def test_live_coder_can_use_task_turn_limit_beyond_sixteen() -> None:
     calls, events, provider = exercise(reads=17, max_tool_calls=18)
     assert len(provider.calls) == 18
     assert calls.count("repo.read") == 17
     assert events[-1][0] == "completed"
 
 
-def test_coder_ends_cleanly_on_turn_budget() -> None:
+def test_coder_ends_cleanly_on_turn_limit() -> None:
     calls, events, provider = exercise(reads=2, max_tool_calls=10, max_model_turns=1)
     assert len(provider.calls) == 1
     assert calls.count("repo.read") == 1
-    assert events[-1] == ("failed", {"reason": "turn budget exhausted", "retryable": True})
+    assert events[-1] == ("failed", {"reason": "turn limit reached", "retryable": True})
     assert "final model turn" in provider.calls[0]["messages"][1]["content"].lower()
 
 

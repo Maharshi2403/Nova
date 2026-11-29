@@ -32,7 +32,7 @@ const PLAN: &str = r#"{
     "dependencies": [],
     "candidate_paths": ["output.txt"],
     "acceptance": [{"kind": "test", "command": ["git", "--version"]}],
-    "limits": {"max_tool_calls": 1, "max_output_tokens": 1, "timeout_seconds": 30, "cost_cap_usd": 0.0}
+    "limits": {"max_tool_calls": 1, "max_output_tokens": 1, "timeout_seconds": 30}
   }]
 }"#;
 

@@ -114,7 +114,6 @@ async fn fixture() -> Fixture {
                 max_tool_calls: 1,
                 max_output_tokens: 1,
                 timeout_seconds: 30,
-                cost_cap_usd: 0.0,
             },
         },
         state: TaskState::Reviewing,

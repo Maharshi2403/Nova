@@ -328,7 +328,7 @@ impl Store {
         Ok((bytes as u64).div_ceil(3))
     }
     /// Persist worst-case usage before dispatch. Interrupted calls retain the full
-    /// reservation, so restoring a broker never restores spent budget.
+    /// reservation, so restoring a broker never forgets estimated spend.
     pub async fn reserve_agent_call(
         &self,
         id: &str,

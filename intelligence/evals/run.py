@@ -229,14 +229,10 @@ def run_suite(
     *,
     mode: str = "scripted",
     settings_dir: Path | None = None,
-    task_cap: float = 0.5,
-    daily_cap: float = 2.0,
     authorize_live: bool = False,
 ) -> dict[str, Any]:
     if mode not in ("scripted", "live"):
         raise ValueError("unknown eval mode")
-    if not 0 < task_cap <= 0.5 or not 0 < daily_cap <= 2 or task_cap > daily_cap:
-        raise ValueError("eval caps require task <= $0.50 and daily <= $2")
     if mode == "live" and not authorize_live:
         raise ValueError("live evaluations require explicit authorization")
     suffix = ".exe" if os.name == "nt" else ""
@@ -303,7 +299,6 @@ def run_suite(
                     )
                 shutil.copyfile(settings_dir / "providers.json", data / "providers.json")
             invoke("config", "set", "python", sys.executable)
-            invoke("budget", "set", "--run", str(task_cap), "--daily", str(daily_cap))
             daemon = subprocess.Popen(
                 [str(daemon_bin), "--data-dir", str(data)],
                 env=env,
@@ -367,7 +362,6 @@ def run_suite(
                                     "max_tool_calls": 30,
                                     "max_output_tokens": 10000,
                                     "timeout_seconds": 120,
-                                    "cost_cap_usd": task_cap,
                                 },
                             }
                         ],
@@ -384,10 +378,6 @@ def run_suite(
                         "--live",
                         "--concurrency",
                         "1",
-                        "--run-cap",
-                        str(task_cap),
-                        "--daily-cap",
-                        str(daily_cap),
                     )
                     deadline = time.monotonic() + 150
                     while True:
@@ -468,15 +458,7 @@ def main() -> None:
     parser.add_argument("--mode", choices=["scripted", "live"], default="scripted")
     parser.add_argument("--authorize-live", action="store_true")
     parser.add_argument("--settings-dir", type=Path)
-    parser.add_argument("--task-cap", type=float, default=0.5)
-    parser.add_argument("--daily-cap", type=float, default=2.0)
     args = parser.parse_args()
-    if (
-        not 0 < args.task_cap <= 0.5
-        or not 0 < args.daily_cap <= 2
-        or args.task_cap > args.daily_cap
-    ):
-        parser.error("caps must be positive, task <= $0.50 and daily <= $2, task <= daily")
     if args.mode == "live" and not args.authorize_live:
         parser.error("live evaluations require explicit --authorize-live")
     selected = [case for case in cases() if not args.case or case.name in args.case]
@@ -487,8 +469,6 @@ def main() -> None:
         selected,
         mode=args.mode,
         settings_dir=args.settings_dir,
-        task_cap=args.task_cap,
-        daily_cap=args.daily_cap,
         authorize_live=args.authorize_live,
     )
     if args.baseline:

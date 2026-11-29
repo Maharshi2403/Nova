@@ -2214,3 +2214,88 @@ Fix found on the real app: Ego Lite 0.6.3 rejects `completeTaskSpace(name)` ("re
 { keep: boolean }"), so the Browser tool's `close` action failed. It now sends
 `completeTaskSpace(task.name, { keep: false })`, which closed a real task space. Every
 other helper the Browser tool calls exists in 0.6.3.17 (checked one by one).
+
+## Spend caps removed (2026-11-29)
+
+The user asked for the budget concept to go: cost was meant for estimation, never for
+stopping agents. Nova still prices every model call (worst case up front, settled to
+the measured cost), records `usage_records`, and shows spend, but nothing denies or
+stops work for cost any more.
+
+Removed: the config `budget:` section, `nova budget set`, `nova execute --run-cap/--daily-cap`,
+the execute API's `run_cap_microdollars`/`daily_cap_microdollars`, saved run/daily caps,
+`LiveConfig` caps, task `cost_cap_usd` (plan schema, `TaskLimits`, `StartTask`), the
+supervisor's reported-cost stop, the live broker's task spend cap and "unaffordable
+escalation" stop, team `budget_usd`, subagent/reviewer dollar carving (`carve_budget`),
+the pre-dispatch `budget_reservations` table (dropped by migration 0016) and its
+settlement, the `budget` dispatch module and `StoreError::BudgetDenied` (now
+`DispatchDenied`, kept for the run dispatch gate). The desktop app no longer shows or
+edits spend caps.
+
+Kept: output-token, tool-call, model-turn and timeout limits. They bound runaway loops,
+not spend; their messages now say "limit" (`turn limit reached`, `output token limit
+reached`, `SuperviseError::LimitExceeded`). Subagents still get a quarter of the parent's
+remaining output tokens (`OUTPUT_FRACTION`).
+
+Compatibility: older `budget:` config sections, saved caps in `providers.json`, stored
+plans with `cost_cap_usd` and team files with `budget_usd` still load; the values are
+ignored. The live eval runner lost `--task-cap/--daily-cap` since Nova no longer
+enforces them; `answers.py --max-usd` still skips judging over-cost answers.
+
+Tests: `cargo test --workspace` 518 passed; pytest 237 passed; ruff, mypy, clippy and
+fmt clean; offline evals and the offline demo (5 tasks, fault, cancel) pass. New tests
+cover legacy `cost_cap_usd`/`budget:`/saved caps/`budget_usd` loading, estimated spend
+never stopping a coder (`live_e2e::estimated_spend_never_stops_a_coder`), the
+supervisor ignoring reported cost, and the API rejecting the removed cap fields.
+
+## Agent dashboard and 32 parallel subagents (2026-11-29)
+
+The user wanted every agent's activity visible on the CLI and up to 32 agents in
+parallel for every built-in team, with real parallel coding for the dev team.
+
+- `observe::AgentEvent`: one typed event stream (spawned, running, turn, said, tool,
+  tool_done, usage, finished, merged) for the lead and every chat subagent, through new
+  `ChatUi::agent_event` and per-agent `agent_delta_sink` hooks. `--output-format
+  stream-json` emits them as `{"type":"system","subtype":"agent",...}`.
+- `nova chat` dashboard (`apps/cli/src/dashboard.rs`, ratatui 0.29 drawing with
+  Nova's own key reader): run header and progress bar, live agent grid, selected-agent
+  detail with context gauge, worktree/merge state and log, approval modal naming the
+  agent. After each message the lead's calls, answer and an agents table go to
+  scrollback; `/agents` repeats the table. `--plain`/`NOVA_PLAIN=1` keep the old view.
+- Limits: `MAX_BATCH` and `MAX_CONCURRENT` are 32 (chat and daemon Task). Chat
+  children get a fixed allowance (200 tool calls, 64k output tokens, 30 min) instead
+  of a share of the lead's output tokens. Labels are unique per session (`explore#7`).
+- Parallel writers (`chat_worktrees`): in a git repository top, a batch with more than
+  one child gives each writer a detached worktree of a snapshot commit of the checkout
+  (taken through a temporary index, so uncommitted and untracked files are included
+  and the user's index is untouched). Afterwards each writer's changes are applied to
+  the checkout in batch order with `git apply`; one that no longer applies is kept on
+  `nova/<session>/<agent>` and the lead is told. Outside git, parallel children stay
+  read-only. Ignored files (node_modules, target, .venv) are not in the worktrees, so a
+  child's tests there may lack them. The daemon's Task path still runs parallel
+  children read-only.
+- Prompts: the Task tool description and the dev team now describe parallel writers.
+
+Tests: dashboard rendering with 32 agents, approval modal answered by keys, streamed
+text as live activity; worktree snapshot/merge/conflict/cleanup; chat batches of 32,
+three parallel writers merged into the checkout with uncommitted work preserved, two
+conflicting writers with one kept on a branch; headless stream-json agent events.
+A pty smoke run of the real binary showed the dashboard taking over the screen, then
+restoring it with the recap. `cargo test --workspace` 529 passed, pytest 237 passed.
+
+## Interactive model picker (2026-11-29)
+
+`/model` and `/models` with no id open a full-screen picker (`apps/cli/src/model_picker.rs`)
+over every model of every connected provider: grouped by provider in connection order,
+ready models first, live text filter, non-chat models (image, audio, embeddings) behind
+Tab, current model marked. Enter on a ready model switches the session and asks whether
+to also save it as the route for the team's use case. Enter on a model that needs
+metadata opens a form (context window, max output, input/output price, tool calling,
+tier); valid values are saved through the same `providers::save_model` path as
+`nova models configure` and the model is selected. `nova models pick` runs the picker
+outside chat and sets the default for every team or one. Previously `/model` only
+printed the current id and `/models` did not exist, so models of a second provider were
+invisible in chat; the user's DeepSeek models were connected but had no metadata.
+Tests: grouping/order/filter, selection, the setup form saving a ready row, invalid
+values explained; a pty run of the real binary picked an unconfigured DeepSeek model,
+filled the form and switched the session. `cargo test --workspace` 537 passed.

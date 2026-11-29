@@ -9,7 +9,6 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, S
 
 pub mod agents;
 pub mod approvals;
-pub mod budgets;
 pub mod dashboard;
 pub mod execution;
 pub mod git_artifacts;
@@ -25,8 +24,8 @@ static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
-    #[error("budget denied: {0}")]
-    BudgetDenied(&'static str),
+    #[error("dispatch denied: {0}")]
+    DispatchDenied(&'static str),
     #[error("database error: {0}")]
     Db(#[from] sqlx::Error),
     #[error("migration error: {0}")]

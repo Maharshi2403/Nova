@@ -32,7 +32,6 @@ pub struct StartTask {
     pub max_model_turns: Option<u32>,
     pub max_output_tokens: u32,
     pub timeout_seconds: u32,
-    pub cost_cap_usd: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

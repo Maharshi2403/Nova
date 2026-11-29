@@ -19,7 +19,7 @@ use harness_core::{
     domain::{RunId, RunState, Task, TaskState},
     messages::{AssignmentSession, ModelRef, StartTask, ToolRequest, ToolResponse, Usage},
 };
-use harness_store::{Store, budgets::BudgetRequest, repository::Repository};
+use harness_store::{Store, repository::Repository};
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
@@ -281,44 +281,20 @@ impl Engine {
             }
             if state == RunState::Running {
                 let now = unix_seconds();
-                pool.dispatch(
-                    store,
-                    run,
-                    now,
-                    |task| {
-                        options.live.as_ref().map_or(
-                            BudgetRequest {
-                                estimated_microdollars: 0,
-                                // Mock calls reserve no spend. Existing live reservations
-                                // must not strand offline demonstrations in Ready.
-                                run_cap_microdollars: u64::MAX,
-                                daily_cap_microdollars: u64::MAX,
-                            },
-                            |(config, _)| BudgetRequest {
-                                estimated_microdollars: (task.spec.limits.cost_cap_usd
-                                    * 1_000_000.0)
-                                    .floor()
-                                    as u64,
-                                run_cap_microdollars: config.run_cap_microdollars,
-                                daily_cap_microdollars: config.daily_cap_microdollars,
-                            },
-                        )
-                    },
-                    |task, lease, cancel| {
-                        let context = Execution {
-                            store: store.clone(),
-                            repo: repo.clone(),
-                            python: options.python.clone(),
-                            commands: options.commands.clone(),
-                            live: options.live.clone(),
-                            manager: manager.clone(),
-                            integrator: integrator.clone(),
-                            capacity: self.capacity.clone(),
-                            subagent_slots: self.subagent_slots.clone(),
-                        };
-                        async move { context.execute(task, lease, cancel).await }
-                    },
-                )
+                pool.dispatch(store, run, now, |task, lease, cancel| {
+                    let context = Execution {
+                        store: store.clone(),
+                        repo: repo.clone(),
+                        python: options.python.clone(),
+                        commands: options.commands.clone(),
+                        live: options.live.clone(),
+                        manager: manager.clone(),
+                        integrator: integrator.clone(),
+                        capacity: self.capacity.clone(),
+                        subagent_slots: self.subagent_slots.clone(),
+                    };
+                    async move { context.execute(task, lease, cancel).await }
+                })
                 .await
                 .map_err(|e| e.to_string())?;
             }
@@ -413,8 +389,8 @@ struct SpawnContext {
     cancel: watch::Receiver<bool>,
 }
 
-/// Release a whole children reservation when a batch cannot start.
-fn live_release(live: &mut Option<crate::live::LiveBroker>, reserved: (f64, u64)) {
+/// Release a whole children output reservation when a batch cannot start.
+fn live_release(live: &mut Option<crate::live::LiveBroker>, reserved: u64) {
     if let Some(live) = live {
         live.settle_children(reserved, (0.0, 0));
     }
@@ -583,14 +559,12 @@ impl Broker {
         // Rust picks the reviewer's tier, never the coder.
         let tier = review::reviewer_tier(self.task.spec.risk);
         let live = self.live.as_mut()?;
-        let (remaining_usd, remaining_out) = live.remaining();
-        let cap = crate::subagents::carve_budget(remaining_usd, 1);
-        let output = ((remaining_out as f64 * crate::subagents::BUDGET_FRACTION) as u64)
+        let output = ((live.remaining_output() as f64 * crate::subagents::OUTPUT_FRACTION) as u64)
             .min(u64::from(u32::MAX)) as u32;
-        let reserved = (cap, u64::from(output));
-        let outcome = if cap <= 0.0 || output < 512 {
-            Err("not enough budget left for review".to_owned())
-        } else if let Err(reason) = live.reserve_for_children(reserved.0, reserved.1) {
+        let reserved = u64::from(output);
+        let outcome = if output < 512 {
+            Err("not enough output tokens left for review".to_owned())
+        } else if let Err(reason) = live.reserve_for_children(reserved) {
             Err(reason)
         } else {
             match self.prepare_child(
@@ -598,7 +572,6 @@ impl Broker {
                 &def,
                 tier,
                 false,
-                cap,
                 output,
                 "review the change".into(),
                 prompt,
@@ -693,8 +666,9 @@ impl Broker {
         }
     }
 
-    /// Build one child agent (CC-13/CC-18): model for `tier`, budgeted Task copy, tool
-    /// grants, brokers and the boxed run future. The caller reserved the budget.
+    /// Build one child agent (CC-13/CC-18): model for `tier`, a Task copy with child
+    /// limits, tool grants, brokers and the boxed run future. The caller reserved the
+    /// child's output tokens.
     #[allow(clippy::too_many_arguments)]
     fn prepare_child(
         &mut self,
@@ -702,7 +676,6 @@ impl Broker {
         def: &crate::subagents::AgentDefinition,
         tier: harness_core::routing_tiers::ModelTier,
         writes: bool,
-        cap: f64,
         output: u32,
         description: String,
         prompt: String,
@@ -733,7 +706,6 @@ impl Broker {
             return Err("unavailable: no provider connection for the subagent model".into());
         };
         let mut child_task = self.task.clone();
-        child_task.spec.limits.cost_cap_usd = cap;
         child_task.spec.limits.max_output_tokens = output;
         child_task.spec.limits.max_tool_calls = child_task.spec.limits.max_tool_calls.min(200);
         child_task.spec.limits.timeout_seconds = child_task.spec.limits.timeout_seconds.min(1800);
@@ -805,7 +777,6 @@ impl Broker {
             max_model_turns: Some(child_task.spec.limits.max_tool_calls),
             max_output_tokens: output,
             timeout_seconds: child_task.spec.limits.timeout_seconds,
-            cost_cap_usd: cap,
         };
         let child = Broker {
             inner,
@@ -849,7 +820,7 @@ impl Broker {
     }
 
     /// Task tool (CC-13): run a batch of subagents concurrently, each with a fresh
-    /// transcript, its type's tools and tier, and a budget carved from this agent.
+    /// transcript, its type's tools and tier, and a share of this agent's output tokens.
     /// Only each child's final message (≤16 KB) returns.
     async fn spawn_batch(&mut self, request: &ToolRequest) -> ToolResponse {
         use crate::subagents;
@@ -914,16 +885,15 @@ impl Broker {
         let Some(live) = self.live.as_mut() else {
             return fail("unavailable: subagents need a live model".into());
         };
-        let (remaining_usd, remaining_out) = live.remaining();
-        let cap = subagents::carve_budget(remaining_usd, count);
-        let output = ((remaining_out as f64 * subagents::BUDGET_FRACTION) / count as f64) as u64;
+        let output =
+            ((live.remaining_output() as f64 * subagents::OUTPUT_FRACTION) / count as f64) as u64;
         let output = output.min(u64::from(u32::MAX)) as u32;
-        if cap <= 0.0 || output < 512 {
-            return fail("budget_exhausted: not enough budget left to run subagents".into());
+        if output < 512 {
+            return fail("output_limit: not enough output tokens left to run subagents".into());
         }
-        let reserved = (cap * count as f64, u64::from(output) * count as u64);
-        if let Err(reason) = live.reserve_for_children(reserved.0, reserved.1) {
-            return fail(format!("budget_exhausted: {reason}"));
+        let reserved = u64::from(output) * count as u64;
+        if let Err(reason) = live.reserve_for_children(reserved) {
+            return fail(format!("output_limit: {reason}"));
         }
         let parent_tier = live.tier();
         // Several children in one batch would share the worktree: none may write.
@@ -937,7 +907,6 @@ impl Broker {
                 &def,
                 tier,
                 writes,
-                cap,
                 output,
                 spec.description,
                 spec.prompt,
@@ -1725,7 +1694,6 @@ impl Execution {
                 max_model_turns: Some(task.spec.limits.max_tool_calls),
                 max_output_tokens: task.spec.limits.max_output_tokens,
                 timeout_seconds: task.spec.limits.timeout_seconds,
-                cost_cap_usd: task.spec.limits.cost_cap_usd,
             };
             let mut session = AssignmentSession::new(
                 task.run_id.as_str(),
@@ -1887,17 +1855,9 @@ mod idle_tests {
     async fn all_blocked_run_fails_with_reason() {
         let (_dir, store, run) = fixture().await;
         let mut pool = WorkerPool::new(2, 2, 2, ResourceLocks::default()).unwrap();
-        pool.dispatch(
-            &store,
-            &run,
-            1,
-            |_| BudgetRequest {
-                estimated_microdollars: 0,
-                run_cap_microdollars: 0,
-                daily_cap_microdollars: 0,
-            },
-            |_, _, _| async { Err("injected failure".into()) },
-        )
+        pool.dispatch(&store, &run, 1, |_, _, _| async {
+            Err("injected failure".into())
+        })
         .await
         .unwrap();
         while pool.join_next().await.is_some() {}
@@ -1912,27 +1872,10 @@ mod idle_tests {
     }
 
     #[tokio::test]
-    async fn budget_denied_run_emits_stalled_once() {
+    async fn denied_dispatch_emits_stalled_once() {
         let (_dir, store, run) = fixture().await;
-        let mut pool = WorkerPool::new(2, 2, 2, ResourceLocks::default()).unwrap();
         for _ in 0..2 {
-            assert_eq!(
-                pool.dispatch(
-                    &store,
-                    &run,
-                    1,
-                    |_| BudgetRequest {
-                        estimated_microdollars: 1,
-                        run_cap_microdollars: 0,
-                        daily_cap_microdollars: 0
-                    },
-                    |_, _, _| async { panic!("budget denied task dispatched") }
-                )
-                .await
-                .unwrap(),
-                0
-            );
-            explain_idle_run(&store, &run, pool.dispatch_denial)
+            explain_idle_run(&store, &run, Some("path lock unavailable"))
                 .await
                 .unwrap();
         }
@@ -1945,6 +1888,6 @@ mod idle_tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(payload["reason"], "budget denied");
+        assert_eq!(payload["reason"], "path lock unavailable");
     }
 }

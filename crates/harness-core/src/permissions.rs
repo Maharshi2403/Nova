@@ -1,5 +1,5 @@
 //! Pure permission decisions. Scope, path checks, approvals and execution stay in Rust
-//! brokers; an Allow here never widens a worker's assigned scope or budget.
+//! brokers; an Allow here never widens a worker's assigned scope or limits.
 use globset::{GlobBuilder, GlobMatcher};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

@@ -93,7 +93,7 @@ fn handle(root: &Path, request: Request) -> Result<Value, CliError> {
             let settings = store.load().map_err(failure)?;
             let models:Vec<_>=settings.models.iter().map(|m|json!({"id":m.id,"name":m.display_name,"ready":m.ready(),"provider":m.provider,"source":m.metadata_source})).collect();
             Ok(
-                json!({"providers":settings.providers.iter().map(|p|json!({"id":p.id,"kind":p.kind,"base_url":p.base_url,"key_editable":matches!(p.credential, CredentialRef::Keychain { .. })})).collect::<Vec<_>>(),"models":models,"routes":settings.routes,"run_cap_usd":settings.run_cap_microdollars as f64/1_000_000.,"daily_cap_usd":settings.daily_cap_microdollars as f64/1_000_000.}),
+                json!({"providers":settings.providers.iter().map(|p|json!({"id":p.id,"kind":p.kind,"base_url":p.base_url,"key_editable":matches!(p.credential, CredentialRef::Keychain { .. })})).collect::<Vec<_>>(),"models":models,"routes":settings.routes}),
             )
         }
         Request::Connect {

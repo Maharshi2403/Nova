@@ -19,7 +19,7 @@ fn spec_json() -> serde_json::Value {
             {"kind": "test", "command": ["python", "-m", "pytest", "-q", "tests/test_orders.py"]},
             {"kind": "assertion", "description": "quantity <= 0 yields HTTP 400"}
         ],
-        "limits": {"max_tool_calls": 20, "max_output_tokens": 3000, "timeout_seconds": 180, "cost_cap_usd": 0.20}
+        "limits": {"max_tool_calls": 20, "max_output_tokens": 3000, "timeout_seconds": 180}
     })
 }
 
@@ -94,10 +94,22 @@ fn task_requires_acceptance_and_valid_limits() {
     let mut s = spec();
     s.limits.timeout_seconds = 0;
     assert!(Task::new(run_id(), s).is_err());
+}
 
-    let mut s = spec();
-    s.limits.cost_cap_usd = f64::NAN;
-    assert!(Task::new(run_id(), s).is_err());
+#[test]
+fn legacy_cost_cap_is_accepted_and_dropped() {
+    let limits: TaskLimits = serde_json::from_value(serde_json::json!({
+        "max_tool_calls": 20, "max_output_tokens": 3000, "timeout_seconds": 180, "cost_cap_usd": 0.2
+    }))
+    .unwrap();
+    let json = serde_json::to_value(&limits).unwrap();
+    assert!(json.get("cost_cap_usd").is_none());
+    assert!(
+        serde_json::from_value::<TaskLimits>(serde_json::json!({
+            "max_tool_calls": 20, "max_output_tokens": 3000, "timeout_seconds": 180, "mystery": 1
+        }))
+        .is_err()
+    );
 }
 
 #[test]

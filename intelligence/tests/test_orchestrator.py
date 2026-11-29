@@ -49,7 +49,6 @@ def plan(decomposition: dict[str, Any], **overrides: Any) -> Any:
         "repository": {"files": "README.md\n", "readme": "demo"},
         "test_runners": RUNNERS,
         "max_tasks": 8,
-        "task_cost_cap_usd": 0.25,
         "max_output_tokens": 4000,
         "timeout_seconds": 30,
     }
@@ -66,7 +65,6 @@ def test_goal_becomes_ordered_subtasks_with_routing_metadata() -> None:
     assert first.candidate_paths == ["greeting.py"]
     assert second.candidate_paths == ["cli.py", ".github/"]
     assert first.acceptance[0].command == DECOMPOSITION["tasks"][0]["test_command"]
-    assert all(t.limits.cost_cap_usd == 0.25 for t in proposal.tasks)
     assert first.agent_priority > second.agent_priority
 
 

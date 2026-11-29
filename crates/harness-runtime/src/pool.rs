@@ -1,7 +1,6 @@
-//! Bounded single-daemon dispatch. No process is created before path and spend claims.
+//! Bounded single-daemon dispatch. No process is created before its path claim and lease.
 use crate::{locks::ResourceLocks, priority::rank, scheduler::tick};
 use harness_core::domain::{RunId, Task, TaskState};
-use harness_store::budgets::BudgetRequest;
 use harness_store::leases::{LeaseRepository, LeaseRequest};
 use harness_store::repository::Repository;
 use harness_store::{Store, StoreError};
@@ -60,18 +59,16 @@ impl WorkerPool {
     }
     /// Caller executes and verifies each leased task. The pool never equates successful
     /// worker output with completion. Errors block the task and retain its worktree.
-    pub async fn dispatch<F, Fut, B>(
+    pub async fn dispatch<F, Fut>(
         &mut self,
         store: &Store,
         run: &RunId,
         now: i64,
-        budget: B,
         execute: F,
     ) -> Result<usize, StoreError>
     where
         F: Fn(Task, String, watch::Receiver<bool>) -> Fut,
         Fut: Future<Output = Result<(), String>> + Send + 'static,
-        B: Fn(&Task) -> BudgetRequest,
     {
         self.dispatch_denial = None;
         let ready = tick(store, run, now).await?;
@@ -102,18 +99,12 @@ impl WorkerPool {
                 ttl_seconds: task.spec.limits.timeout_seconds.saturating_add(300),
             };
             let (leased, _) = match store
-                .grant_dispatch_lease(
-                    (run, run_record.revision),
-                    &id,
-                    task.revision,
-                    &req,
-                    budget(task),
-                )
+                .grant_dispatch_lease((run, run_record.revision), &id, task.revision, &req)
                 .await
             {
                 Ok(v) => v,
-                Err(StoreError::BudgetDenied(_)) => {
-                    self.dispatch_denial = Some("budget denied");
+                Err(StoreError::DispatchDenied(reason)) => {
+                    self.dispatch_denial = Some(reason);
                     continue;
                 }
                 Err(StoreError::RevisionConflict { .. }) => continue,
@@ -184,9 +175,6 @@ impl WorkerPool {
                     .map_or(now, |d| d.as_secs() as i64);
                 if let Err(e) = store.release_lease(&lease_id, end).await {
                     errors.push(format!("lease release: {e}"));
-                }
-                if let Err(e) = store.settle_usage(&lease_id).await {
-                    errors.push(format!("usage settlement: {e}"));
                 }
                 if let Err(reason) = result {
                     errors.insert(0, reason);

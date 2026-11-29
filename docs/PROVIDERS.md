@@ -79,10 +79,9 @@ worker and acceptance workflow; it does not automatically create extra paid
 planning/review passes. Include report paths and executable acceptance as needed.
 
 Execute an approved run using `nova execute RUN_ID --live --test-commands FILE`.
-Saved settings default to $5 per run and $10 per UTC day; each approved task still
-has its own cost cap. `providers.json` stores these integer microdollar caps and
-public routing/model metadata. Set or change ceilings with
-`nova budget set --run USD --daily USD`; one launch may request lower caps.
+`providers.json` stores public routing/model metadata, including the prices Nova uses
+to estimate and report spend. Nova has no spend caps; older files with
+`run_cap_microdollars`/`daily_cap_microdollars` still load and those values are ignored.
 The daemon builds the live registry from saved settings and never accepts a
 request-supplied model registry. Missing keys/capabilities reject execution.
 Credentials are resolved by Rust and sent only to the chosen helper; coder and

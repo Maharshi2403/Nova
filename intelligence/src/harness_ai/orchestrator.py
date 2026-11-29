@@ -2,7 +2,7 @@
 
 The model only proposes. This module converts its answer into a strict PlanProposal;
 Rust re-validates the DAG, persists it for human approval, routes each task to a model
-by complexity/risk, and enforces scope, budgets and verification.
+by complexity/risk, and enforces scope, limits and verification.
 """
 
 from __future__ import annotations
@@ -95,12 +95,11 @@ async def plan_goal(
     repository: dict[str, Any],
     test_runners: list[str],
     max_tasks: int,
-    task_cost_cap_usd: float,
     max_output_tokens: int,
     timeout_seconds: float,
     context_byte_cap: int = 48 * 1024,
 ) -> tuple[PlanProposal, ModelResult]:
-    if not 1 <= max_tasks <= 50 or not test_runners or task_cost_cap_usd <= 0:
+    if not 1 <= max_tasks <= 50 or not test_runners:
         raise PlanningError("invalid orchestration limits")
     required = {
         "goal": goal,
@@ -134,7 +133,6 @@ async def plan_goal(
         goal=goal,
         test_runners=test_runners,
         max_tasks=max_tasks,
-        task_cost_cap_usd=task_cost_cap_usd,
     ), result
 
 
@@ -145,7 +143,6 @@ def to_proposal(
     goal: str,
     test_runners: list[str],
     max_tasks: int,
-    task_cost_cap_usd: float,
 ) -> PlanProposal:
     tasks = decomposition.tasks
     if not 1 <= len(tasks) <= max_tasks:
@@ -181,10 +178,8 @@ def to_proposal(
                     acceptance=[Acceptance(kind="test", command=task.test_command)],
                     limits=TaskLimits(
                         max_tool_calls=1000,
-                        # Spend is bounded by cost_cap_usd; do not starve long outputs.
                         max_output_tokens=1_000_000,
                         timeout_seconds=3600,
-                        cost_cap_usd=task_cost_cap_usd,
                     ),
                 )
             )

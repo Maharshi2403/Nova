@@ -89,7 +89,7 @@ impl LeaseRepository for Store {
         expected_revision: u64,
         req: &LeaseRequest<'_>,
     ) -> Result<(Task, Lease), StoreError> {
-        self.grant_lease_with_budget(run_id, task_id, expected_revision, req, None, None)
+        self.grant_lease_inner(run_id, task_id, expected_revision, req, None)
             .await
     }
 
@@ -218,13 +218,25 @@ impl Store {
 }
 
 impl Store {
-    pub(crate) async fn grant_lease_with_budget(
+    /// Grant a lease only while the run is still `running` at `run.1`, so a cancel or
+    /// re-plan between the scheduler tick and the grant never starts a worker.
+    pub async fn grant_dispatch_lease(
+        &self,
+        run: (&RunId, u64),
+        task: &TaskId,
+        revision: u64,
+        lease: &LeaseRequest<'_>,
+    ) -> Result<(Task, Lease), StoreError> {
+        self.grant_lease_inner(run.0, task, revision, lease, Some(run.1))
+            .await
+    }
+
+    async fn grant_lease_inner(
         &self,
         run_id: &RunId,
         task_id: &TaskId,
         expected_revision: u64,
         req: &LeaseRequest<'_>,
-        budget: Option<crate::budgets::BudgetRequest>,
         run_revision: Option<u64>,
     ) -> Result<(Task, Lease), StoreError> {
         let current = self.get_task(run_id, task_id).await?;
@@ -264,7 +276,7 @@ impl Store {
                     .fetch_one(&mut *tx)
                     .await?;
             if state != "running" || actual != to_i64(revision)? {
-                return Err(StoreError::BudgetDenied("run dispatch gate changed"));
+                return Err(StoreError::DispatchDenied("run dispatch gate changed"));
             }
         }
         let inserted = sqlx::query(
@@ -297,70 +309,6 @@ impl Store {
         if let Err(e) = event {
             tx.rollback().await?;
             return Err(StoreError::from_insert(e));
-        }
-        if let Some(budget) = budget {
-            // The task UPDATE above already holds SQLite's writer lock, so concurrent
-            // reservations cannot both observe the same remaining balance.
-            let estimate = i64::try_from(budget.estimated_microdollars)
-                .map_err(|_| StoreError::BudgetDenied("estimate overflow"))?;
-            let limits = &current.spec.limits;
-            let task_cap = limits.cost_cap_usd * 1_000_000.0;
-            if !task_cap.is_finite()
-                || task_cap < 0.0
-                || estimate as f64 > task_cap.floor()
-                || limits.max_output_tokens == 0
-                || limits.max_tool_calls == 0
-            {
-                return Err(StoreError::BudgetDenied("task limits"));
-            }
-            let day = req.now.div_euclid(86_400);
-            for (scope, cap, query, key) in [
-                (
-                    "task",
-                    task_cap.min(i64::MAX as f64) as u64,
-                    "SELECT COALESCE(SUM(amount), 0) FROM budget_reservations WHERE released = 0 AND run_id = ? AND task_id = ?",
-                    task_id.as_str().to_string(),
-                ),
-                (
-                    "run",
-                    budget.run_cap_microdollars,
-                    "SELECT COALESCE(SUM(amount), 0) FROM budget_reservations WHERE released = 0 AND run_id = ?",
-                    String::new(),
-                ),
-                (
-                    "daily",
-                    budget.daily_cap_microdollars,
-                    "SELECT COALESCE(SUM(amount), 0) FROM budget_reservations WHERE released = 0 AND utc_day = ?",
-                    String::new(),
-                ),
-            ] {
-                let used: i64 = if scope == "daily" {
-                    sqlx::query_scalar(query)
-                        .bind(day)
-                        .fetch_one(&mut *tx)
-                        .await?
-                } else if scope == "task" {
-                    sqlx::query_scalar(query)
-                        .bind(run_id.as_str())
-                        .bind(key)
-                        .fetch_one(&mut *tx)
-                        .await?
-                } else {
-                    sqlx::query_scalar(query)
-                        .bind(run_id.as_str())
-                        .fetch_one(&mut *tx)
-                        .await?
-                };
-                if (used as u64)
-                    .checked_add(budget.estimated_microdollars)
-                    .is_none_or(|total| total > cap)
-                {
-                    return Err(StoreError::BudgetDenied(scope));
-                }
-            }
-            sqlx::query("INSERT INTO budget_reservations (lease_id, run_id, task_id, utc_day, amount) VALUES (?, ?, ?, ?, ?)")
-                .bind(req.lease_id).bind(run_id.as_str()).bind(task_id.as_str()).bind(day).bind(estimate)
-                .execute(&mut *tx).await?;
         }
         tx.commit().await?;
 

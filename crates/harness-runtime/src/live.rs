@@ -52,8 +52,6 @@ pub struct LiveConfig {
     pub roles: std::collections::BTreeMap<UseCase, RoutingPolicy>,
     pub registry: ModelRegistry,
     pub routing: RoutingPolicy,
-    pub run_cap_microdollars: u64,
-    pub daily_cap_microdollars: u64,
 }
 
 impl LiveConfig {
@@ -110,11 +108,8 @@ impl LiveConfig {
         if (!matches!(model.provider.as_str(), "openai" | "anthropic")
             && !self.providers.contains_key(&model.provider))
             || model.context_window < 8192
-            || self.run_cap_microdollars == 0
-            || self.daily_cap_microdollars == 0
-            || task.spec.limits.cost_cap_usd <= 0.0
         {
-            return Err("invalid live model capabilities or zero budget".into());
+            return Err("invalid live model capabilities".into());
         }
         let decision = RoutingDecision {
             role: "coder".into(),
@@ -139,8 +134,9 @@ struct Routing {
 
 pub struct LiveBroker {
     pub model: ModelDefinition,
-    task_cap: f64,
-    authorized_cost: f64,
+    /// Estimated spend so far (worst case until a call's measured cost settles it).
+    /// Reported for visibility only; it never limits the agent.
+    spent_usd: f64,
     remaining_output: u64,
     total_output_cap: u64,
     calls: u32,
@@ -188,8 +184,7 @@ impl LiveBroker {
         };
         Self {
             model: model.clone(),
-            task_cap: task.spec.limits.cost_cap_usd,
-            authorized_cost: 0.0,
+            spent_usd: 0.0,
             remaining_output: u64::from(task.spec.limits.max_output_tokens),
             total_output_cap: u64::from(task.spec.limits.max_output_tokens),
             // Up to three retried attempts per model turn; the supervisor bounds turns.
@@ -257,18 +252,17 @@ impl LiveBroker {
     }
 
     /// Before a turn: if failure signals are pending, move to the next tier. The switch
-    /// keeps the transcript and stays within the current provider's credentials. A
-    /// stronger tier that the remaining task budget cannot afford stops the task.
-    fn escalate_if_signalled(&mut self, input_bytes: usize, max_output: u32) -> Result<(), String> {
+    /// keeps the transcript and stays within the current provider's credentials.
+    fn escalate_if_signalled(&mut self) {
         let Some(routing) = &mut self.routing else {
-            return Ok(());
+            return;
         };
         let Some(reason) = routing.signals.reason() else {
-            return Ok(());
+            return;
         };
         routing.signals.applied();
         let Some(next) = routing.tier.next() else {
-            return Ok(()); // Already at the strongest tier.
+            return; // Already at the strongest tier.
         };
         let candidate = routing
             .registry
@@ -292,20 +286,8 @@ impl LiveBroker {
                 ),
                 score: routing.score,
             });
-            return Ok(());
+            return;
         };
-        let output = max_output.min(model.max_output_tokens);
-        let estimate = (input_bytes as f64 * model.input_reservation_price()
-            + f64::from(output) * model.output_usd_per_million_tokens)
-            / 1_000_000.0;
-        if !estimate.is_finite() || self.authorized_cost + estimate > self.task_cap {
-            return Err(format!(
-                "escalation to the {} tier ({reason}) is unaffordable: next turn needs up to \
-                 ${estimate:.4}, ${:.4} of the task cap remains",
-                next.as_str(),
-                (self.task_cap - self.authorized_cost).max(0.0)
-            ));
-        }
         routing.tier = next;
         self.route_events.push(RoutingDecision {
             role: "coder".into(),
@@ -315,7 +297,6 @@ impl LiveBroker {
             score: routing.score,
         });
         self.model = model;
-        Ok(())
     }
 
     /// Enable crash-safe transcript/prefix and conservative usage restoration for this
@@ -358,40 +339,50 @@ impl LiveBroker {
         self.routing.as_ref().map(|r| (&r.policy, &r.registry))
     }
 
-    /// Remaining spend and output allowance of this agent.
-    pub fn remaining(&self) -> (f64, u64) {
+    /// Remaining output-token allowance of this agent.
+    pub fn remaining_output(&self) -> u64 {
+        self.remaining_output
+    }
+
+    /// Model calls made so far (turns plus retries and compactions).
+    pub fn turns(&self) -> u32 {
+        self.calls
+    }
+
+    /// Estimated tokens in the conversation (system prompt, tools and transcript) and
+    /// the model's context window, for display.
+    pub fn context_usage(&self) -> (u64, u64) {
+        let bytes = serde_json::to_vec(&(&self.system, &self.tools, &self.transcript))
+            .map_or(0, |v| v.len());
         (
-            (self.task_cap - self.authorized_cost).max(0.0),
-            self.remaining_output,
+            (bytes / BYTES_PER_TOKEN_ESTIMATE) as u64,
+            u64::from(self.model.context_window),
         )
     }
 
-    /// Measured spend and output used so far.
+    /// Estimated spend and output used so far.
     pub fn spent(&self) -> (f64, u64) {
         (
-            self.authorized_cost,
+            self.spent_usd,
             self.total_output_cap.saturating_sub(self.remaining_output),
         )
     }
 
-    /// Reserve spend and output for children before they run; never exceeds the cap.
-    pub fn reserve_for_children(&mut self, usd: f64, output: u64) -> Result<(), String> {
-        if !usd.is_finite() || usd < 0.0 || self.authorized_cost + usd > self.task_cap {
-            return Err("task spend cap exhausted".into());
-        }
+    /// Reserve output tokens for children before they run.
+    pub fn reserve_for_children(&mut self, output: u64) -> Result<(), String> {
         if output > self.remaining_output {
-            return Err("output token budget exhausted".into());
+            return Err("output token limit reached".into());
         }
-        self.authorized_cost += usd;
         self.remaining_output -= output;
         Ok(())
     }
 
-    /// Settle a children reservation to what they actually used (capped by it).
-    pub fn settle_children(&mut self, reserved: (f64, u64), used: (f64, u64)) {
-        let usd = used.0.clamp(0.0, reserved.0);
-        self.authorized_cost = (self.authorized_cost - reserved.0 + usd).max(0.0);
-        self.remaining_output += reserved.1.saturating_sub(used.1.min(reserved.1));
+    /// Settle a children output reservation and add their estimated spend to this agent's.
+    pub fn settle_children(&mut self, reserved_output: u64, used: (f64, u64)) {
+        if used.0.is_finite() && used.0 > 0.0 {
+            self.spent_usd += used.0;
+        }
+        self.remaining_output += reserved_output.saturating_sub(used.1.min(reserved_output));
     }
 
     async fn restore_transcript(&mut self) -> Result<(), harness_store::StoreError> {
@@ -426,7 +417,7 @@ impl LiveBroker {
                 self.tools = Some(prefix.tools);
             }
             self.calls = snapshot.calls;
-            self.authorized_cost = snapshot.reserved_usd;
+            self.spent_usd = snapshot.reserved_usd;
             self.remaining_output = self.total_output_cap.saturating_sub(snapshot.output_tokens);
             if self.transcript.is_empty()
                 && let Some(seed) = &self.seed
@@ -499,10 +490,10 @@ impl LiveBroker {
         let cost = (args.input_byte_bound as f64 * self.model.input_reservation_price()
             + f64::from(args.max_output_tokens) * self.model.output_usd_per_million_tokens)
             / 1_000_000.0;
-        if !cost.is_finite() || self.authorized_cost + cost > self.task_cap {
-            return denied("task spend cap exhausted");
+        if !cost.is_finite() {
+            return denied("invalid cost estimate");
         }
-        self.authorized_cost += cost;
+        self.spent_usd += cost;
         self.calls += 1;
         self.grant = Some((args.max_output_tokens, args.input_byte_bound, cost));
         ToolResponse {
@@ -524,7 +515,7 @@ impl LiveBroker {
             || args.get("max_output_tokens").and_then(|v| v.as_u64()) != Some(u64::from(output_cap))
             || input_size > input_bound
         {
-            self.authorized_cost -= reserved;
+            self.spent_usd -= reserved;
             return (denied("model request differs from its grant"), None);
         }
         let timeout = args
@@ -532,7 +523,7 @@ impl LiveBroker {
             .and_then(|v| v.as_f64())
             .unwrap_or(0.0);
         if !timeout.is_finite() || timeout <= 0.0 || timeout > MODEL_CALL_TIMEOUT_SECONDS {
-            self.authorized_cost -= reserved;
+            self.spent_usd -= reserved;
             return (denied("invalid provider timeout"), None);
         }
         // Only this adapter subprocess gets credentials; cwd is never a repository.
@@ -614,7 +605,7 @@ impl LiveBroker {
         // Settle the worst-case reservation to the measured cost so a few large grants do not
         // exhaust the task; unknown cost keeps the full reservation.
         if let Some(actual) = cost.filter(|c| c.is_finite() && *c >= 0.0) {
-            self.authorized_cost = (self.authorized_cost - reserved + actual).max(0.0);
+            self.spent_usd = (self.spent_usd - reserved + actual).max(0.0);
         }
         let response = if truncated {
             // Worker protocol: a failed response carries only its error.
@@ -724,6 +715,17 @@ impl LiveBroker {
     }
 
     /// The pinned system prompt, once the first turn set it.
+    /// Let the next worker's first turn pin the prefix again. Chat starts a fresh worker
+    /// for every user message, and the permission mode (so the offered tools, e.g.
+    /// PresentPlan) may have changed in between. Within one worker the prefix stays
+    /// fixed. A persisted prefix (task agents) is never released.
+    pub fn release_prefix(&mut self) {
+        if self.transcript_store.is_none() {
+            self.system = None;
+            self.tools = None;
+        }
+    }
+
     pub fn system_prompt(&self) -> Option<String> {
         self.system.clone()
     }
@@ -841,11 +843,7 @@ impl LiveBroker {
         if req.max_output_tokens == 0 || req.max_output_tokens > self.assigned.max_output_tokens {
             return (denied("model grant exceeds policy"), None);
         }
-        let estimate_bytes =
-            serde_json::to_vec(&(&system, &tools, &candidate)).map_or(usize::MAX, |v| v.len());
-        if let Err(reason) = self.escalate_if_signalled(estimate_bytes, req.max_output_tokens) {
-            return (denied(&format!("blocked: {reason}")), None);
-        }
+        self.escalate_if_signalled();
         // Clamp to what remains: children (CC-13) and compaction spend output the worker
         // does not see, so its own estimate may be high.
         let max_output = req
@@ -853,7 +851,7 @@ impl LiveBroker {
             .min(self.model.max_output_tokens)
             .min(u32::try_from(self.remaining_output).unwrap_or(u32::MAX));
         if max_output == 0 {
-            return (denied("output token budget exhausted"), None);
+            return (denied("output token limit reached"), None);
         }
         let provider_request = ProviderTurnRequest {
             model_id: self.model.model_id.clone(),
@@ -897,8 +895,8 @@ impl LiveBroker {
             } else {
                 0.0
             };
-        if !reserved.is_finite() || self.authorized_cost + reserved > self.task_cap {
-            return (denied("task spend cap exhausted"), None);
+        if !reserved.is_finite() {
+            return (denied("invalid cost estimate"), None);
         }
         if let Some(store) = &self.transcript_store {
             let id = self.agent_id();
@@ -928,7 +926,7 @@ impl LiveBroker {
             self.system = Some(system);
             self.tools = Some(tools.clone());
         }
-        self.authorized_cost += reserved;
+        self.spent_usd += reserved;
         self.calls += 1;
         self.remaining_output = self.remaining_output.saturating_sub(u64::from(max_output));
 
@@ -1044,7 +1042,7 @@ impl LiveBroker {
             }
         }
         if let Some(actual) = cost.filter(|c| c.is_finite() && *c >= 0.0) {
-            self.authorized_cost = (self.authorized_cost - reserved + actual).max(0.0);
+            self.spent_usd = (self.spent_usd - reserved + actual).max(0.0);
         }
         match self.transcript.last_mut() {
             Some(last) if continuation => {
@@ -1085,7 +1083,7 @@ impl LiveBroker {
     /// Compact the Rust-owned transcript (CC-08): summarise everything before the last
     /// [`crate::compaction::KEEP_TURNS`] assistant turns with the fast tier (same
     /// provider), keep the task message verbatim, append deterministic facts, and
-    /// persist the compaction. The summary call is budgeted like any model turn.
+    /// persist the compaction. The summary call is accounted like any model turn.
     pub async fn compact(&mut self, request: &ToolRequest) -> (ToolResponse, Option<Usage>) {
         use crate::compaction;
         #[derive(Deserialize)]
@@ -1176,8 +1174,8 @@ impl LiveBroker {
         let reserved = (input_bytes as f64 * model.input_reservation_price()
             + f64::from(max_output) * model.output_usd_per_million_tokens)
             / 1_000_000.0;
-        if !reserved.is_finite() || self.authorized_cost + reserved > self.task_cap {
-            return (denied("task spend cap exhausted"), None);
+        if !reserved.is_finite() {
+            return (denied("invalid cost estimate"), None);
         }
         let id = self.agent_id();
         if let Some(store) = &self.transcript_store
@@ -1188,7 +1186,7 @@ impl LiveBroker {
         {
             return (denied("could not persist compaction call"), None);
         }
-        self.authorized_cost += reserved;
+        self.spent_usd += reserved;
         self.calls += 1;
         self.remaining_output = self.remaining_output.saturating_sub(u64::from(max_output));
         let unknown = Usage {
@@ -1263,7 +1261,7 @@ impl LiveBroker {
             return (denied("could not settle compaction call"), Some(unknown));
         }
         if let Some(actual) = cost.filter(|c| c.is_finite() && *c >= 0.0) {
-            self.authorized_cost = (self.authorized_cost - reserved + actual).max(0.0);
+            self.spent_usd = (self.spent_usd - reserved + actual).max(0.0);
         }
         let usage = Usage {
             cost_usd: cost,

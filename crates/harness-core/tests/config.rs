@@ -61,6 +61,15 @@ fn config_invalid_concurrency() {
 }
 
 #[test]
+fn legacy_budget_section_is_ignored() {
+    let yaml = "budget:\n  max_task_usd: 50\n  max_run_usd: 1\n";
+    assert_eq!(
+        Config::resolve(Some(yaml), none_env(), &CliOverrides::default()).unwrap(),
+        Config::default()
+    );
+}
+
+#[test]
 fn unsafe_or_unknown_settings_rejected() {
     for yaml in [
         "execution:\n  allow_auto_push: true\n",
@@ -68,7 +77,6 @@ fn unsafe_or_unknown_settings_rejected() {
         "mystery_key: 1\n",
         "provider: carrier-pigeon\n",
         "worker:\n  maximum_concurrency: 9\n",
-        "budget:\n  max_task_usd: 50\n",
     ] {
         assert!(
             Config::resolve(Some(yaml), none_env(), &CliOverrides::default()).is_err(),

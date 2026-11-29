@@ -10,10 +10,9 @@
 | CLI | `--json` | JSON output; otherwise pretty JSON |
 | init | `--trust-local` | Explicit unsandboxed trusted-local authorization |
 | config | `nova config set python PATH` | Persist and audit the daemon's absolute worker interpreter |
-| budget | `nova budget set --run USD --daily USD` | Persist and audit positive live spend ceilings |
 | execute | `--test-commands JSON\|FILE` | JSON array of exact accepted test argv arrays, inline or in a file |
 | execute | `--concurrency 1..2` | Default two; daemon-wide execution capacity two |
-| execute | `--live [--run-cap USD] [--daily-cap USD]` | `--live` uses saved providers and prices; request caps may only lower saved ceilings |
+| execute | `--live` | Uses saved providers and prices |
 | daemon env | `OPENAI_API_KEY` | Only for explicitly opted-in provider calls |
 | tests | `HARNESS_PYTHON` | Optional test worker interpreter override |
 
@@ -29,9 +28,11 @@ structured output, context/output limits, prices per million tokens, availabilit
 and privacy. Routing low/medium/high fields reference logical IDs. High-risk tasks
 use the high route. Missing/unavailable/incompatible routes fail closed.
 
-Live run/daily budgets must be nonzero (integer microdollars). Enforcement uses
-configured estimates: review prices/account availability before authorizing spend.
-No production model ID or price is assumed.
+Spend is estimated from the configured prices and reported, never enforced: there
+are no task, run or daily spend caps, so review prices/account availability before
+authorizing live work. No production model ID or price is assumed. Older
+`budget:` config sections, saved `run_cap_microdollars`/`daily_cap_microdollars`,
+plan `cost_cap_usd` and team `budget_usd` values are accepted and ignored.
 
 ## Bounds
 
@@ -44,9 +45,8 @@ Coder limits follow Claude Code's defaults: up to 32,000 output tokens per respo
 (lower if the model's maximum is lower), a 600-second timeout per model call, and
 `repo.read` returning up to 2000 lines or 100 KiB (about 25k tokens) per call.
 Planned subtasks allow 1000 tool calls, 1,000,000 output tokens and one hour of wall
-clock, with at most three transient retries per turn. Spend is bounded by the subtask,
-run and daily caps; each subtask may use half the run cap so two can
-run at once, and every model-call reservation is settled to its measured cost.
+clock, with at most three transient retries per turn. Each model call's worst-case cost is
+estimated up front and settled to its measured cost, for reporting only.
 Provider responses: 2 MiB. Event polling: 1000 rows, 25 seconds, 64 concurrent
 waiters.
 
@@ -139,7 +139,7 @@ on the uncommitted diff. `"review": "risky"` (the default) reviews medium- and
 high-risk tasks, `"always"` reviews every task, and `"off"` disables the stage. The
 highest-precedence settings file decides.
 - The reviewer runs on the strong tier for high-risk tasks and the main tier
-  otherwise. Its budget is carved from the task like any subagent's.
+  otherwise. Its output tokens are a share of the task's, like any subagent's.
 - `VERDICT: request_changes` items go back to the coder in the same conversation,
   for at most two rounds. The checks then run and the reviewer is asked again.
 - A high-risk change that is still not approved after two rounds stops with

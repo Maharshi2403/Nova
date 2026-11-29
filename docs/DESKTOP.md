@@ -40,13 +40,13 @@ permissions; worktrees are not an OS sandbox.
 
 The task-plan editor constructs an operator-authored plan without JSON. Enter a
 high-level goal, then each task's title, description, allowed paths, use case, risk,
-complexity, acceptance argv and spend cap. One argument per line means exact argv,
+complexity and acceptance argv. One argument per line means exact argv,
 not shell syntax. A task can depend on the previous task or run independently.
 Automatic model-based goal decomposition is not part of this editor.
 
 Saving creates a proposed plan. Review the task scope and acceptance, then approve
 that exact version. Execute is a separate action with a visible mode/command review.
-Live mode uses saved providers and budgets. Mock mode writes synthetic fixture text
+Live mode uses saved providers; spend is estimated and shown, never capped. Mock mode writes synthetic fixture text
 and belongs only in a disposable demo repository. Closing the window leaves Nova's
 independent service running. Pause stops new leases; Resume restores eligibility;
 Execute can restart a drained worker loop. A blocked task or conflict may require

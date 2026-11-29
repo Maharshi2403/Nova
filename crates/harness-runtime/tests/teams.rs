@@ -57,7 +57,7 @@ fn project_teams_override_and_report_mistakes() {
     assert!(dev.source.ends_with(".nova/teams/dev"), "{}", dev.source);
     let study = teams.iter().find(|t| t.name == "study").unwrap();
     assert_eq!(study.checker, Checker::Citations);
-    assert_eq!(study.budget_usd, Some(0.5));
+    // `budget_usd` above is a removed setting: older team files still load.
     assert_eq!(study.keywords, ["explain", "how does"]);
     assert_eq!(study.roles.len(), 1);
     assert_eq!(study.roles[0].tools, ["WebFetch", "WebSearch", "Read"]);
@@ -154,4 +154,15 @@ fn the_builtin_explain_team_reads_the_learning_profile() {
         "explain",
         "default outside a repository"
     );
+}
+
+#[test]
+fn explain_and_research_teams_can_save_files() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["explain", "research"] {
+        let team = teams::find(name, dir.path(), None).unwrap();
+        let tools = team.tools.clone().unwrap_or_default();
+        assert!(tools.iter().any(|t| t == "Write"), "{name}: {tools:?}");
+        assert!(team.prompt.contains("create the file with Write"), "{name}");
+    }
 }

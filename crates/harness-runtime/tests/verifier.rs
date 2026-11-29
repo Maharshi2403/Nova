@@ -40,7 +40,6 @@ async fn task_with_command(command: Vec<String>) -> (tempfile::TempDir, Store, T
                 max_tool_calls: 1,
                 max_output_tokens: 1,
                 timeout_seconds: 30,
-                cost_cap_usd: 0.0,
             },
         },
         state: harness_core::domain::TaskState::Pending,

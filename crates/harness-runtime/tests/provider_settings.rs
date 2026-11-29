@@ -153,7 +153,6 @@ fn automatic_tiers_select_workers_across_providers_and_escalate_risk() {
     ))
     .unwrap();
     let mut task = Task::new(RunId::new("routing-test").unwrap(), plan.tasks.remove(0)).unwrap();
-    task.spec.limits.cost_cap_usd = 1.0;
     let config = settings.live_config().unwrap();
     for saved in &settings.models {
         let model = config

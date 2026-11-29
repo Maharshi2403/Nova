@@ -110,10 +110,10 @@ async def code_task(assignment: StartTask, provider: ModelProvider, tool: Tool, 
             "file: write a skeleton, then add sections with old/new replacements."
         )
         truncations = 0
-        # Whole-task output budget. The model's per-response maximum limits each turn
+        # Whole-task output-token limit. The model's per-response maximum limits each turn
         # (below), not the task: capping the task by it would stop long tasks early.
         remaining = assignment.max_output_tokens
-        # Keep budget for a smaller retry after a cut-off response, but never limit one
+        # Keep tokens for a smaller retry after a cut-off response, but never limit one
         # response below what a large file needs (matches Rust MAX_RESPONSE_TOKENS).
         turn_cap = min(32_000, max(2048, remaining // 4))
         context_cap = int(runtime["context_byte_cap"])
@@ -130,7 +130,7 @@ async def code_task(assignment: StartTask, provider: ModelProvider, tool: Tool, 
         async with asyncio.timeout(assignment.timeout_seconds):
             for turn in range(max_model_turns):
                 if turn == max_model_turns - 1:
-                    required["turn_budget"] = (
+                    required["turn_limit"] = (
                         "This is the final model turn. Return completed or failed; "
                         "do not request a tool."
                     )
@@ -143,7 +143,7 @@ async def code_task(assignment: StartTask, provider: ModelProvider, tool: Tool, 
                 )
                 limit = min(remaining, int(runtime["max_output_tokens"]), turn_cap)
                 if limit <= 0:
-                    raise PermanentProviderError("output budget exhausted")
+                    raise PermanentProviderError("output token limit reached")
 
                 bound = prompt.byte_size + len(json.dumps(schema).encode()) + 512
 
@@ -250,7 +250,7 @@ async def code_task(assignment: StartTask, provider: ModelProvider, tool: Tool, 
                 if usage.output_tokens is None:
                     raise PermanentProviderError("unknown output usage prevents another model call")
                 remaining -= usage.output_tokens
-        emit("failed", Failed(reason="turn budget exhausted", retryable=True).model_dump())
+        emit("failed", Failed(reason="turn limit reached", retryable=True).model_dump())
     except (ProviderError, ValueError, KeyError, TypeError, TimeoutError) as exc:
         # Provider errors carry fixed messages (never bodies, prompts or credentials).
         # Other exceptions may embed model output or task data, so report only their class.

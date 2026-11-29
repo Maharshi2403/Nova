@@ -2,7 +2,6 @@
 
 pub mod broker;
 pub mod browser;
-pub mod budget;
 pub mod career;
 pub mod committer;
 pub mod compaction;
@@ -16,6 +15,7 @@ pub mod hooks;
 pub mod integration;
 pub mod live;
 pub mod locks;
+pub mod observe;
 pub mod orchestrator;
 pub mod permissions;
 pub mod planner;
@@ -43,6 +43,7 @@ pub mod worktree;
 
 pub mod catalog;
 pub mod chat;
+pub mod chat_worktrees;
 pub mod checks;
 pub mod claude_compat;
 pub mod commands;

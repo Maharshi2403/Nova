@@ -138,13 +138,6 @@ pub async fn plan_goal(
         .require(&selected.model_id, None, true)
         .map_err(|e| e.to_string())?
         .clone();
-    let run_cap = live.run_cap_microdollars as f64 / 1_000_000.0;
-    // The planning conversation may use a quarter of the run cap; live grants settle to
-    // measured cost, and the rest stays for the subtasks.
-    let planning_cap = run_cap / 4.0;
-    if !planning_cap.is_finite() || planning_cap <= 0.0 {
-        return Err("planning needs a positive run spend cap".into());
-    }
     let runners = test_runners();
     if runners.is_empty() {
         return Err("no test runner (python3, node, cargo, ...) found on this machine".into());
@@ -153,16 +146,12 @@ pub async fn plan_goal(
     let connection = connections
         .get(&model.provider)
         .ok_or("planning model provider is not connected")?;
-    // Two subtasks may run at once; each may use its share of the run cap. Live grants
-    // settle to measured cost, so this bounds spend without shrinking responses.
-    let task_cap = (run_cap / 2.0).max(0.01);
     let repo = Path::new(&project.repo_path);
     let context = crate::planner::PlanContext {
         project: project.clone(),
         goal: goal.to_owned(),
         runners: runners.clone(),
         max_tasks: MAX_SUBTASKS,
-        task_cost_cap_usd: task_cap,
         repository: repository_context(repo).await,
         project_memory: crate::project_memory::render(&crate::project_memory::load(
             repo,
@@ -177,22 +166,11 @@ pub async fn plan_goal(
         reason: format!("planning routes as {}", selected.reason),
         score: 0,
     };
-    let submission = crate::planner::run_planner(
-        python.clone(),
-        run_id,
-        context,
-        |task| {
-            crate::live::LiveBroker::new(
-                model.clone(),
-                task,
-                python.clone(),
-                connection.key.clone(),
-            )
+    let submission = crate::planner::run_planner(python.clone(), run_id, context, |task| {
+        crate::live::LiveBroker::new(model.clone(), task, python.clone(), connection.key.clone())
             .with_profile(connection.profile.clone())
             .with_routing(policy.clone(), live.registry.clone(), &decision)
-        },
-        planning_cap,
-    )
+    })
     .await?;
     validate(&submission.plan, project, &runners)?;
     Ok(PlannedGoal {

@@ -29,7 +29,6 @@ async fn fresh_db_migrates() {
         [
             "agents",
             "approvals",
-            "budget_reservations",
             "compactions",
             "events",
             "git_artifacts",

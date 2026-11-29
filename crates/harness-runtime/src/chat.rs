@@ -68,6 +68,12 @@ pub trait ChatUi {
     fn tool_started(&mut self, _name: &str, _summary: &str) {}
     /// Progress inside a running subagent (`agent` is its label, such as `explore#1`).
     fn subagent(&mut self, _agent: &str, _event: &str) {}
+    /// A structured report about the lead or a subagent (dashboards, stream-json).
+    fn agent_event(&mut self, _event: &crate::observe::AgentEvent) {}
+    /// Where a subagent's reply text goes while it streams.
+    fn agent_delta_sink(&self, _agent: &str) -> Option<crate::live::DeltaSink> {
+        None
+    }
 }
 
 pub struct ChatOptions {
@@ -144,10 +150,10 @@ pub struct ChatSession {
     ego_program: Option<PathBuf>,
     /// The lead's Ego Lite task space for search results pages.
     search_browser: Option<crate::browser::EgoBrowser>,
-    /// Session spend when the current user message started (team per-message budget).
-    message_start_usd: f64,
     /// Edits and commands during the current user message, for the team's checker.
     activity: Vec<crate::checks::Activity>,
+    /// Subagents started this session, so each gets a unique label (`explore#7`).
+    spawned: usize,
     check_rounds: u32,
     /// The profile as it was when the session opened. The system prompt is pinned for
     /// the whole conversation, so changes reach the model in the next session (and
@@ -179,7 +185,7 @@ fn chat_tools() -> Vec<String> {
     .collect()
 }
 
-fn session_task(cap: f64, use_case: UseCase) -> Result<Task, String> {
+fn session_task(use_case: UseCase) -> Result<Task, String> {
     let spec = TaskSpec {
         use_case,
         id: TaskId::new("chat").map_err(|e| e.to_string())?,
@@ -198,7 +204,6 @@ fn session_task(cap: f64, use_case: UseCase) -> Result<Task, String> {
             max_tool_calls: 1000,
             max_output_tokens: 1_000_000,
             timeout_seconds: SESSION_TIMEOUT_SECONDS,
-            cost_cap_usd: cap,
         },
     };
     let mut task = Task::new(RunId::new("chat").map_err(|e| e.to_string())?, spec)
@@ -334,8 +339,7 @@ impl ChatSession {
                     model.provider
                 )
             })?;
-        let cap = live_config.run_cap_microdollars as f64 / 1_000_000.0;
-        let task = session_task(cap, team.use_case)?;
+        let task = session_task(team.use_case)?;
         let decision = RoutingDecision {
             role: "chat".into(),
             tier: ModelTier::Main,
@@ -519,8 +523,8 @@ impl ChatSession {
             search_key: None,
             ego_program,
             search_browser: None,
-            message_start_usd: 0.0,
             activity: Vec::new(),
+            spawned: 0,
             check_rounds: 0,
             profile_block,
         })
@@ -882,7 +886,6 @@ impl ChatSession {
         use harness_core::hooks::HookEvent;
         let before = self.live.transcript().len();
         if self.stop_rounds == 0 && self.check_rounds == 0 {
-            self.message_start_usd = self.live.spent().0;
             self.activity.clear();
         }
         let mut notes = Vec::new();
@@ -932,15 +935,16 @@ impl ChatSession {
             allowed_tools,
             max_tool_calls: 1000,
             max_model_turns: Some(self.max_turns),
-            max_output_tokens: u32::try_from(self.live.remaining().1)
+            max_output_tokens: u32::try_from(self.live.remaining_output())
                 .unwrap_or(u32::MAX)
                 .max(1),
             timeout_seconds: SESSION_TIMEOUT_SECONDS,
-            cost_cap_usd: self.live.remaining().0,
         };
         let mut spec = WorkerSpec::python_worker(&self.python);
         spec.cwd = Some(self.root.clone());
         let mut worker = Worker::spawn(&spec).map_err(|e| e.to_string())?;
+        // This worker sends its own system prompt and tools for the current mode.
+        self.live.release_prefix();
         let interrupted = std::mem::take(&mut self.interrupted);
         self.live.set_delta_sink(ui.delta_sink());
         let mut broker = ChatBroker {
@@ -1147,6 +1151,9 @@ pub fn summarize_call(name: &str, input: &serde_json::Map<String, Value>) -> Str
                 .map_or(0, Vec::len)
         ),
         "BashOutput" | "KillShell" => field("shell_id"),
+        "Task" => format!("{}: {}", field("subagent_type"), field("description")),
+        "WebFetch" => field("url"),
+        "WebSearch" => field("query"),
         _ => String::new(),
     };
     let text = text.replace('\n', " ");
@@ -1666,15 +1673,6 @@ impl ToolBroker for ChatBroker<'_> {
                 }
             }
             "model.turn" | "model.compact" => {
-                if let Some(budget) = self.session.team.budget_usd
-                    && self.session.live.spent().0 - self.session.message_start_usd >= budget
-                {
-                    return deny(format!(
-                        "budget_exhausted: this message used the {} team's ${budget:.2} budget; \
-                         answer with what you have and say what is unfinished",
-                        self.session.team.name
-                    ));
-                }
                 let (response, _) = if request.tool == "model.turn" {
                     self.turns += 1;
                     self.ui.model_turn();
@@ -1720,6 +1718,8 @@ impl ToolBroker for ChatBroker<'_> {
                         }
                     }
                 }
+                let usage = crate::observe::usage(crate::observe::LEAD, &self.session.live);
+                self.ui.agent_event(&usage);
                 response
             }
             "browser.run" => self.browser(request).await,

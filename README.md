@@ -1,6 +1,6 @@
 # Nova — local coding-agent harness
 
-Rust owns task state, scheduling, budgets, permissions, verification and Git
+Rust owns task state, scheduling, permissions, verification and Git
 integration. Python proposes plans and coding actions through versioned JSONL.
 The CLI and native macOS dashboard talk to an authenticated loopback daemon.
 
@@ -80,10 +80,9 @@ the team by keyword and says which it chose; `--team NAME` or `/team NAME` choos
 directly, and `/team` lists them. Headless runs use `--team` or `dev`. A team is a
 folder, `.nova/teams/<name>/` in a project or `~/.nova/teams/<name>/`, with a `team.md`
 (frontmatter `name`, `description`, `use_case`, `tools`, `profile`, `checker`, `tier`,
-`budget_usd`, `keywords`, then the team's instructions) and optional `agents/*.md`
+`keywords`, then the team's instructions) and optional `agents/*.md`
 roles that only that team can start, which may also use WebFetch and WebSearch. Project
-teams override personal ones, which override built-ins. `budget_usd` caps what one
-message may spend, enforced by Nova. `checker: tests` makes Nova check, when the agent
+teams override personal ones, which override built-ins. `checker: tests` makes Nova check, when the agent
 finishes, that a test, build or check command passed after its last edit; if not, the
 agent is sent back (twice at most) and an answer that still fails is marked
 `⚠ Unverified`.
@@ -91,11 +90,29 @@ agent is sent back (twice at most) and an answer that still fails is marked
 **Subagents.** The agent can hand self-contained work to subagents with the Task tool:
 `explore` (fast, read-only search), `reviewer`, `debugger`, `general`, or a type from
 `.nova/agents` / `.claude/agents`. Each starts with a fresh context, runs at its type's
-model tier, and spends from a share of the session's budget; only its final report
-returns. Several run in parallel, and parallel ones are read-only. A subagent's
-approvals are asked in your terminal, prefixed with its name (`[general#1] Run ...?`),
-and "always" answers apply to the whole session. Subagents in chat cannot start their
-own subagents.
+model tier, and has its own allowance (200 tool calls, 64k output tokens, 30 minutes);
+only its final report returns. Up to 32 run in parallel, for every team. In a git
+repository, parallel subagents that edit each get their own worktree of your checkout
+(uncommitted and untracked files included; your index and branch are untouched). When
+the batch ends Nova applies each one's changes to your checkout in turn; a change that
+conflicts with an earlier one is not applied and is kept on a branch
+`nova/<session>/<agent>` for you to merge, and the lead is told. Outside a git repository
+parallel subagents are read-only. A subagent's approvals are asked in your terminal,
+prefixed with its name (`[general#1] Run ...?`), and "always" answers apply to the whole
+session. Subagents in chat cannot start their own subagents.
+
+**Agent dashboard.** While agents work, `nova chat` switches to a full-screen dashboard:
+a header with running/done/failed counts, a progress bar (agents finished, or the lead's
+todo list), output tokens and estimated spend; a live grid of the lead and every
+subagent with its tier, what it is doing now (the tool it runs, or the text it is
+writing as it streams), turns, tools, output tokens and time; and the selected agent's
+detail: its brief, context-window gauge, worktree and merge result, and a log of what it
+said and every tool call with its result. Keys: ↑/↓ or j/k select, Enter zooms the
+detail, `t` hides what agents said, `f` shows failures only, Esc returns to the lead,
+Ctrl-C interrupts. Approvals open as a modal naming the agent that asks. When the
+message is done the dashboard closes and the lead's tool calls, its answer and a table
+of the subagents stay in your scrollback; `/agents` shows that table again. `--plain`
+(or `NOVA_PLAIN=1`) keeps the line-by-line view.
 
 **Documents.** Read also opens PDF and DOCX files (up to 20 MB, 200 PDF pages) as
 extracted text, so the agent can work with resumes, papers and specifications. PDF
@@ -124,7 +141,7 @@ and screens every query, and approving the search covers opening that results pa
 Each searcher subagent uses its own Ego Lite task space, so parallel searches don't
 collide.
 Alternatively `nova search set native` uses Anthropic's own web search (no extra key,
-about $0.01 per search, charged to the session budget). The provider writes and runs
+about $0.01 per search, counted in the session's estimated spend). The provider writes and runs
 those queries, so Nova cannot screen them. It is offered only with Anthropic models and
 only to teams that never read your profile (dev, research). Explain and career keep
 using the Brave backend when that is set up.
@@ -160,8 +177,18 @@ as a warning. A project's hooks, allow rules and permission mode apply only afte
 trust that folder, and any change to them asks again; its deny and ask rules always
 apply. Set `NOVA_IGNORE_CLAUDE_CONFIG=1` to skip all of this. Background task runs
 read only `.nova` settings.
-`--model <registry id>` picks a model; the default is the main tier.
-`--output-format stream-json` prints one JSON event per line.
+`--model <registry id>` picks a model; the default is the main tier. In chat, `/model`
+(or `/models`) opens a picker listing every model of every connected provider, grouped
+by provider with ready models first; type to filter, Tab shows image/audio models too.
+Enter switches to a ready model and asks whether to keep it for this session only or
+also make it the team's default. Enter on a model marked "needs setup" (one Nova has no
+catalog entry for, such as many DeepSeek or local models) opens a form for its context
+window, output limit, prices and tool-calling support, saves it, and selects it.
+`nova models pick` does the same outside chat and sets the default for every team or
+one of them.
+`--output-format stream-json` prints one JSON event per line. Agent events (`"subtype":"agent"`: spawned,
+running, turn, said, tool, tool_done, usage, finished, merged) report the lead and each
+subagent.
 
 ## Operate
 
@@ -173,7 +200,9 @@ nova
 ```
 
 `nova` starts the service in the background or connects if it is already running.
-`nova start` does the same thing. `nova stop` safely stops an idle service; active
+`nova start` does the same thing. `nova settings` (or `/settings` in chat) opens an
+interactive menu for the permission mode, allow/ask/deny rules, code review, default
+model, web search, worker Python and folder trust. `nova stop` safely stops an idle service; active
 runs must finish or be paused/cancelled first. `nova --help` lists the commands.
 Use `nova ui` to open the small floating island panel after installing the desktop
 bundle; see [desktop setup](docs/DESKTOP.md). It opens as a compact Nova logo/status
@@ -212,8 +241,9 @@ and discovers models available to your account. Use IDs printed by `models list`
 OpenAI-compatible services (including OpenRouter and local servers) use
 `nova providers add NAME --kind compatible --base-url URL`; `openrouter` is also a
 preset. See [provider setup](docs/PROVIDERS.md) for metadata and routing details.
-Live coding requires `--live` and task/run/daily budgets. The daemon uses saved
-provider settings; `nova budget set --run USD --daily USD` sets spend ceilings.
+Live coding requires `--live`; the daemon uses saved provider settings. Spend is
+estimated from model prices and reported per call and per run, but never stops an agent:
+there are no task, run, daily or per-message spend caps.
 Never put credentials in plans or config files.
 Paid-provider smoke testing has not been performed as part of this build.
 

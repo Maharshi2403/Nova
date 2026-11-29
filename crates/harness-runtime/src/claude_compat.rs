@@ -207,15 +207,31 @@ pub fn is_trusted(data_dir: &Path, repo: &Path) -> bool {
 }
 
 pub fn remember_trust(data_dir: &Path, repo: &Path) -> Result<(), String> {
+    update_trust(data_dir, |map| {
+        map.insert(
+            repo.to_string_lossy().into_owned(),
+            fingerprint(&privileged(repo)).into(),
+        );
+    })
+}
+
+/// Stop trusting the folder: its hooks, allow rules and mode stop applying.
+pub fn forget_trust(data_dir: &Path, repo: &Path) -> Result<(), String> {
+    update_trust(data_dir, |map| {
+        map.remove(&*repo.to_string_lossy());
+    })
+}
+
+fn update_trust(
+    data_dir: &Path,
+    change: impl FnOnce(&mut Map<String, Value>),
+) -> Result<(), String> {
     let path = trust_path(data_dir);
     let mut map: Map<String, Value> = std::fs::read(&path)
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default();
-    map.insert(
-        repo.to_string_lossy().into_owned(),
-        fingerprint(&privileged(repo)).into(),
-    );
+    change(&mut map);
     std::fs::create_dir_all(data_dir).map_err(|e| e.to_string())?;
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, Value::Object(map).to_string())

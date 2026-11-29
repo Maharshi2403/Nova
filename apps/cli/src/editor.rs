@@ -465,6 +465,40 @@ pub fn complete_path(root: &Path, partial: &str) -> Vec<String> {
 }
 
 /// A numbered choice in a box: digits pick directly, ↑/↓ + Enter select, Esc cancels.
+/// One line of text in raw mode: `hint` above, `label` before the cursor. Enter returns
+/// the trimmed text; Esc or Ctrl-C returns `None`; Ctrl-U clears the line.
+pub fn prompt_line(keys: &SharedKeys, hint: &str, label: &str, initial: &str) -> Option<String> {
+    let mut text = initial.to_owned();
+    if !hint.is_empty() {
+        print!("\r\x1b[2m{hint}\x1b[0m\r\n");
+    }
+    let result = loop {
+        print!("\r\x1b[K\x1b[36m{label}\x1b[0m {text}");
+        let _ = std::io::stdout().flush();
+        let key = keys
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .next(Duration::from_millis(500));
+        match key {
+            Some(Key::Char(c)) if !c.is_control() => text.push(c),
+            Some(Key::Paste(pasted)) => {
+                text.extend(pasted.chars().filter(|c| !c.is_control()));
+            }
+            Some(Key::Backspace) => {
+                text.pop();
+            }
+            Some(Key::Ctrl('u')) => text.clear(),
+            Some(Key::Enter) => break Some(text.trim().to_owned()),
+            Some(Key::Esc | Key::Ctrl('c')) => break None,
+            None if keys.lock().unwrap_or_else(|e| e.into_inner()).closed() => break None,
+            _ => {}
+        }
+    };
+    print!("\r\n");
+    let _ = std::io::stdout().flush();
+    result
+}
+
 pub fn choose(keys: &SharedKeys, title: &[String], options: &[String]) -> Option<usize> {
     let width = crate::term::width().clamp(30, 100);
     let mut selected = 0usize;

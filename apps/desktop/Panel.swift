@@ -292,7 +292,7 @@ struct Dashboard: View {
         Text(
           model.plan?.requires_attention?.isEmpty == false
             ? "Package scripts or make targets need attention in Details. Review their exact commands before approval. Approval does not start workers."
-            : "Review task scope, acceptance commands and budgets in Details first. Approval does not start workers."
+            : "Review task scope, and acceptance commands in Details first. Approval does not start workers."
         )
       }
       .confirmationDialog(
@@ -568,7 +568,6 @@ struct CompactRunDetails: View {
                       ?? "Assertion"
                   ).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
                 }
-                Text(String(format: "Spend cap $%.2f", task.limits.cost_cap_usd)).font(.caption2)
                 Divider()
               }
             }

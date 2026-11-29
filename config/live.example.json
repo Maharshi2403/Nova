@@ -18,7 +18,5 @@
     "low_model": "reviewed-coder",
     "medium_model": "reviewed-coder",
     "high_model": "reviewed-coder"
-  },
-  "run_cap_microdollars": 1000000,
-  "daily_cap_microdollars": 5000000
+  }
 }

@@ -69,7 +69,6 @@ pub struct PlanContext {
     pub goal: String,
     pub runners: Vec<String>,
     pub max_tasks: usize,
-    pub task_cost_cap_usd: f64,
     pub repository: Value,
     pub project_memory: String,
 }
@@ -198,7 +197,6 @@ impl ToolBroker for PlannerBroker {
                         "project_id": self.context.project.id.as_str(),
                         "test_runners": self.context.runners,
                         "max_tasks": self.context.max_tasks,
-                        "task_cost_cap_usd": self.context.task_cost_cap_usd,
                         "repository": self.context.repository,
                     },
                     "runtime": self.live.runtime_context(),
@@ -248,7 +246,7 @@ impl ToolBroker for PlannerBroker {
 }
 
 /// A synthetic task giving the planner's LiveBroker its identity and limits.
-pub(crate) fn planning_task(run: &str, goal: &str, cap: f64) -> Result<Task, String> {
+pub(crate) fn planning_task(run: &str, goal: &str) -> Result<Task, String> {
     let spec = TaskSpec {
         use_case: UseCase::Planning,
         id: TaskId::new("main-agent").map_err(|e| e.to_string())?,
@@ -270,7 +268,6 @@ pub(crate) fn planning_task(run: &str, goal: &str, cap: f64) -> Result<Task, Str
             max_tool_calls: PLANNER_MAX_CALLS,
             max_output_tokens: PLANNER_OUTPUT_TOKENS,
             timeout_seconds: PLANNER_TIMEOUT_SECONDS,
-            cost_cap_usd: cap,
         },
     };
     let mut task =
@@ -285,10 +282,9 @@ pub async fn run_planner(
     run_id: &str,
     context: PlanContext,
     make_live: impl FnOnce(&Task) -> LiveBroker,
-    planning_cap: f64,
 ) -> Result<PlanSubmission, String> {
     let root = PathBuf::from(&context.project.repo_path);
-    let task = planning_task(run_id, &context.goal, planning_cap)?;
+    let task = planning_task(run_id, &context.goal)?;
     let live = make_live(&task);
     let model = ModelRef {
         provider: live.model.provider.clone(),
@@ -314,7 +310,6 @@ pub async fn run_planner(
         max_model_turns: Some(PLANNER_MAX_CALLS),
         max_output_tokens: PLANNER_OUTPUT_TOKENS,
         timeout_seconds: PLANNER_TIMEOUT_SECONDS,
-        cost_cap_usd: planning_cap,
     };
     let mut spec = WorkerSpec::python_worker(python);
     spec.cwd = Some(root);
@@ -547,12 +542,7 @@ pub async fn synthesize(
     let connection = connections
         .get(&model.provider)
         .ok_or("planning model provider is not connected")?;
-    let cap = (live.run_cap_microdollars as f64 / 1_000_000.0) / 10.0;
-    let task = planning_task(
-        run.as_str(),
-        "Summarise the completed plan for the user",
-        cap,
-    )?;
+    let task = planning_task(run.as_str(), "Summarise the completed plan for the user")?;
     let mut broker = LiveBroker::new(model.clone(), &task, python, connection.key.clone())
         .with_profile(connection.profile.clone())
         .with_seed(seed.clone());

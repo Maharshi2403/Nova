@@ -71,7 +71,7 @@ class RetryingProvider:
                         else model_id
                     )
                     if not await self.authorize(selected, attempt):
-                        raise PermanentProviderError("routing policy or budget denied call")
+                        raise PermanentProviderError("routing policy or limits denied call")
                     try:
                         return await self.provider.complete(
                             messages=messages,

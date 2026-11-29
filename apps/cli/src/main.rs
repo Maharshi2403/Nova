@@ -4,10 +4,13 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 mod chat;
+mod dashboard;
 mod desktop;
 mod editor;
+mod model_picker;
 mod providers;
 mod settings;
+mod settings_menu;
 mod startup;
 mod term;
 mod ui;
@@ -69,6 +72,9 @@ struct Cli {
     /// Team for the session: dev, research, explain, career or a custom team.
     #[arg(long, global = true)]
     team: Option<String>,
+    /// Interactive chat without the full-screen agent dashboard (also NOVA_PLAIN=1).
+    #[arg(long, global = true)]
+    plain: bool,
     /// Same as `--permission-mode trusted`; risky commands still need approval.
     #[arg(long, global = true)]
     dangerously_skip_permissions: bool,
@@ -137,15 +143,13 @@ enum Command {
         #[command(subcommand)]
         command: providers::ProfileCommand,
     },
+    /// Change permissions, rules, code review, default model, web search and more
+    /// in an interactive menu.
+    Settings,
     /// Save daemon-owned execution settings.
     Config {
         #[command(subcommand)]
         command: settings::ConfigCommand,
-    },
-    /// Set saved live spend ceilings in USD.
-    Budget {
-        #[command(subcommand)]
-        command: settings::BudgetCommand,
     },
     /// Start Nova in the background, or connect to the running service.
     Start,
@@ -181,12 +185,6 @@ enum Command {
         /// Use the pinned last commit in isolated worktrees; leave unfinished files untouched.
         #[arg(long)]
         committed_snapshot: bool,
-        /// Optional per-execution USD ceiling, no greater than the saved run ceiling.
-        #[arg(long)]
-        run_cap: Option<f64>,
-        /// Optional per-execution USD ceiling, no greater than the saved daily ceiling.
-        #[arg(long)]
-        daily_cap: Option<f64>,
     },
     Init {
         repo: PathBuf,
@@ -319,6 +317,7 @@ fn main() {
                     disallowed_tools: cli.disallowed_tools.clone(),
                     append_system: cli.append_system_prompt.clone(),
                     team: cli.team.clone(),
+                    plain: cli.plain || std::env::var_os("NOVA_PLAIN").is_some(),
                 };
                 match (&cli.print, cli.command) {
                     (Some(flag_prompt), _) => {
@@ -417,6 +416,11 @@ fn execute(cli: Cli) -> Result<String, CliError> {
         Command::Routes { command } => {
             return providers::routes(&data_dir, command).map_err(CliError::Startup);
         }
+        Command::Models {
+            command: providers::ModelCommand::Pick,
+        } => {
+            return model_picker::pick_default(&data_dir).map_err(CliError::Startup);
+        }
         Command::Models { command } => {
             return providers::models(&data_dir, command).map_err(CliError::Startup);
         }
@@ -429,8 +433,8 @@ fn execute(cli: Cli) -> Result<String, CliError> {
         Command::Config { command } => {
             return settings::config(&data_dir, command, cli.json).map_err(CliError::Startup);
         }
-        Command::Budget { command } => {
-            return settings::budget(&data_dir, command, cli.json).map_err(CliError::Startup);
+        Command::Settings => {
+            return settings_menu::command(&data_dir).map_err(CliError::Startup);
         }
         other => other,
     };
@@ -444,7 +448,7 @@ fn execute(cli: Cli) -> Result<String, CliError> {
         | Command::Search { .. }
         | Command::Profile { .. }
         | Command::Config { .. }
-        | Command::Budget { .. }
+        | Command::Settings
         | Command::Start
         | Command::Stop
         | Command::Chat { .. }
@@ -482,19 +486,9 @@ fn execute(cli: Cli) -> Result<String, CliError> {
             concurrency,
             live,
             committed_snapshot,
-            run_cap,
-            daily_cap,
         } => {
             let commands = parse_test_commands(&test_commands)?;
-            let run_cap = run_cap
-                .map(settings::microdollars)
-                .transpose()
-                .map_err(CliError::Startup)?;
-            let daily_cap = daily_cap
-                .map(settings::microdollars)
-                .transpose()
-                .map_err(CliError::Startup)?;
-            client.request("POST", &format!("/v1/runs/{run_id}/execute"), Some(serde_json::json!({"allowed_test_commands":commands, "concurrency":concurrency,"live":live,"run_cap_microdollars":run_cap,"daily_cap_microdollars":daily_cap,"committed_snapshot":committed_snapshot})))?
+            client.request("POST", &format!("/v1/runs/{run_id}/execute"), Some(serde_json::json!({"allowed_test_commands":commands, "concurrency":concurrency,"live":live,"committed_snapshot":committed_snapshot})))?
         }
         Command::Init {
             repo,

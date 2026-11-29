@@ -1,6 +1,6 @@
 //! `Task` in chat (F-02, HANDOVER_V5_TEAMS.md). The chat agent starts subagents with
 //! fresh contexts. Rust decides everything the daemon's Task tool decides: the type's
-//! tools and tier, a budget carved from the session's remaining cap, and no writes for
+//! tools and tier, a share of the session's remaining output tokens, and no writes for
 //! parallel children. Children cannot start their own subagents in chat.
 //!
 //! Children share the session's permission state and terminal: an approval a child
@@ -17,7 +17,9 @@ use crate::{
         command::{CommandPolicy, RepoCommandBroker},
         write::RepoWriteBroker,
     },
+    chat_worktrees::MergeOutcome,
     live::LiveBroker,
+    observe::AgentEvent,
     subagents::{self, AgentDefinition},
     supervisor::{self, Outcome, ToolBroker},
     worker::{Worker, WorkerSpec},
@@ -38,8 +40,10 @@ use std::{
 };
 use tokio::sync::{Semaphore, watch};
 
-/// Tool calls and wall time one chat subagent may use.
+/// Tool calls, output tokens and wall time one chat subagent may use. Each child has its
+/// own allowance, so a batch of 32 does not split the session's.
 const CHILD_MAX_TOOL_CALLS: u32 = 200;
+const CHILD_OUTPUT_TOKENS: u32 = 64_000;
 const CHILD_TIMEOUT_SECONDS: u32 = 1800;
 
 /// What children share with the session while they run.
@@ -51,6 +55,8 @@ struct Shared<'u> {
 /// A child built before the batch starts.
 struct Prepared {
     label: String,
+    /// Where it works: the checkout, or its own worktree.
+    root: PathBuf,
     agent_type: String,
     description: String,
     read_only: bool,
@@ -61,6 +67,7 @@ struct Prepared {
 }
 
 struct Report {
+    label: String,
     description: String,
     agent_type: String,
     agent_id: String,
@@ -131,41 +138,84 @@ pub(super) async fn spawn(
             }
         }
     }
-    let (remaining_usd, remaining_out) = session.live.remaining();
-    let cap = subagents::carve_budget(remaining_usd, count);
-    let output = ((remaining_out as f64 * subagents::BUDGET_FRACTION) / count as f64) as u64;
-    let output = output.min(u64::from(u32::MAX)) as u32;
-    if cap <= 0.0 || output < 512 {
-        return deny("budget_exhausted: not enough budget left to run subagents");
-    }
-    let reserved = (cap * count as f64, u64::from(output) * count as u64);
-    if let Err(reason) = session.live.reserve_for_children(reserved.0, reserved.1) {
-        return deny(format!("budget_exhausted: {reason}"));
-    }
-    // Several children in one batch would edit the same checkout: none may write.
+    // Several children in one batch would edit the same checkout, so parallel writers
+    // each get their own git worktree, merged back when the batch ends. Outside a git
+    // repository top, parallel children stay read-only.
     let concurrent = count > 1;
+    let planning = session.mode == PermissionMode::Plan;
+    let wants_write = |def: &AgentDefinition| !def.read_only && !planning;
+    let snapshot = if concurrent && defs.iter().any(&wants_write) {
+        let dir = session.data_dir.join("worktrees").join(format!(
+            "chat-{}-{}",
+            session.id.chars().take(8).collect::<String>(),
+            session.spawned
+        ));
+        match crate::chat_worktrees::Snapshot::take(&session.root, &dir, &session.id).await {
+            Ok(snapshot) => snapshot,
+            Err(e) => {
+                ui.subagent("Task", &format!("parallel edits unavailable: {e}"));
+                None
+            }
+        }
+    } else {
+        None
+    };
     let mut prepared = Vec::with_capacity(count);
-    for (index, (spec, def)) in args.tasks.into_iter().zip(defs).enumerate() {
-        let writes = !def.read_only && !concurrent && session.mode != PermissionMode::Plan;
+    let mut lanes: Vec<Option<crate::chat_worktrees::Lane>> = Vec::with_capacity(count);
+    for (spec, def) in args.tasks.into_iter().zip(defs) {
+        session.spawned += 1;
+        let index = session.spawned;
+        let label = format!("{}#{index}", def.name);
+        let lane = match (&snapshot, wants_write(&def)) {
+            (Some(snapshot), true) => match snapshot.lane(&label).await {
+                Ok(lane) => Some(lane),
+                Err(e) => {
+                    ui.subagent(&label, &format!("no worktree ({e}); running read-only"));
+                    None
+                }
+            },
+            _ => None,
+        };
+        let writes = wants_write(&def) && (!concurrent || lane.is_some());
+        let root = lane
+            .as_ref()
+            .map_or_else(|| session.root.clone(), |l| l.path.clone());
         match prepare(
             session,
             &def,
             writes,
-            cap,
-            output,
-            index + 1,
+            &root,
+            index,
             spec.description,
             spec.prompt,
         ) {
-            Ok(child) => prepared.push(child),
+            Ok(mut child) => {
+                child.live.set_delta_sink(ui.agent_delta_sink(&child.label));
+                ui.agent_event(&AgentEvent::Spawned {
+                    id: child.label.clone(),
+                    parent: crate::observe::LEAD.into(),
+                    agent_type: child.agent_type.clone(),
+                    tier: child.live.tier().as_str().into(),
+                    model: child.live.model.id.clone(),
+                    description: child.description.chars().take(200).collect(),
+                    writes,
+                    worktree: lane.as_ref().map(|l| l.path.display().to_string()),
+                });
+                prepared.push(child);
+                lanes.push(lane);
+            }
             Err(reason) => {
-                session.live.settle_children(reserved, (0.0, 0));
+                if let Some(snapshot) = &snapshot {
+                    for lane in lanes.into_iter().flatten().chain(lane) {
+                        snapshot.drop_lane(lane).await;
+                    }
+                    snapshot.finish().await;
+                }
                 return deny(reason);
             }
         }
     }
     let python = session.python.clone();
-    let root = session.root.clone();
     let project_memory = session.project_memory.clone();
     let hooks = session.hooks.clone();
     let hook_base = json!({
@@ -199,7 +249,7 @@ pub(super) async fn spawn(
                     project_memory: project_memory.clone(),
                     hooks: hooks.clone(),
                     hook_base: hook_base.clone(),
-                    root: root.clone(),
+                    root: p.root,
                 };
                 Box::pin(run(
                     child,
@@ -217,9 +267,45 @@ pub(super) async fn spawn(
     let used = reports
         .iter()
         .fold((0.0, 0u64), |acc, r| (acc.0 + r.used.0, acc.1 + r.used.1));
-    session.live.settle_children(reserved, used);
+    // Children have their own output allowance; only their spend adds to the session's.
+    session.live.settle_children(0, used);
+    // Merge each writer's worktree back in batch order.
+    let mut merges: Vec<Option<String>> = Vec::with_capacity(reports.len());
+    for (report, lane) in reports.iter().zip(lanes) {
+        let (Some(snapshot), Some(lane)) = (&snapshot, lane) else {
+            merges.push(None);
+            continue;
+        };
+        let (ok, note) = match snapshot.merge(lane).await {
+            Ok(MergeOutcome::Unchanged) => (true, "it changed no files".to_owned()),
+            Ok(MergeOutcome::Applied(paths)) => (
+                true,
+                format!(
+                    "its changes were applied to the checkout: {}",
+                    paths.join(", ")
+                ),
+            ),
+            Ok(MergeOutcome::Kept { branch, reason }) => (
+                false,
+                format!(
+                    "its changes conflict with another subagent's and were NOT applied; they \
+                     are on branch {branch} ({reason})"
+                ),
+            ),
+            Err(e) => (false, format!("its changes could not be merged: {e}")),
+        };
+        ui.agent_event(&AgentEvent::Merged {
+            id: report.label.clone(),
+            ok,
+            summary: note.clone(),
+        });
+        merges.push(Some(note));
+    }
+    if let Some(snapshot) = &snapshot {
+        snapshot.finish().await;
+    }
     let mut results = Vec::with_capacity(reports.len());
-    for report in reports {
+    for (report, merge) in reports.into_iter().zip(merges) {
         let (ok, mut text) = match &report.outcome {
             Ok(text) => (true, text.clone()),
             Err(reason) => (
@@ -230,6 +316,22 @@ pub(super) async fn spawn(
                 ),
             ),
         };
+        ui.agent_event(&AgentEvent::Finished {
+            id: report.label.clone(),
+            ok,
+            summary: text
+                .lines()
+                .next()
+                .unwrap_or("")
+                .chars()
+                .take(200)
+                .collect(),
+        });
+        if let Some(merge) = merge {
+            text.push_str(&format!(
+                "\n[Nova: this subagent worked in its own worktree; {merge}]"
+            ));
+        }
         let hook = session
             .run_hook(
                 HookEvent::SubagentStop,
@@ -266,14 +368,13 @@ pub(super) async fn spawn(
     }
 }
 
-/// Build one child: model for its tier, budgeted task, tool grants and brokers.
+/// Build one child: model for its tier, its task limits, tool grants and brokers.
 #[allow(clippy::too_many_arguments)]
 fn prepare(
     session: &mut ChatSession,
     def: &AgentDefinition,
     writes: bool,
-    cap: f64,
-    output: u32,
+    root: &Path,
     index: usize,
     description: String,
     prompt: String,
@@ -303,8 +404,8 @@ fn prepare(
     let model = cross.unwrap_or(model);
     let connection = session.connection_for(&model.provider)?;
     let (key, profile) = (connection.key.clone(), connection.profile.clone());
-    let mut task = session_task(cap, session.team.use_case)?;
-    task.spec.limits.max_output_tokens = output;
+    let mut task = session_task(session.team.use_case)?;
+    task.spec.limits.max_output_tokens = CHILD_OUTPUT_TOKENS;
     task.spec.limits.max_tool_calls = CHILD_MAX_TOOL_CALLS;
     task.spec.limits.timeout_seconds = CHILD_TIMEOUT_SECONDS;
     let decision = RoutingDecision {
@@ -335,10 +436,10 @@ fn prepare(
         session.live.agent_id(),
     );
     let tools = subagents::broker_grants(&def.tools, writes, false);
-    let inner = RepoWriteBroker::new(&session.root, &tools, &task.spec.candidate_paths)
+    let inner = RepoWriteBroker::new(root, &tools, &task.spec.candidate_paths)
         .map_err(|e| e.to_string())
         .and_then(|w| {
-            RepoCommandBroker::new(w, &session.root, &tools, CommandPolicy::default())
+            RepoCommandBroker::new(w, root, &tools, CommandPolicy::default())
                 .map_err(|e| e.to_string())
         })
         .map_err(|e| format!("unavailable: {e}"))?
@@ -355,12 +456,12 @@ fn prepare(
         allowed_tools: tools,
         max_tool_calls: CHILD_MAX_TOOL_CALLS,
         max_model_turns: Some(CHILD_MAX_TOOL_CALLS),
-        max_output_tokens: output,
+        max_output_tokens: CHILD_OUTPUT_TOKENS,
         timeout_seconds: CHILD_TIMEOUT_SECONDS,
-        cost_cap_usd: cap,
     };
     Ok(Prepared {
         label: format!("{}#{index}", def.name),
+        root: root.to_path_buf(),
         agent_type: def.name.clone(),
         subagent: json!({
             "type": def.name,
@@ -418,7 +519,9 @@ async fn run(
     agent_type: String,
 ) -> Report {
     let agent_id = child.live.agent_id();
+    let label = child.label.clone();
     let _slot = slots.acquire().await;
+    child.ui(|ui| ui.agent_event(&AgentEvent::Running { id: label.clone() }));
     let outcome: Result<String, String> = async {
         let mut spec = WorkerSpec::python_worker(python);
         spec.cwd = Some(child.root.clone());
@@ -457,6 +560,7 @@ async fn run(
     }
     .await;
     Report {
+        label,
         description,
         agent_type,
         agent_id,
@@ -529,7 +633,14 @@ impl Child<'_, '_> {
         }
         let label = self.label.clone();
         let short: String = shown.chars().take(80).collect();
-        self.ui(|ui| ui.subagent(&label, &format!("{tool} {short}")));
+        self.ui(|ui| {
+            ui.subagent(&label, &format!("{tool} {short}"));
+            ui.agent_event(&AgentEvent::Tool {
+                id: label.clone(),
+                tool: tool.to_owned(),
+                summary: short.clone(),
+            });
+        });
         if tool == "Bash" && !argv.is_empty() {
             self.inner.approve(argv);
         }
@@ -556,6 +667,13 @@ impl Child<'_, '_> {
         if !ok {
             self.ui(|ui| ui.subagent(&label, &format!("{tool} failed: {summary}")));
         }
+        self.ui(|ui| {
+            ui.agent_event(&AgentEvent::ToolDone {
+                id: label.clone(),
+                ok,
+                summary: summary.chars().take(200).collect(),
+            })
+        });
         response
     }
 }
@@ -714,8 +832,27 @@ impl ToolBroker for Child<'_, '_> {
                     error: None,
                 }
             }
-            "model.turn" => self.live.turn(request).await.0,
-            "model.compact" => self.live.compact(request).await.0,
+            "model.turn" | "model.compact" => {
+                let id = self.label.clone();
+                self.ui(|ui| ui.agent_event(&AgentEvent::Turn { id: id.clone() }));
+                let response = if request.tool == "model.turn" {
+                    self.live.turn(request).await.0
+                } else {
+                    self.live.compact(request).await.0
+                };
+                let said = crate::observe::last_said(&self.live);
+                let usage = crate::observe::usage(&id, &self.live);
+                self.ui(|ui| {
+                    if let Some(text) = said {
+                        ui.agent_event(&AgentEvent::Said {
+                            id: id.clone(),
+                            text,
+                        });
+                    }
+                    ui.agent_event(&usage);
+                });
+                response
+            }
             "repo.read" | "repo.glob" | "repo.search" | "repo.patch" | "cmd.run" | "cmd.output"
             | "cmd.kill" => self.repo_tool(request).await,
             "web.fetch" => self.web_fetch(request).await,

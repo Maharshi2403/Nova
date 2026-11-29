@@ -262,8 +262,7 @@ async fn launch_full(
             "version":1,
             "providers":[{"id":"fake","kind":"compatible","base_url":format!("http://127.0.0.1:{port}/v1"),
                 "credential":{"source":"environment","variable":key_var}}],
-            "models":[],"routes":{},"python":null,
-            "run_cap_microdollars":5000000,"daily_cap_microdollars":10000000
+            "models":[],"routes":{},"python":null
         })
         .to_string(),
     )
@@ -274,8 +273,7 @@ async fn launch_full(
             "supported_tools":["repo.patch","repo.read"],"structured_output":true,"context_window":64000,
             "max_output_tokens":4000,"input_usd_per_million_tokens":1,"output_usd_per_million_tokens":2,
             "available":true,"privacy":"private"}]},
-        "routing":{"low_model":"fake/coder","medium_model":"fake/coder","high_model":"fake/coder"},
-        "run_cap_microdollars":5000000,"daily_cap_microdollars":10000000
+        "routing":{"low_model":"fake/coder","medium_model":"fake/coder","high_model":"fake/coder"}
     }))
     .unwrap();
 
@@ -518,9 +516,7 @@ async fn truncated_model_output_is_charged_and_the_coder_recovers() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn grants_settle_to_measured_cost_so_large_reservations_do_not_starve_a_task() {
-    // Each grant reserves worst-case cost (about $0.02 here); two would exceed the cap.
-    // Measured calls cost $0.0002, so settled reservations leave room for every turn.
+async fn a_multi_turn_task_completes() {
     let (port, requests) = fake_provider(vec![
         patch("a.py", "VALUE = 0\n"),
         patch("a.py", "VALUE = 1\n"),
@@ -534,7 +530,7 @@ async fn grants_settle_to_measured_cost_so_large_reservations_do_not_starve_a_ta
         "NOVA_FAKE_E2E_KEY_SETTLE",
         &["a.py"],
         &["import a"],
-        |limits| limits.cost_cap_usd = 0.03,
+        |_| {},
     )
     .await;
     if let Err(t) = settle(&f).await {
@@ -578,8 +574,7 @@ async fn goal_fixture(
             "providers":[{"id":"fake","kind":"compatible","base_url":format!("http://127.0.0.1:{port}/v1"),
                 "credential":{"source":"environment","variable":key_var}}],
             "models":[saved("small","low",0.1), saved("mid","medium",1.0), saved("large","high",5.0)],
-            "routes":{},"python":python(),
-            "run_cap_microdollars":5000000,"daily_cap_microdollars":10000000
+            "routes":{},"python":python()
         })
         .to_string(),
     )
@@ -796,10 +791,10 @@ async fn engine_seeds_exact_acceptance_commands_for_live_coder() {
     );
 }
 
-/// CC-00: task limits now allow 1000 tool calls and 1M output tokens, so the per-task
-/// cost cap must be what stops a coder that never finishes.
+/// Spend is estimated for visibility only: a coder whose estimated spend passes what the
+/// old per-task cap allowed ($0.03, about six of these calls) still finishes its task.
 #[tokio::test(flavor = "multi_thread")]
-async fn task_cost_cap_binds_before_token_limits() {
+async fn estimated_spend_never_stops_a_coder() {
     let expensive = |content: &str| {
         (
             200,
@@ -813,34 +808,26 @@ async fn task_cost_cap_binds_before_token_limits() {
             }),
         )
     };
-    let script: Vec<Reply> = (0..200).map(|i| expensive(&format!("V = {i}\n"))).collect();
+    let mut script: Vec<Reply> = (0..10).map(|i| expensive(&format!("V = {i}\n"))).collect();
+    script.push(bash(&check("import a")));
+    script.push(done());
     let (port, requests) = fake_provider(script).await;
     let f = launch_with(
         port,
-        "NOVA_FAKE_E2E_KEY_COST_CAP",
+        "NOVA_FAKE_E2E_KEY_NO_COST_CAP",
         &["a.py"],
         &["import a"],
         |limits| {
             limits.max_tool_calls = 1000;
             limits.max_output_tokens = 1_000_000;
             limits.timeout_seconds = 3600;
-            limits.cost_cap_usd = 0.03;
         },
     )
     .await;
-    let task = settle(&f)
-        .await
-        .expect_err("a coder that never finishes must block");
-    let calls = *requests.lock().unwrap();
-    assert!(
-        (1..=6).contains(&calls),
-        "cost cap should stop the coder after a few calls, saw {calls}"
-    );
-    let reason = failure(&f, &task).await;
-    assert!(
-        reason.contains("spend cap exhausted"),
-        "unexpected failure reason: {reason}"
-    );
+    if let Err(t) = settle(&f).await {
+        panic!("blocked: {}", failure(&f, &t).await);
+    }
+    assert_eq!(*requests.lock().unwrap(), 12);
 }
 
 #[tokio::test(flavor = "multi_thread")]

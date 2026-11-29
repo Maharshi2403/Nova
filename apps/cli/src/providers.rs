@@ -195,6 +195,8 @@ pub fn profile(root: &Path, command: ProfileCommand) -> Result<String, String> {
 #[derive(Debug, Subcommand)]
 pub enum ModelCommand {
     List,
+    /// Pick a model from every connected provider and make it a default.
+    Pick,
     Sync {
         provider: String,
     },
@@ -365,6 +367,7 @@ pub fn providers(root: &Path, command: ProviderCommand) -> Result<String, String
 pub fn models(root: &Path, command: ModelCommand) -> Result<String, String> {
     let store = ProviderStore::new(root);
     match command {
+        ModelCommand::Pick => Err("`nova models pick` needs an interactive terminal".into()),
         ModelCommand::List => {
             let models = store.load()?.models;
             Ok(models
@@ -428,17 +431,46 @@ pub fn models(root: &Path, command: ModelCommand) -> Result<String, String> {
                 tier,
                 metadata_source: "operator configured".into(),
             };
-            if !row.ready() {
-                return Err("model requires structured output, context >=8192, positive output cap and valid prices".into());
-            }
-            store.update(|s| {
-                s.models.retain(|m| m.id != row.id);
-                s.models.push(row);
-                Ok(())
-            })?;
+            save_model(&store, row)?;
             Ok("Model configured.".into())
         }
     }
+}
+
+/// Make `model` the default for `use_case` (`coding`, `research`, ...).
+pub fn set_route(store: &ProviderStore, use_case: &str, model: &str) -> Result<(), String> {
+    let _: harness_core::domain::UseCase =
+        serde_json::from_value(serde_json::Value::String(use_case.to_owned())).map_err(|_| {
+            "use case must be coding, planning, review, debugging, architecture, fast, research, \
+             explain or career"
+        })?;
+    store.update(|s| {
+        if !s.models.iter().any(|m| m.id == model && m.ready()) {
+            return Err("route requires a ready model".into());
+        }
+        s.routes.insert(use_case.to_owned(), model.to_owned());
+        Ok(())
+    })?;
+    Ok(())
+}
+
+/// Save operator-supplied model metadata, replacing any earlier row for the model.
+pub fn save_model(store: &ProviderStore, row: SavedModel) -> Result<(), String> {
+    if !["low", "medium", "high"].contains(&row.tier.as_str()) {
+        return Err("tier must be low, medium or high".into());
+    }
+    if !row.ready() {
+        return Err("model requires structured output (tool calling), context >=8192, positive output cap and valid prices".into());
+    }
+    store.update(|s| {
+        if !s.providers.iter().any(|p| p.id == row.provider) {
+            return Err(format!("provider {} is not connected", row.provider));
+        }
+        s.models.retain(|m| m.id != row.id);
+        s.models.push(row);
+        Ok(())
+    })?;
+    Ok(())
 }
 
 #[derive(Debug, Subcommand)]
@@ -455,20 +487,7 @@ pub fn routes(root: &Path, command: RouteCommand) -> Result<String, String> {
             serde_json::to_string_pretty(&config).map_err(|_| "cannot format routing".into())
         }
         RouteCommand::Set { use_case, model } => {
-            let _: harness_core::domain::UseCase = serde_json::from_value(
-                serde_json::Value::String(use_case.clone()),
-            )
-            .map_err(
-                |_| "use case must be coding, planning, review, debugging, architecture, fast, research, \
-                 explain or career",
-            )?;
-            store.update(|s| {
-                if !s.models.iter().any(|m| m.id == model && m.ready()) {
-                    return Err("route requires a ready model".into());
-                }
-                s.routes.insert(use_case, model);
-                Ok(())
-            })?;
+            set_route(&store, &use_case, &model)?;
             Ok("Route saved.".into())
         }
         RouteCommand::Reset => {

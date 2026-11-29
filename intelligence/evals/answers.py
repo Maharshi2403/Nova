@@ -9,8 +9,8 @@ quality.
 Live mode (opt-in, never in CI): `--mode live --authorize-live --settings-dir DIR
 --judge-model ID` runs each case's live prompt on the configured models, then asks the
 judge model to score the answer 1-5 against the case's rubric. Use a judge from a
-different provider than the model under test. Spend is capped by Nova's per-message team
-budgets and `--max-usd`.
+different provider than the model under test. Answers whose reported cost exceeds
+`--max-usd` are not judged.
 """
 
 from __future__ import annotations
@@ -421,8 +421,6 @@ def run_case(cli: Path, case: AnswerCase) -> dict[str, Any]:
                         ],
                         "routes": {},
                         "python": sys.executable,
-                        "run_cap_microdollars": 5_000_000,
-                        "daily_cap_microdollars": 10_000_000,
                     }
                 ),
                 encoding="utf-8",
@@ -521,7 +519,7 @@ def run_live(
         )
         cost = float(answer.get("total_cost_usd") or 0)
         if cost > max_usd:
-            return {"name": case.name, "skipped": "over budget", "cost_usd": cost}
+            return {"name": case.name, "skipped": "over --max-usd", "cost_usd": cost}
         prompt = (
             "You are grading an assistant's answer. Rubric: "
             f"{case.rubric}\n\nQuestion:\n{case.live_prompt}\n\nAnswer:\n{answer.get('result', '')}"

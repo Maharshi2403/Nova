@@ -179,10 +179,13 @@ pub struct ProviderSettings {
     pub models: Vec<SavedModel>,
     pub routes: BTreeMap<String, String>,
     pub python: Option<PathBuf>,
-    pub run_cap_microdollars: u64,
-    pub daily_cap_microdollars: u64,
     #[serde(default)]
     pub audit: Vec<SettingsAudit>,
+    /// Spend caps were removed; settings saved earlier still carry them. Ignored.
+    #[serde(default, rename = "run_cap_microdollars", skip_serializing)]
+    _run_cap: serde::de::IgnoredAny,
+    #[serde(default, rename = "daily_cap_microdollars", skip_serializing)]
+    _daily_cap: serde::de::IgnoredAny,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -200,9 +203,9 @@ impl Default for ProviderSettings {
             models: vec![],
             routes: BTreeMap::new(),
             python: None,
-            run_cap_microdollars: 5_000_000,
-            daily_cap_microdollars: 10_000_000,
             audit: vec![],
+            _run_cap: serde::de::IgnoredAny,
+            _daily_cap: serde::de::IgnoredAny,
         }
     }
 }
@@ -214,12 +217,6 @@ impl ProviderSettings {
             || self.audit.len() > 1000
         {
             return Err("unsupported or oversized provider settings".into());
-        }
-        if self.run_cap_microdollars == 0
-            || self.daily_cap_microdollars == 0
-            || self.run_cap_microdollars > self.daily_cap_microdollars
-        {
-            return Err("saved spend caps must be positive with run at most daily".into());
         }
         let mut providers = HashSet::new();
         for profile in &self.providers {
@@ -554,8 +551,6 @@ impl ProviderSettings {
                 .map(|p| (p.id.clone(), p.kind))
                 .collect(),
             roles,
-            run_cap_microdollars: self.run_cap_microdollars,
-            daily_cap_microdollars: self.daily_cap_microdollars,
         })
     }
 }

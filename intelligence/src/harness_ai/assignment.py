@@ -32,7 +32,6 @@ class StartTask(_Strict):
     max_model_turns: int | None = Field(default=None, ge=1)
     max_output_tokens: int
     timeout_seconds: int
-    cost_cap_usd: float
 
 
 class ToolRequest(_Strict):

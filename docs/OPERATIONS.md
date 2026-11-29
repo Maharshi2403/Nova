@@ -59,10 +59,9 @@ nova execute RUN_ID --test-commands approved-tests.json --live
 ```
 
 The daemon selects the saved or bundled Python interpreter. Set a custom one with
-`nova config set python ABSOLUTE_PYTHON` before execution. Live routing, prices,
-and spend ceilings come from saved provider settings. Set ceilings with
-`nova budget set --run USD --daily USD`; `nova execute --run-cap USD --daily-cap USD`
-can lower them for one launch. Legacy native
+`nova config set python ABSOLUTE_PYTHON` before execution. Live routing and prices
+come from saved provider settings. Spend is estimated and reported; Nova has no
+spend ceilings, so no run is stopped for cost. Legacy native
 OpenAI/Anthropic configurations can use daemon-scoped OPENAI_API_KEY or
 ANTHROPIC_API_KEY when no saved profile exists. Keys never belong in argv or plans.
 
@@ -103,14 +102,14 @@ saved PIDs are not killed because they may have been reused.
 - **401/403:** token mismatch or browser-origin request. Native CLI authentication
   uses the protected token; browser-origin API access is denied.
 - **Execution denied:** check explicit trust, approved/running plan, clean original
-  repo, absolute Python path, exact test argv, routing capabilities and budgets.
+  repo, absolute Python path, exact test argv and routing capabilities.
 - **Module missing:** run `uv sync --locked --project intelligence` and pass its venv
   Python. Workers use isolated imports so repo modules cannot shadow harness_ai.
 - **Blocked/test failed:** inspect tasks, approvals, events and retained branches.
   SQLite `test_results` records commands, exit codes, duration and bounded redacted
   artifacts. Never manually edit task states or erase worktrees to fake completion.
 
-Hosted Windows/macOS CI and an authorized budgeted live smoke are required before
+Hosted Windows/macOS CI and an authorized live smoke are required before
 claiming a fully validated release. Local tests alone do not establish those gates.
 
 ## Working with unfinished local files
@@ -120,7 +119,7 @@ in desktop execution review. Nova runs the pinned last committed version in its
 isolated worktrees. Tracked edits and untracked files stay untouched and are not
 included as task input. The first accepted execution records its commit in an
 append-only execution.source event; resumes reuse that revision. Create a new run
-to use a newer commit. Trust, plan approval, exact command approvals, budgets and
+to use a newer commit. Trust, plan approval, exact command approvals and
 verification remain enforced. Normal API/CLI mode still requires a clean checkout.
 
 Path locks serialize potentially overlapping write scopes within a project.

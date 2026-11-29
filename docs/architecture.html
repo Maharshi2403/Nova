@@ -159,7 +159,7 @@ footer { margin-top: 64px; color: var(--muted); font-size: 0.85rem; border-top: 
       <ul>
         <li>Owns the conversation transcript and session state</li>
         <li>Holds API keys (vault) and makes every model call</li>
-        <li>Enforces permissions, approvals, budgets, timeouts</li>
+        <li>Enforces permissions, approvals, limits, timeouts; estimates spend</li>
         <li>Executes every file read/write and command through <em>brokers</em></li>
         <li>Runs tests itself, commits, merges, writes SQLite</li>
       </ul>
@@ -174,7 +174,7 @@ footer { margin-top: 64px; color: var(--muted); font-size: 0.85rem; border-top: 
       </ul>
     </div>
   </div>
-  <div class="callout">The model only <strong>proposes</strong>. Before anything happens, Rust checks scope, rules, budget and user approval. If Rust refuses, the model gets a refusal message as the tool result.</div>
+  <div class="callout">The model only <strong>proposes</strong>. Before anything happens, Rust checks scope, rules, limits and user approval. If Rust refuses, the model gets a refusal message as the tool result.</div>
 </section>
 
 <section id="layers">
@@ -371,7 +371,7 @@ footer { margin-top: 64px; color: var(--muted); font-size: 0.85rem; border-top: 
     <!-- 7 -->
     <line x1="355" y1="482" x2="820" y2="482" class="arrow-rust" marker-end="url(#s-r)"/>
     <text x="700" y="474" text-anchor="middle" class="label">⑦ transcript + tools (key on stdin)</text>
-    <text x="700" y="498" text-anchor="middle" class="small muted">budget checked first</text>
+    <text x="700" y="498" text-anchor="middle" class="small muted">limits checked, cost estimated</text>
 
     <!-- 8 -->
     <line x1="825" y1="528" x2="360" y2="528" class="arrow-ext" marker-end="url(#s-e)"/>
@@ -446,7 +446,7 @@ footer { margin-top: 64px; color: var(--muted); font-size: 0.85rem; border-top: 
     <div class="step"><div class="n">STEP 3</div><h4>ExitPlanMode</h4><p>Subtasks with files, test command, complexity, risk, dependencies.</p></div>
     <div class="step"><div class="n">STEP 4</div><h4>Rust validates</h4><p>DAG checked, plan stored in SQLite as <em>proposed</em>.</p></div>
     <div class="step human"><div class="n">STEP 5</div><h4>nova approve</h4><p>Nothing runs until you approve the plan.</p></div>
-    <div class="step"><div class="n">STEP 6</div><h4>Schedule</h4><p>Ready tasks leased; budget reserved; path locks; model chosen by tier.</p></div>
+    <div class="step"><div class="n">STEP 6</div><h4>Schedule</h4><p>Ready tasks leased; path locks; model chosen by tier.</p></div>
     <div class="step"><div class="n">STEP 7</div><h4>Worktree + agent</h4><p>One git worktree per attempt; agent writes only inside its assigned files.</p></div>
     <div class="step loop"><div class="n">STEP 8 · LOOP</div><h4>Rust runs tests</h4><p><code>feedback.rs</code>: if tests fail, the agent gets the output back (limited rounds).</p></div>
     <div class="step loop"><div class="n">STEP 9 · LOOP</div><h4>Reviewer subagent</h4><p><code>review.rs</code>: read-only review; requested changes go back to the coder.</p></div>
@@ -485,7 +485,7 @@ footer { margin-top: 64px; color: var(--muted); font-size: 0.85rem; border-top: 
       <text x="492" y="189">resolve type: built-in or .nova/.claude agents</text>
 
       <rect x="140" y="214" width="320" height="40" rx="6" class="box-plain"/>
-      <text x="152" y="239">budget = share of parent's remaining cap</text>
+      <text x="152" y="239">output tokens = share of parent's remaining</text>
       <rect x="480" y="214" width="320" height="40" rx="6" class="box-plain"/>
       <text x="492" y="239">model tier = child_tier(def, parent)</text>
 
@@ -559,7 +559,7 @@ footer { margin-top: 64px; color: var(--muted); font-size: 0.85rem; border-top: 
     <summary>apps/daemon · apps/desktop <span class="tag">server &amp; native UI</span></summary>
     <div class="tbl-wrap"><table>
       <tr><th>File</th><th>Purpose</th></tr>
-      <tr><td><code>daemon/src/lib.rs</code></td><td>Localhost HTTP API <code>/v1</code> with bearer token: projects, runs, plans, approvals, budgets, agents.</td></tr>
+      <tr><td><code>daemon/src/lib.rs</code></td><td>Localhost HTTP API <code>/v1</code> with bearer token: projects, runs, plans, approvals, agents.</td></tr>
       <tr><td><code>daemon/src/main.rs</code></td><td>Daemon entry point.</td></tr>
       <tr><td><code>desktop/Nova.swift</code> · <code>Panel.swift</code> · <code>Icon.swift</code></td><td>SwiftUI dashboard app, panel views and icon.</td></tr>
     </table></div>
@@ -590,8 +590,8 @@ footer { margin-top: 64px; color: var(--muted); font-size: 0.85rem; border-top: 
       <tr><td><code>planner.rs</code></td><td><code>nova goal</code>: main agent in plan mode, ends with ExitPlanMode subtasks.</td></tr>
       <tr><td><code>orchestrator.rs</code></td><td>Older one-shot goal → plan path.</td></tr>
       <tr><td><code>engine.rs</code></td><td>Background task execution: worker, subagent spawning, test feedback loop, reviewer, commit, integration.</td></tr>
-      <tr><td><code>live.rs</code></td><td><code>LiveBroker</code>: transcript, routing, budget, credentials, one provider process per model call, streaming.</td></tr>
-      <tr><td><code>subagents.rs</code></td><td>Built-in agent types, custom definitions, depth/budget/tool limits.</td></tr>
+      <tr><td><code>live.rs</code></td><td><code>LiveBroker</code>: transcript, routing, spend estimate, credentials, one provider process per model call, streaming.</td></tr>
+      <tr><td><code>subagents.rs</code></td><td>Built-in agent types, custom definitions, depth/output/tool limits.</td></tr>
       <tr><td><code>compaction.rs</code></td><td>Summarizes older history to free up context.</td></tr>
       <tr><td><code>worker.rs</code> · <code>supervisor.rs</code></td><td>Starts Python without a shell; heartbeats, timeouts, cancellation, message/turn limits.</td></tr>
       <tr><td><code>broker/read.rs</code></td><td>Read, glob, search with size limits.</td></tr>
@@ -608,7 +608,7 @@ footer { margin-top: 64px; color: var(--muted); font-size: 0.85rem; border-top: 
       <tr><td><code>review.rs</code></td><td>Reviewer subagent stage after tests pass.</td></tr>
       <tr><td><code>diff_gate.rs</code></td><td>Checks the diff stays inside the task's declared scope before commit.</td></tr>
       <tr><td><code>worktree.rs</code> · <code>committer.rs</code> · <code>integration.rs</code> · <code>git.rs</code></td><td>Worktree per attempt, idempotent commits, merging one task at a time, shell-free git.</td></tr>
-      <tr><td><code>pool.rs</code> · <code>scheduler.rs</code> · <code>readiness.rs</code> · <code>priority.rs</code> · <code>locks.rs</code> · <code>budget.rs</code></td><td>Picks ready tasks by priority, path locks, budget reserved before a worker starts.</td></tr>
+      <tr><td><code>pool.rs</code> · <code>scheduler.rs</code> · <code>readiness.rs</code> · <code>priority.rs</code> · <code>locks.rs</code></td><td>Picks ready tasks by priority and path locks before a worker starts.</td></tr>
       <tr><td><code>catalog.rs</code> · <code>provider_config.rs</code> · <code>vault.rs</code></td><td>Account model discovery, provider settings, key store.</td></tr>
       <tr><td><code>routing.rs</code> · <code>context.rs</code></td><td>Measures task complexity; fetches limited context with ripgrep.</td></tr>
       <tr><td><code>recovery.rs</code> · <code>sandbox.rs</code></td><td>Safe restart reconciliation; execution trust boundary.</td></tr>
@@ -624,7 +624,7 @@ footer { margin-top: 64px; color: var(--muted); font-size: 0.85rem; border-top: 
       <tr><td><code>plans.rs</code></td><td>Immutable plan versions with an explicit approval step.</td></tr>
       <tr><td><code>leases.rs</code></td><td>Exclusive, expiring ownership of a task attempt.</td></tr>
       <tr><td><code>approvals.rs</code></td><td>Single-use approvals tied to exact argv, cwd and attempt.</td></tr>
-      <tr><td><code>budgets.rs</code> · <code>usage.rs</code></td><td>Spend reservations before dispatch; settlement per call.</td></tr>
+      <tr><td><code>usage.rs</code></td><td>Per-call usage and estimated cost records.</td></tr>
       <tr><td><code>agents.rs</code></td><td>Append-only, redacted transcripts (compaction hides, never deletes).</td></tr>
       <tr><td><code>trust.rs</code> · <code>permissions.rs</code> · <code>verification.rs</code> · <code>git_artifacts.rs</code> · <code>execution.rs</code> · <code>dashboard.rs</code></td><td>Project trust, stored permissions, test evidence, commit identities, pinned revision, dashboard queries.</td></tr>
     </table></div>

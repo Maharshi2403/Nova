@@ -105,7 +105,6 @@ def main() -> None:
                             "max_tool_calls": 4,
                             "max_output_tokens": 1000,
                             "timeout_seconds": 30,
-                            "cost_cap_usd": 0,
                         },
                     }
                 )

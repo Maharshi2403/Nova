@@ -1,5 +1,5 @@
 //! Model-summarised context compaction (CC-08). Pure helpers;
-//! `LiveBroker::compact` performs the budgeted summary call and persists the result.
+//! `LiveBroker::compact` performs the summary call and persists the result.
 //!
 //! The summary replaces everything before the last [`KEEP_TURNS`] assistant turns.
 //! The task message, with its acceptance checks, is kept verbatim. Facts that the

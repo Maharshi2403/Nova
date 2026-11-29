@@ -1,7 +1,7 @@
 # Local packaging and release checklist
 
 Nothing here publishes, pushes or tags. Current bundles are local candidates until
-hosted Windows/macOS checks and an authorized budgeted live smoke are reviewed.
+hosted Windows/macOS checks and an authorized live smoke are reviewed.
 
 ## Build, package, install smoke
 

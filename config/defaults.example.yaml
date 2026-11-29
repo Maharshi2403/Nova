@@ -15,11 +15,6 @@ routing:
   default_low_model: mock-coder
   default_medium_model: mock-coder
   default_high_model: mock-coder
-budget:
-  max_task_usd: 0.50
-  max_run_usd: 5.00
-  max_daily_usd: 10.00
-  max_output_tokens: 3000
 execution:
   allow_network: false
   allow_auto_push: false

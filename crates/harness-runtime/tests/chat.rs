@@ -90,6 +90,79 @@ async fn fake(script: Vec<Reply>) -> (u16, Arc<Mutex<Vec<Value>>>) {
     (port, seen)
 }
 
+/// Like [`fake`], but each request is answered from the script whose key appears in its
+/// first user message, so parallel agents get their own replies in any order.
+async fn fake_routed(rules: Vec<(&'static str, Vec<Value>)>) -> (u16, Arc<Mutex<Vec<Value>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    let rules = Arc::new(Mutex::new(
+        rules
+            .into_iter()
+            .map(|(k, v)| (k, std::collections::VecDeque::from(v)))
+            .collect::<Vec<_>>(),
+    ));
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let (log, rules) = (log.clone(), rules.clone());
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 8192];
+                let body: Value = loop {
+                    let n = socket.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&buf).into_owned();
+                    if let Some(split) = text.find("\r\n\r\n") {
+                        let length = text[..split]
+                            .lines()
+                            .find_map(|l| {
+                                l.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .map(|v| v.trim().parse::<usize>().unwrap())
+                            })
+                            .unwrap_or(0);
+                        if buf.len() >= split + 4 + length {
+                            break serde_json::from_slice(&buf[split + 4..]).unwrap();
+                        }
+                    }
+                };
+                let first_user = body["messages"]
+                    .as_array()
+                    .and_then(|m| m.iter().find(|m| m["role"] == "user"))
+                    .map(Value::to_string)
+                    .unwrap_or_default();
+                let reply = {
+                    let mut rules = rules.lock().unwrap();
+                    rules
+                        .iter_mut()
+                        .find(|(key, _)| first_user.contains(key))
+                        .and_then(|(_, replies)| {
+                            if replies.len() > 1 {
+                                replies.pop_front()
+                            } else {
+                                replies.front().cloned()
+                            }
+                        })
+                        .unwrap_or_else(|| say("unscripted"))
+                };
+                log.lock().unwrap().push(body);
+                let body = reply.to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    (port, seen)
+}
+
 struct Fixture {
     _dir: tempfile::TempDir,
     data: PathBuf,
@@ -124,8 +197,7 @@ async fn fixture(port: u16, key: &str) -> Fixture {
         "providers":[{"id":"fake","kind":"compatible","base_url":format!("http://127.0.0.1:{port}/v1"),
             "credential":{"source":"environment","variable":key}}],
         "models":[model("small","low"), model("mid","medium"), model("large","high")],
-        "routes":{},"python":python(),
-        "run_cap_microdollars":5000000,"daily_cap_microdollars":10000000
+        "routes":{},"python":python()
     }).to_string()).unwrap();
     let repo = repo.canonicalize().unwrap();
     Fixture {
@@ -159,8 +231,12 @@ struct Ui {
     answers: Vec<Approval>,
     asked: Vec<String>,
     lines: Vec<String>,
+    events: Vec<harness_runtime::observe::AgentEvent>,
 }
 impl ChatUi for Ui {
+    fn agent_event(&mut self, event: &harness_runtime::observe::AgentEvent) {
+        self.events.push(event.clone());
+    }
     fn assistant_text(&mut self, text: &str) {
         self.lines.push(format!("text:{text}"));
     }
@@ -630,6 +706,34 @@ async fn approved_plan_leaves_plan_mode_and_edits_show_a_diff() {
     );
 }
 
+/// Regression: the first message pinned plan mode's tool list (with PresentPlan); after
+/// approval every later turn failed with "system prompt cannot change mid-conversation".
+#[tokio::test(flavor = "multi_thread")]
+async fn messages_after_an_approved_plan_still_reach_the_model() {
+    let (port, seen) = fake(vec![
+        (call("PresentPlan", json!({"plan":"1. say hi"})), 0),
+        (say("Planned."), 0),
+        (say("Next answer."), 0),
+        (say("Planning again."), 0),
+    ])
+    .await;
+    let f = fixture(port, "NOVA_CHAT_KEY_PLAN_AFTER").await;
+    let mut session = ChatSession::open(options(&f, true, Some("plan")), None).unwrap();
+    let mut ui = Ui {
+        answers: vec![Approval::Yes],
+        ..Default::default()
+    };
+    session.send("plan it", &mut ui, idle()).await.unwrap();
+    let next = session.send("now save it", &mut ui, idle()).await.unwrap();
+    assert_eq!(next.text, "Next answer.");
+    // Back into plan mode mid-session: PresentPlan is offered again.
+    session.mode = harness_core::permissions::PermissionMode::Plan;
+    session.send("plan more", &mut ui, idle()).await.unwrap();
+    let requests = seen.lock().unwrap();
+    let offers_plan = |i: usize| requests[i]["tools"].to_string().contains("PresentPlan");
+    assert!(offers_plan(0) && !offers_plan(2) && offers_plan(3));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn dev_team_prompt_reaches_the_model_and_survives_resume() {
     let (port, seen) = fake(vec![(say("ok"), 0), (say("again"), 0)]).await;
@@ -779,7 +883,7 @@ async fn chat_task_runs_an_explore_subagent_on_the_fast_tier() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn parallel_chat_subagents_are_read_only_and_both_report() {
+async fn parallel_chat_subagents_get_worktrees_and_both_report() {
     let task = |d: &str| {
         (
             "Task",
@@ -795,18 +899,18 @@ async fn parallel_chat_subagents_are_read_only_and_both_report() {
     .await;
     let f = fixture(port, "NOVA_CHAT_KEY_TASK_PARALLEL").await;
     let mut session = ChatSession::open(options(&f, true, None), None).unwrap();
+    let mut ui = Ui::default();
     let reply = session
-        .send("look at two things", &mut Ui::default(), idle())
+        .send("look at two things", &mut ui, idle())
         .await
         .unwrap();
     assert_eq!(reply.text, "Both done.");
     let seen = seen.lock().unwrap();
     for child in &seen[1..3] {
         let tools = tool_names_of(child);
-        assert!(tools.contains(&"Read".to_owned()), "{tools:?}");
         assert!(
-            !tools.contains(&"Write".to_owned()) && !tools.contains(&"Edit".to_owned()),
-            "parallel children must not write: {tools:?}"
+            tools.contains(&"Write".to_owned()) && tools.contains(&"Edit".to_owned()),
+            "parallel writers may edit their own worktree: {tools:?}"
         );
     }
     let last = seen[3]["messages"].to_string();
@@ -814,6 +918,190 @@ async fn parallel_chat_subagents_are_read_only_and_both_report() {
         last.contains("first report") && last.contains("second report"),
         "{last}"
     );
+    assert!(last.contains("it changed no files"), "{last}");
+    use harness_runtime::observe::AgentEvent;
+    let lanes = ui
+        .events
+        .iter()
+        .filter(|e| {
+            matches!(
+                e,
+                AgentEvent::Spawned {
+                    worktree: Some(_),
+                    ..
+                }
+            )
+        })
+        .count();
+    assert_eq!(lanes, 2, "{:?}", ui.events);
+    for kind in ["running", "turn", "usage", "finished", "merged"] {
+        assert!(
+            ui.events
+                .iter()
+                .any(|e| serde_json::to_value(e).unwrap()["event"] == kind),
+            "no {kind} event: {:?}",
+            ui.events
+        );
+    }
+}
+
+fn writer(file: &str, content: &str) -> Vec<Value> {
+    vec![
+        call("Write", json!({"file_path":file,"content":content})),
+        say(&format!("wrote {file}")),
+    ]
+}
+
+fn worktrees(repo: &std::path::Path) -> usize {
+    let out = std::process::Command::new("git")
+        .args(["worktree", "list"])
+        .current_dir(repo)
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).lines().count()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn parallel_writers_edit_their_own_worktrees_and_are_merged_back() {
+    let task = |file: &str| {
+        (
+            "Task",
+            json!({"description":format!("create {file}"),"prompt":format!("Create {file}"),
+                "subagent_type":"general"}),
+        )
+    };
+    let (port, seen) = fake_routed(vec![
+        (
+            "split the work",
+            vec![
+                calls(&[task("alpha.txt"), task("beta.txt"), task("gamma.txt")]),
+                say("All three files exist."),
+            ],
+        ),
+        ("Create alpha.txt", writer("alpha.txt", "a\n")),
+        ("Create beta.txt", writer("beta.txt", "b\n")),
+        ("Create gamma.txt", writer("gamma.txt", "c\n")),
+    ])
+    .await;
+    let f = fixture(port, "NOVA_CHAT_KEY_PARALLEL_WRITERS").await;
+    std::fs::write(f.repo.join("draft.txt"), "uncommitted work\n").unwrap();
+    let mut session = ChatSession::open(options(&f, true, Some("acceptEdits")), None).unwrap();
+    let mut ui = Ui::default();
+    let reply = session
+        .send("split the work", &mut ui, idle())
+        .await
+        .unwrap();
+    assert_eq!(reply.text, "All three files exist.");
+    for (file, content) in [
+        ("alpha.txt", "a\n"),
+        ("beta.txt", "b\n"),
+        ("gamma.txt", "c\n"),
+    ] {
+        assert_eq!(
+            std::fs::read_to_string(f.repo.join(file)).unwrap(),
+            content,
+            "{file} merged into the checkout"
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(f.repo.join("draft.txt")).unwrap(),
+        "uncommitted work\n"
+    );
+    let last = seen.lock().unwrap().last().unwrap()["messages"].to_string();
+    assert_eq!(last.matches("applied to the checkout").count(), 3, "{last}");
+    assert_eq!(worktrees(&f.repo), 1, "lanes are removed");
+    use harness_runtime::observe::AgentEvent;
+    assert_eq!(
+        ui.events
+            .iter()
+            .filter(|e| matches!(e, AgentEvent::Merged { ok: true, .. }))
+            .count(),
+        3
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn thirty_two_subagents_run_in_one_batch() {
+    let names: Vec<String> = (1..=32).map(|n| format!("area {n:02}")).collect();
+    let tasks: Vec<(&str, Value)> = names
+        .iter()
+        .map(|n| {
+            (
+                "Task",
+                json!({"description":n,"prompt":format!("Survey {n} now"),"subagent_type":"explore"}),
+            )
+        })
+        .collect();
+    let mut rules: Vec<(&'static str, Vec<Value>)> = vec![(
+        "survey everything",
+        vec![calls(&tasks), say("Surveyed all 32 areas.")],
+    )];
+    for n in &names {
+        let key: &'static str = Box::leak(format!("Survey {n} now").into_boxed_str());
+        rules.push((key, vec![say(&format!("{n} looks fine"))]));
+    }
+    let (port, seen) = fake_routed(rules).await;
+    let f = fixture(port, "NOVA_CHAT_KEY_THIRTY_TWO").await;
+    let mut session = ChatSession::open(options(&f, true, None), None).unwrap();
+    let mut ui = Ui::default();
+    let reply = session
+        .send("survey everything", &mut ui, idle())
+        .await
+        .unwrap();
+    assert_eq!(reply.text, "Surveyed all 32 areas.");
+    let last = seen.lock().unwrap().last().unwrap()["messages"].to_string();
+    for n in &names {
+        assert!(last.contains(&format!("{n} looks fine")), "{n}: {last}");
+    }
+    use harness_runtime::observe::AgentEvent;
+    let finished = ui
+        .events
+        .iter()
+        .filter(|e| matches!(e, AgentEvent::Finished { ok: true, .. }))
+        .count();
+    assert_eq!(finished, 32);
+    assert!(ui.events.iter().any(|e| e.id() == "explore#32"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn conflicting_parallel_writers_keep_one_change_on_a_branch() {
+    let task = |who: &str| {
+        (
+            "Task",
+            json!({"description":format!("{who} edits"),"prompt":format!("Write as {who}"),
+                "subagent_type":"general"}),
+        )
+    };
+    let (port, seen) = fake_routed(vec![
+        (
+            "both edit",
+            vec![calls(&[task("first"), task("second")]), say("Reported.")],
+        ),
+        ("Write as first", writer("shared.txt", "first version\n")),
+        ("Write as second", writer("shared.txt", "second version\n")),
+    ])
+    .await;
+    let f = fixture(port, "NOVA_CHAT_KEY_PARALLEL_CONFLICT").await;
+    let mut session = ChatSession::open(options(&f, true, Some("acceptEdits")), None).unwrap();
+    session
+        .send("both edit", &mut Ui::default(), idle())
+        .await
+        .unwrap();
+    let readme = std::fs::read_to_string(f.repo.join("shared.txt")).unwrap();
+    assert!(
+        readme == "first version\n" || readme == "second version\n",
+        "{readme}"
+    );
+    let last = seen.lock().unwrap().last().unwrap()["messages"].to_string();
+    assert!(last.contains("applied to the checkout"), "{last}");
+    assert!(last.contains("NOT applied"), "{last}");
+    let branches = std::process::Command::new("git")
+        .args(["branch", "--list", "nova/*"])
+        .current_dir(&f.repo)
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&branches.stdout).lines().count(), 1);
+    assert_eq!(worktrees(&f.repo), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1313,21 +1601,20 @@ async fn roles_belong_to_their_team() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_team_budget_stops_a_message_in_rust() {
+async fn an_old_team_budget_is_ignored() {
     let (port, seen) = fake(vec![
         (call("Read", json!({"file_path":"README.md"})), 0),
-        (say("never reached"), 0),
+        (say("done"), 0),
     ])
     .await;
     let f = fixture(port, "NOVA_CHAT_KEY_TEAM_BUDGET").await;
     study_team(&f, "budget_usd: 0.0000001\n");
     let mut session = ChatSession::open(team_options(&f, true), None).unwrap();
-    let _ = session.send("read", &mut Ui::default(), idle()).await;
-    assert_eq!(
-        seen.lock().unwrap().len(),
-        1,
-        "the second model turn was refused"
-    );
+    session
+        .send("read", &mut Ui::default(), idle())
+        .await
+        .unwrap();
+    assert_eq!(seen.lock().unwrap().len(), 2, "spend never stops a message");
 }
 
 #[tokio::test(flavor = "multi_thread")]

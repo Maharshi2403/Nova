@@ -19,7 +19,7 @@ bypass this gate. Approved commands still require exact argv authorization.
 ## Threats and controls
 
 - Repository prompt injection is untrusted data. It cannot approve a plan, alter
-  Rust budgets, change task state or authorize a tool. A worker completion claim
+  Rust limits, change task state or authorize a tool. A worker completion claim
   never replaces external verification and integration evidence.
 - Traversal, protected paths, symlink escapes and Windows path aliases are denied.
   Writes use atomic replacement to avoid overwriting an external hardlink inode.

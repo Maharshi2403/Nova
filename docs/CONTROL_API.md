@@ -25,7 +25,7 @@ capacity. Execution 202 means accepted, not verified completion.
 | POST `/v1/plans` | `{run_id,plan}` validates schema/DAG and persists version |
 | GET `/v1/plans/{run}/{version}` | Inspect proposal/approval; `requires_attention` lists task IDs whose acceptance uses `make`, `npm`, `pnpm` or `yarn` scripts/targets |
 | POST `/v1/plans/{run}/{version}/approve` | Approve version; materialize tasks |
-| POST `/v1/runs/{run}/execute` | `{allowed_test_commands,concurrency,live:false,committed_snapshot:false,run_cap_microdollars:null,daily_cap_microdollars:null}`. Interpreter and live registry come from daemon settings; optional request caps can only lower saved ceilings. Unknown fields, including `python` and `model_config`, return 422. |
+| POST `/v1/runs/{run}/execute` | `{allowed_test_commands,concurrency,live:false,committed_snapshot:false}`. Interpreter and live registry come from daemon settings. Unknown fields, including the removed `run_cap_microdollars`/`daily_cap_microdollars`, including `python` and `model_config`, return 422. |
 | POST `/v1/runs/{run}/pause` | Prevent new leases; assigned work continues |
 | POST `/v1/runs/{run}/resume` | Restore eligibility; re-execute if loop drained |
 | POST `/v1/runs/{run}/cancel` | Cancel eligible tasks/signal workers |
@@ -72,7 +72,7 @@ checklist.
 
 Run detail (`GET /v1/runs/{run_id}`) includes nullable `reason`. Idle runs
 with blocked or failed tasks transition to `failed`, with task IDs recorded in
-a `run.failed` event. Budget or path-lock denial leaves the run `running` and
+a `run.failed` event. A path-lock or dispatch-gate denial leaves the run `running` and
 records a `run.stalled` reason once per unchanged reason. Execution can be
 started again after the constraint is resolved. `nova status` and the desktop
 run panel display this diagnostic.

@@ -85,26 +85,6 @@ impl Default for RoutingConfig {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
-pub struct BudgetConfig {
-    pub max_task_usd: f64,
-    pub max_run_usd: f64,
-    pub max_daily_usd: f64,
-    pub max_output_tokens: u32,
-}
-
-impl Default for BudgetConfig {
-    fn default() -> Self {
-        Self {
-            max_task_usd: 0.50,
-            max_run_usd: 5.00,
-            max_daily_usd: 10.00,
-            max_output_tokens: 3000,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, default)]
 pub struct ExecutionConfig {
     pub allow_network: bool,
     pub allow_auto_push: bool,
@@ -153,7 +133,6 @@ pub struct Config {
     pub provider: Provider,
     pub worker: WorkerConfig,
     pub routing: RoutingConfig,
-    pub budget: BudgetConfig,
     pub execution: ExecutionConfig,
     pub security: SecurityConfig,
 }
@@ -166,7 +145,6 @@ impl Default for Config {
             provider: Provider::Mock,
             worker: WorkerConfig::default(),
             routing: RoutingConfig::default(),
-            budget: BudgetConfig::default(),
             execution: ExecutionConfig::default(),
             security: SecurityConfig::default(),
         }
@@ -192,8 +170,12 @@ impl Config {
             serde_json::to_value(Self::default()).map_err(|e| ConfigError::Parse(e.to_string()))?;
 
         if let Some(text) = file_yaml {
-            let file: Value =
+            let mut file: Value =
                 serde_yaml_ng::from_str(text).map_err(|e| ConfigError::Parse(e.to_string()))?;
+            // Spend caps were removed; an older file's `budget:` section is ignored.
+            if let Some(map) = file.as_object_mut() {
+                map.remove("budget");
+            }
             if !file.is_null() {
                 if !file.is_object() {
                     return Err(ConfigError::Invalid("file root must be a mapping".into()));
@@ -241,14 +223,6 @@ impl Config {
         }
         if w.max_ipc_message_bytes == 0 || w.max_ipc_message_bytes > 1_048_576 {
             return invalid("worker.max_ipc_message_bytes must be between 1 and 1048576");
-        }
-        let b = &self.budget;
-        let money = [b.max_task_usd, b.max_run_usd, b.max_daily_usd];
-        if money.iter().any(|v| !v.is_finite() || *v < 0.0) {
-            return invalid("budget amounts must be finite and non-negative");
-        }
-        if b.max_task_usd > b.max_run_usd || b.max_run_usd > b.max_daily_usd {
-            return invalid("budget must satisfy max_task_usd <= max_run_usd <= max_daily_usd");
         }
         if self.execution.allow_auto_push {
             return invalid("execution.allow_auto_push is not supported in v1");

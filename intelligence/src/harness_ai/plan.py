@@ -45,7 +45,6 @@ class TaskLimits(BaseModel):
     max_tool_calls: int = Field(ge=1, le=1000)
     max_output_tokens: int = Field(ge=1, le=1_000_000)
     timeout_seconds: int = Field(ge=1, le=86_400)
-    cost_cap_usd: float = Field(ge=0)
 
 
 class TaskProposal(BaseModel):

@@ -204,7 +204,6 @@ def run(
         max_model_turns=max_turns,
         max_output_tokens=100_000,
         timeout_seconds=30,
-        cost_cap_usd=1,
     )
     asyncio.run(run_agent(assignment, broker, lambda k, p: events.append((k, p))))
     return events
@@ -366,11 +365,11 @@ def test_absolute_paths_outside_root_are_rejected() -> None:
     assert not broker.broker_calls
 
 
-def test_final_turn_reminder_and_budget() -> None:
+def test_final_turn_reminder_and_limit() -> None:
     loop = [[call(f"g{i}", "Glob", pattern="*")] for i in range(5)]
     broker = FakeBroker(loop)
     events = run(broker, max_turns=3)
-    assert events[-1] == ("failed", {"reason": "turn budget exhausted", "retryable": True})
+    assert events[-1] == ("failed", {"reason": "turn limit reached", "retryable": True})
     final_request = broker.turn_requests[-1]["append"][0]["content"]
     assert "final turn" in final_request[-1]["text"]
 
@@ -615,7 +614,6 @@ class Planner(FakeBroker):
                         "project_id": "project-1",
                         "test_runners": ["/usr/bin/python3"],
                         "max_tasks": 8,
-                        "task_cost_cap_usd": 0.5,
                         "repository": {"files": "app.py\n", "readme": ""},
                     },
                     "runtime": {"max_output_tokens": 4000},

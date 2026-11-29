@@ -1,7 +1,7 @@
 //! Subagent definitions and limits for the Task tool (CC-13).
 //!
-//! Rust decides every spawn: depth ≤ [`MAX_DEPTH`], a budget carved from the parent's
-//! remaining cap (never additive), a tool subset per type, and a model tier that never
+//! Rust decides every spawn: depth ≤ [`MAX_DEPTH`], an output-token share of the
+//! parent's remaining allowance, a tool subset per type, and a model tier that never
 //! exceeds the type's default unless a definition says `model: inherit`.
 
 use harness_core::routing_tiers::ModelTier;
@@ -9,14 +9,14 @@ use std::path::Path;
 
 /// Deepest subagent level (the task's own agent is depth 0).
 pub const MAX_DEPTH: u32 = 2;
-/// Concurrent subagents per run (handover default).
-pub const MAX_CONCURRENT: usize = 4;
-/// Fraction of the parent's remaining spend a spawn batch may use.
-pub const BUDGET_FRACTION: f64 = 0.25;
+/// Concurrent subagents per run or chat batch.
+pub const MAX_CONCURRENT: usize = 32;
+/// Fraction of the parent's remaining output tokens a spawn batch may use.
+pub const OUTPUT_FRACTION: f64 = 0.25;
 /// Bytes of a child's final message returned to the parent.
 pub const MAX_RESULT_BYTES: usize = 16 * 1024;
 /// Subagents in one Task batch.
-pub const MAX_BATCH: usize = 8;
+pub const MAX_BATCH: usize = 32;
 /// Custom definitions read from `.nova/agents`.
 const MAX_CUSTOM_AGENTS: usize = 32;
 const MAX_DEFINITION_BYTES: u64 = 32 * 1024;
@@ -320,15 +320,6 @@ pub fn child_tier(def: &AgentDefinition, parent: ModelTier) -> ModelTier {
     } else {
         tier
     }
-}
-
-/// Spend cap for each of `count` children: a fraction of the parent's remaining cap,
-/// split evenly, so a batch never takes more than [`BUDGET_FRACTION`].
-pub fn carve_budget(parent_remaining: f64, count: usize) -> f64 {
-    if !parent_remaining.is_finite() || parent_remaining <= 0.0 || count == 0 {
-        return 0.0;
-    }
-    parent_remaining * BUDGET_FRACTION / count as f64
 }
 
 /// Broker grants for a child with the given model-facing tools.

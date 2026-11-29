@@ -10,14 +10,14 @@ fn fixture() -> (Task, LiveConfig) {
     .unwrap();
     let mut task = Task::new(RunId::new("r").unwrap(), plan.tasks.remove(0)).unwrap();
     task.attempt = 1;
-    let config = serde_json::from_value(serde_json::json!({"registry":{"models":[{"id":"configured","provider":"openai","model_id":"user-configured-model","supported_tools":["repo.patch","repo.read"],"structured_output":true,"context_window":64000,"max_output_tokens":1000,"input_usd_per_million_tokens":1,"output_usd_per_million_tokens":2,"available":true,"privacy":"private"}]},"routing":{"low_model":"configured","medium_model":"configured","high_model":"configured"},"run_cap_microdollars":1000000,"daily_cap_microdollars":2000000})).unwrap();
+    let config = serde_json::from_value(serde_json::json!({"registry":{"models":[{"id":"configured","provider":"openai","model_id":"user-configured-model","supported_tools":["repo.patch","repo.read"],"structured_output":true,"context_window":64000,"max_output_tokens":1000,"input_usd_per_million_tokens":1,"output_usd_per_million_tokens":2,"available":true,"privacy":"private"}]},"routing":{"low_model":"configured","medium_model":"configured","high_model":"configured"}})).unwrap();
     (task, config)
 }
 fn request(model: &str, input: usize, output: u32) -> ToolRequest {
     ToolRequest {tool:"model.authorize".into(), arguments:serde_json::json!({"model_id":model,"input_byte_bound":input,"max_output_tokens":output,"retry_attempt":1}).as_object().unwrap().clone()}
 }
 #[tokio::test]
-async fn live_grants_validate_route_budget_and_complete_request_without_network() {
+async fn live_grants_validate_route_and_complete_request_without_network() {
     let (task, config) = fixture();
     let model = config.select(&task).unwrap();
     let mut broker = LiveBroker::new(
@@ -47,11 +47,9 @@ async fn live_grants_validate_route_budget_and_complete_request_without_network(
     assert!(usage.is_none());
 }
 #[test]
-fn live_registry_cannot_route_without_nonzero_budget_and_capability() {
+fn live_registry_cannot_route_without_capability() {
     let (task, mut config) = fixture();
-    config.run_cap_microdollars = 0;
-    assert!(config.select(&task).is_err());
-    config.run_cap_microdollars = 1;
+    assert!(config.select(&task).is_ok());
     config.registry.models[0].provider = "unexpected-provider".into();
     assert!(config.select(&task).is_err());
 }
@@ -106,9 +104,8 @@ fn use_case_routes_across_providers_without_bypassing_policy() {
 }
 
 #[test]
-fn cache_write_premium_is_reserved_before_call() {
-    let (mut task, config) = fixture();
-    task.spec.limits.cost_cap_usd = 0.01;
+fn cache_write_premium_is_counted_in_estimated_spend() {
+    let (task, config) = fixture();
     let mut model = config.select(&task).unwrap();
     model.cached_input_usd_per_million_tokens = Some(0.1);
     model.cache_write_usd_per_million_tokens = Some(10.0);
@@ -118,10 +115,17 @@ fn cache_write_premium_is_reserved_before_call() {
         "missing-python".into(),
         "fixture-credential".into(),
     );
+    // Estimated spend never blocks a call; the worst-case input rate is the cache-write
+    // premium: 4000 bytes at $10/M plus 1000 output tokens at $2/M.
     assert!(
-        !broker
+        broker
             .authorize(&request("user-configured-model", 4000, 1000))
             .ok
+    );
+    assert!(
+        (broker.spent().0 - 0.042).abs() < 1e-9,
+        "{:?}",
+        broker.spent()
     );
     assert_eq!(
         broker.runtime_context()["cache_write_usd_per_million_tokens"],

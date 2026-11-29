@@ -81,18 +81,8 @@ impl Store {
         }
         let payload = serde_json::to_string(usage)?;
         let mut tx = self.pool().begin().await?;
-        let inserted = sqlx::query("INSERT INTO usage_records(message_id, lease_id, payload) VALUES (?, ?, ?) ON CONFLICT(message_id) DO NOTHING")
+        sqlx::query("INSERT INTO usage_records(message_id, lease_id, payload) VALUES (?, ?, ?) ON CONFLICT(message_id) DO NOTHING")
             .bind(message_id).bind(lease_id).bind(&payload).execute(&mut *tx).await?;
-        if inserted.rows_affected() > 0 {
-            let settled: Option<i64> =
-                sqlx::query_scalar("SELECT settled FROM budget_reservations WHERE lease_id = ?")
-                    .bind(lease_id)
-                    .fetch_optional(&mut *tx)
-                    .await?;
-            if settled == Some(1) {
-                return Err(StoreError::BudgetDenied("usage already settled"));
-            }
-        }
         let existing: (String, String) =
             sqlx::query_as("SELECT lease_id, payload FROM usage_records WHERE message_id = ?")
                 .bind(message_id)
@@ -124,82 +114,5 @@ impl Store {
                 })
             })
             .collect()
-    }
-
-    /// Once an attempt is no longer running, replace the reservation with known cost.
-    /// Missing cost retains the full reservation; repeated settlement is harmless.
-    /// Retry settlement for every finished attempt whose reservation is still held, e.g.
-    /// after a crash or a settlement rule fix. Returns how many were settled.
-    pub async fn settle_finished_reservations(&self) -> Result<usize, StoreError> {
-        let leases: Vec<String> = sqlx::query_scalar("SELECT b.lease_id FROM budget_reservations b JOIN leases l ON l.id=b.lease_id WHERE b.released=0 AND b.settled=0 AND l.released_at IS NOT NULL")
-            .fetch_all(self.pool())
-            .await?;
-        let mut settled = 0;
-        for lease in leases {
-            // An attempt that is still active or has unknown cost keeps its reservation.
-            if self.settle_usage(&lease).await.is_ok() {
-                let done: i64 =
-                    sqlx::query_scalar("SELECT settled FROM budget_reservations WHERE lease_id=?")
-                        .bind(&lease)
-                        .fetch_one(self.pool())
-                        .await?;
-                settled += usize::from(done == 1);
-            }
-        }
-        Ok(settled)
-    }
-    pub async fn settle_usage(&self, lease_id: &str) -> Result<(), StoreError> {
-        let mut tx = self.pool().begin().await?;
-        sqlx::query("UPDATE budget_reservations SET amount = amount WHERE lease_id = ?")
-            .bind(lease_id)
-            .execute(&mut *tx)
-            .await?;
-        let state: Option<(i64, i64, String)> = sqlx::query_as(
-            "SELECT b.released, b.settled, t.state FROM budget_reservations b JOIN leases l ON l.id = b.lease_id JOIN tasks t ON t.run_id = l.run_id AND t.id = l.task_id WHERE b.lease_id = ?")
-            .bind(lease_id).fetch_optional(&mut *tx).await?;
-        let (released, settled, state) = state.ok_or(StoreError::NotFound("budget reservation"))?;
-        if released == 1 || settled == 1 {
-            return Ok(());
-        }
-        if matches!(state.as_str(), "ready" | "leased" | "running") {
-            return Err(StoreError::BudgetDenied("attempt still active"));
-        }
-        let payloads: Vec<(String,)> =
-            sqlx::query_as("SELECT payload FROM usage_records WHERE lease_id = ?")
-                .bind(lease_id)
-                .fetch_all(&mut *tx)
-                .await?;
-        let (calls, unfinished): (i64, i64) = sqlx::query_as(
-            "SELECT COUNT(*), COALESCE(SUM(finished=0),0) FROM provider_calls WHERE lease_id=?",
-        )
-        .bind(lease_id)
-        .fetch_one(&mut *tx)
-        .await?;
-        // Every provider request is recorded in provider_calls before it is sent, so an
-        // attempt that never started one spent nothing and must not hold its reservation.
-        let mut cost = if unfinished > 0 || (payloads.is_empty() && calls > 0) {
-            None
-        } else {
-            Some(0.0)
-        };
-        for (payload,) in payloads {
-            let usage: Usage = serde_json::from_str(&payload)?;
-            cost = cost.zip(usage.cost_usd).map(|(a, b)| a + b);
-        }
-        if let Some(cost) = cost {
-            let micros = (cost * 1_000_000.0).ceil();
-            if !micros.is_finite() || micros >= i64::MAX as f64 {
-                return Err(StoreError::BudgetDenied("settlement overflow"));
-            }
-            sqlx::query(
-                "UPDATE budget_reservations SET amount = ?, settled = 1 WHERE lease_id = ?",
-            )
-            .bind(micros as i64)
-            .bind(lease_id)
-            .execute(&mut *tx)
-            .await?;
-        }
-        tx.commit().await?;
-        Ok(())
     }
 }

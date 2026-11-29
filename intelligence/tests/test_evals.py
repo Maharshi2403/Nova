@@ -43,12 +43,9 @@ def test_eval_runner_scripted_mode_deterministic() -> None:
     assert all(script_for(case, command)[-2][0][0] == "Bash" for case in catalog)
 
 
-def test_live_evals_require_authorization_and_caps_before_starting() -> None:
+def test_live_evals_require_authorization_before_starting() -> None:
     with pytest.raises(ValueError, match="explicit authorization"):
         run_suite(Path("missing-binaries"), cases(), mode="live")
-    for cap in (0, 0.51, float("nan"), float("inf")):
-        with pytest.raises(ValueError, match="caps"):
-            run_suite(Path("missing-binaries"), cases(), task_cap=cap)
 
 
 def test_eval_regressions_block_and_unknown_usage_is_not_zero() -> None:

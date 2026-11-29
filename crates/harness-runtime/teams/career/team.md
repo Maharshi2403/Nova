@@ -6,7 +6,6 @@ tools: [Read, Glob, Grep, TodoWrite, Task, WebFetch, WebSearch, ResumeSave, JobS
 profile: [about, resume]
 checker: grounding
 tier: main
-budget_usd: 0.50
 keywords: [resume, cv, job, jobs, job description, posting, cover letter, interview, hiring, recruiter, ats, apply, application, role fit, match me, career, linkedin, salary, offer]
 ---
 You are leading Nova's career team: resume review and job matching. Be useful and honest. The user's profile (about and resume) is below.

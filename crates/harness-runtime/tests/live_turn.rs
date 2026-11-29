@@ -86,7 +86,7 @@ fn python() -> PathBuf {
     .unwrap()
 }
 
-fn broker(port: u16, cap: f64) -> LiveBroker {
+fn broker(port: u16) -> LiveBroker {
     let mut plan: harness_core::plan::PlanProposal = serde_json::from_str(include_str!(
         "../../../tests/fixtures/plans/valid_plan.json"
     ))
@@ -96,7 +96,6 @@ fn broker(port: u16, cap: f64) -> LiveBroker {
         max_tool_calls: 50,
         max_output_tokens: 100_000,
         timeout_seconds: 600,
-        cost_cap_usd: cap,
     };
     let mut task = Task::new(harness_core::domain::RunId::new("r").unwrap(), spec).unwrap();
     task.attempt = 1; // leased attempts start at 1; envelopes reject attempt 0
@@ -157,7 +156,7 @@ fn error(response: &harness_core::messages::ToolResponse) -> String {
 #[tokio::test(flavor = "multi_thread")]
 async fn transcript_grows_in_rust_and_prefix_is_pinned() {
     let (port, seen) = fake(text_reply()).await;
-    let mut live = broker(port, 1.0);
+    let mut live = broker(port);
     let (r, usage) = live.turn(&turn(first(0, "hi"))).await;
     assert!(r.ok, "{r:?}");
     assert_eq!(r.result.as_ref().unwrap()["seq"], 2);
@@ -188,7 +187,7 @@ async fn transcript_grows_in_rust_and_prefix_is_pinned() {
 #[tokio::test(flavor = "multi_thread")]
 async fn answered_turn_cannot_be_replayed_and_stale_seq_is_denied() {
     let (port, seen) = fake(text_reply()).await;
-    let mut live = broker(port, 1.0);
+    let mut live = broker(port);
     assert!(live.turn(&turn(first(0, "hi"))).await.0.ok);
     // Once the assistant answered, replaying the same append is out of sync, not a retry.
     let (r, _) = live.turn(&turn(first(0, "hi"))).await;
@@ -201,7 +200,7 @@ async fn answered_turn_cannot_be_replayed_and_stale_seq_is_denied() {
 #[tokio::test(flavor = "multi_thread")]
 async fn first_turn_requires_prefix_and_valid_transcript() {
     let (port, seen) = fake(text_reply()).await;
-    let mut live = broker(port, 1.0);
+    let mut live = broker(port);
     let (r, _) = live.turn(&turn(next(0, "no prefix"))).await;
     assert!(error(&r).contains("system prompt"), "{r:?}");
     let mut forged = first(0, "x");
@@ -216,24 +215,13 @@ async fn first_turn_requires_prefix_and_valid_transcript() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn reservation_respects_task_cap() {
-    let (port, seen) = fake(text_reply()).await;
-    // 1000 output tokens at $2/M alone reserve $0.002, above this cap.
-    let mut live = broker(port, 0.001);
-    let (r, _) = live.turn(&turn(first(0, "hi"))).await;
-    assert_eq!(error(&r), "task spend cap exhausted");
-    assert!(seen.lock().unwrap().is_empty());
-    assert!(live.transcript().is_empty());
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn transient_failure_then_retry_appends_user_message_once() {
     let (port, seen) = fake_script(vec![
         (529, json!({"error":{"type":"overloaded_error"}})),
         (200, text_reply()),
     ])
     .await;
-    let mut live = broker(port, 1.0);
+    let mut live = broker(port);
     let (r, _) = live.turn(&turn(first(0, "hi"))).await;
     assert!(error(&r).starts_with("transient_provider:"), "{r:?}");
     assert_eq!(live.transcript().len(), 1, "user message recorded once");
@@ -276,11 +264,11 @@ async fn transcript_store() -> (tempfile::TempDir, harness_store::Store) {
 async fn transcript_restores_after_broker_restart() {
     let (_dir, store) = transcript_store().await;
     let (port, seen) = fake(text_reply()).await;
-    let mut first_broker = broker(port, 1.0).with_transcript_store(store.clone());
+    let mut first_broker = broker(port).with_transcript_store(store.clone());
     let (r, _) = first_broker.turn(&turn(first(0, "first turn"))).await;
     assert!(r.ok, "{r:?}");
     drop(first_broker);
-    let mut resumed = broker(port, 1.0).with_transcript_store(store.clone());
+    let mut resumed = broker(port).with_transcript_store(store.clone());
     let (r, _) = resumed.turn(&turn(next(2, "second turn"))).await;
     assert!(r.ok, "{r:?}");
     assert_eq!(resumed.transcript().len(), 4);
@@ -302,10 +290,10 @@ async fn transcript_restores_after_broker_restart() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn restored_transcript_keeps_spend_cap_binding() {
+async fn restored_transcript_keeps_estimated_spend() {
     let (_dir, store) = transcript_store().await;
     let (port, seen) = fake(text_reply()).await;
-    let mut original = broker(port, 1.0).with_transcript_store(store.clone());
+    let mut original = broker(port).with_transcript_store(store.clone());
     assert!(original.turn(&turn(first(0, "hi"))).await.0.ok);
     let spent: f64 = sqlx::query_scalar("SELECT reserved_usd FROM agents")
         .fetch_one(store.pool())
@@ -313,13 +301,13 @@ async fn restored_transcript_keeps_spend_cap_binding() {
         .unwrap();
     assert!(spent > 0.0);
     drop(original);
-    let mut restored = broker(port, spent).with_transcript_store(store);
+    let mut restored = broker(port).with_transcript_store(store);
     let response = restored.turn(&turn(next(2, "again"))).await.0;
-    assert_eq!(error(&response), "task spend cap exhausted");
-    assert_eq!(
-        seen.lock().unwrap().len(),
-        1,
-        "restart must not reset task spend"
+    assert!(response.ok, "{response:?}");
+    assert_eq!(seen.lock().unwrap().len(), 2);
+    assert!(
+        restored.spent().0 > spent,
+        "restart must not reset estimated spend"
     );
 }
 
@@ -329,7 +317,7 @@ async fn persisted_turn_redacts_before_provider_dispatch() {
     let (port, seen) = fake(text_reply()).await;
     let secret = "synthetic-cc02-dispatch-credential";
     harness_core::redaction::register_secret(secret);
-    let mut live = broker(port, 1.0).with_transcript_store(store.clone());
+    let mut live = broker(port).with_transcript_store(store.clone());
     let response = live
         .turn(&turn(first(0, &format!("Read {secret}"))))
         .await
@@ -344,33 +332,14 @@ async fn persisted_turn_redacts_before_provider_dispatch() {
     assert!(raw.contains("[REDACTED]"));
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn assembled_request_respects_grant() {
-    let (_dir, store) = transcript_store().await;
-    let (port, seen) = fake(text_reply()).await;
-    let mut live = broker(port, 0.10).with_transcript_store(store.clone());
-    let mut request = first(0, "hi");
-    request["system"] = json!("a".repeat(80_000));
-    assert!(live.turn(&turn(request)).await.0.ok);
-    // Delta alone is affordable; the prefix plus persisted conversation is not.
-    let response = live.turn(&turn(next(2, &"b".repeat(40_000)))).await.0;
-    assert_eq!(error(&response), "task spend cap exhausted");
-    assert_eq!(seen.lock().unwrap().len(), 1);
-    let id: String = sqlx::query_scalar("SELECT id FROM agents")
-        .fetch_one(store.pool())
-        .await
-        .unwrap();
-    assert_eq!(store.load_agent(&id).await.unwrap().messages.len(), 2);
-}
-
 /// CC-12: a broker routed at the main tier, with a pricier strong tier on the same provider.
-fn routed(port: u16, cap: f64, strong_input_price: f64) -> LiveBroker {
+fn routed(port: u16, strong_input_price: f64) -> LiveBroker {
     use harness_core::{
         registry::ModelRegistry,
         routing::RoutingPolicy,
         routing_tiers::{ModelTier, RoutingDecision},
     };
-    let live = broker(port, cap);
+    let live = broker(port);
     let main = live.model.clone();
     let mut strong = main.clone();
     strong.id = "fake/strong".into();
@@ -396,7 +365,7 @@ fn routed(port: u16, cap: f64, strong_input_price: f64) -> LiveBroker {
 #[tokio::test(flavor = "multi_thread")]
 async fn routing_event_emitted_with_reason() {
     let (port, seen) = fake(text_reply()).await;
-    let mut live = routed(port, 1.0, 3.0);
+    let mut live = routed(port, 3.0);
     let events = live.take_route_events();
     assert_eq!(events.len(), 1, "initial choice is explainable");
     assert_eq!(events[0].tier.as_str(), "main");
@@ -416,23 +385,6 @@ async fn routing_event_emitted_with_reason() {
     assert_eq!(events[0].model, "fake/strong");
     assert_eq!(events[0].reason, "escalated: repeated_tool_errors");
     assert_eq!(live.transcript().len(), 4, "transcript survives the switch");
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn escalation_respects_budget() {
-    let (port, seen) = fake(text_reply()).await;
-    let mut live = routed(port, 0.05, 1_000_000.0);
-    assert!(live.turn(&turn(first(0, "hi"))).await.0.ok);
-    live.observe_tool(true, true);
-    live.observe_tool(true, true);
-    let (r, _) = live.turn(&turn(next(2, "again"))).await;
-    let reason = error(&r);
-    assert!(
-        reason.starts_with("blocked: escalation to the strong tier"),
-        "{reason}"
-    );
-    assert!(reason.contains("two_failed_fix_rounds"), "{reason}");
-    assert_eq!(seen.lock().unwrap().len(), 1, "no dispatch past the budget");
 }
 
 /// CC-08: an OpenAI-compatible tool-call reply.
@@ -479,7 +431,7 @@ async fn long_conversation_with(
             "usage":{"prompt_tokens":900,"completion_tokens":40}}),
     ));
     let (port, seen) = fake_script(script).await;
-    let mut live = broker(port, 1.0);
+    let mut live = broker(port);
     if let Some(store) = store {
         live = live.with_transcript_store(store);
     }
@@ -593,7 +545,7 @@ async fn compaction_cost_recorded() {
     assert!((usage.cost_usd.unwrap() - (900.0 + 80.0) / 1e6).abs() < 1e-12);
     // Too little history is refused without a provider call.
     let (port, seen) = fake(text_reply()).await;
-    let mut fresh = broker(port, 1.0);
+    let mut fresh = broker(port);
     assert!(fresh.turn(&turn(first(0, "hi"))).await.0.ok);
     let (r, _) = fresh.compact(&compact_request()).await;
     assert!(error(&r).contains("nothing to compact"), "{r:?}");
@@ -639,7 +591,7 @@ async fn a_paused_provider_turn_resumes_into_the_same_message() {
             text: "what is tokio?".into(),
         }],
     };
-    let mut live = broker(port, 1.0).with_seed(vec![user.clone(), paused.clone()]);
+    let mut live = broker(port).with_seed(vec![user.clone(), paused.clone()]);
     let mut resume = first(2, "unused");
     resume["append"] = json!([]);
     let (r, _) = live.turn(&turn(resume)).await;
@@ -652,7 +604,7 @@ async fn a_paused_provider_turn_resumes_into_the_same_message() {
         "paused block plus the reply"
     );
     // Without a paused server block, a turn must still end with a user message.
-    let mut plain = broker(port, 1.0).with_seed(vec![
+    let mut plain = broker(port).with_seed(vec![
         user,
         AgentMessage {
             role: Role::Assistant,

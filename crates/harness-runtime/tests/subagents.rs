@@ -1,18 +1,9 @@
-//! CC-13: subagent policy (types, tiers, budget carving, grants, custom definitions).
+//! CC-13: subagent policy (types, tiers, grants, custom definitions).
 use harness_core::routing_tiers::ModelTier;
 use harness_runtime::subagents::*;
 
 #[test]
-fn child_budget_carved_from_parent() {
-    assert_eq!(carve_budget(1.0, 1), 0.25);
-    assert_eq!(carve_budget(1.0, 2), 0.125, "a batch shares one quarter");
-    assert_eq!(carve_budget(0.0, 1), 0.0);
-    assert_eq!(carve_budget(f64::NAN, 1), 0.0);
-    assert_eq!(carve_budget(1.0, 0), 0.0);
-}
-
-#[test]
-fn child_cannot_raise_own_budget_or_tier() {
+fn child_cannot_raise_own_tier() {
     let strong = parse_definition(
         "---\nname: auditor\ndescription: audits\nmodel: strong\n---\nAudit things.",
     )

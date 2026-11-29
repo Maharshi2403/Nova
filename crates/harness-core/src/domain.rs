@@ -205,12 +205,33 @@ impl Acceptance {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, from = "TaskLimitsInput")]
 pub struct TaskLimits {
     pub max_tool_calls: u32,
     pub max_output_tokens: u32,
     pub timeout_seconds: u32,
-    pub cost_cap_usd: f64,
+}
+
+/// Plans stored before spend caps were removed carry `cost_cap_usd`; it is accepted
+/// so they still load, and dropped.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TaskLimitsInput {
+    max_tool_calls: u32,
+    max_output_tokens: u32,
+    timeout_seconds: u32,
+    #[serde(default, rename = "cost_cap_usd")]
+    _cost_cap_usd: serde::de::IgnoredAny,
+}
+
+impl From<TaskLimitsInput> for TaskLimits {
+    fn from(input: TaskLimitsInput) -> Self {
+        Self {
+            max_tool_calls: input.max_tool_calls,
+            max_output_tokens: input.max_output_tokens,
+            timeout_seconds: input.timeout_seconds,
+        }
+    }
 }
 
 impl TaskLimits {
@@ -223,9 +244,6 @@ impl TaskLimits {
         }
         if !(1..=86_400).contains(&self.timeout_seconds) {
             return Err(DomainError::InvalidLimit("timeout_seconds"));
-        }
-        if !self.cost_cap_usd.is_finite() || self.cost_cap_usd < 0.0 {
-            return Err(DomainError::InvalidLimit("cost_cap_usd"));
         }
         Ok(())
     }

@@ -38,7 +38,6 @@ fn start(provider: &str) -> StartTask {
         max_model_turns: None,
         max_output_tokens: 1000,
         timeout_seconds: 60,
-        cost_cap_usd: 0.0,
     }
 }
 

@@ -34,12 +34,11 @@
     },
     "limits": {
       "type": "object", "additionalProperties": false,
-      "required": ["max_tool_calls", "max_output_tokens", "timeout_seconds", "cost_cap_usd"],
+      "required": ["max_tool_calls", "max_output_tokens", "timeout_seconds"],
       "properties": {
         "max_tool_calls": {"type": "integer", "minimum": 1, "maximum": 1000},
         "max_output_tokens": {"type": "integer", "minimum": 1, "maximum": 1000000},
-        "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 86400},
-        "cost_cap_usd": {"type": "number", "minimum": 0}
+        "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 86400}
       }
     }
   }

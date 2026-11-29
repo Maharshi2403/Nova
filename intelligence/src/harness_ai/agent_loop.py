@@ -312,7 +312,7 @@ async def _converse(assignment: StartTask, tool: Tool, emit: Emit) -> Completed 
             )
         limit = min(per_response, remaining_output)
         if limit <= 0:
-            return Failed(reason="output token budget exhausted", retryable=True)
+            return Failed(reason="output token limit reached", retryable=True)
         if needs_compaction and turn_index > 0:
             seq = await _compact(tool, seq, emit)
             needs_compaction = False
@@ -454,7 +454,7 @@ async def _converse(assignment: StartTask, tool: Tool, emit: Emit) -> Completed 
                 ],
             )
         if turn_index == max_turns - 1:
-            return Failed(reason="turn budget exhausted", retryable=True)
+            return Failed(reason="turn limit reached", retryable=True)
 
         results: list[ContentBlock] = []
         batched: dict[str, Any] = {}
@@ -523,7 +523,7 @@ async def _converse(assignment: StartTask, tool: Tool, emit: Emit) -> Completed 
                 )
             )
             repeats = 0
-    return Failed(reason="turn budget exhausted", retryable=True)
+    return Failed(reason="turn limit reached", retryable=True)
 
 
 async def _compact(tool: Tool, seq: int, emit: Emit) -> int:
@@ -533,7 +533,7 @@ async def _compact(tool: Tool, seq: int, emit: Emit) -> int:
         hidden = response.result.get("compacted_messages")
         emit("progress", {"message": f"context compacted ({hidden} messages)"})
         return int(response.result["seq"])
-    # Compaction is an optimisation: a refusal (nothing to compact, hook veto, budget)
+    # Compaction is an optimisation: a refusal (nothing to compact, hook veto, limits)
     # leaves the conversation as it was and the next turn proceeds or fails on its own.
     emit("progress", {"message": f"compaction skipped: {(response.error or '')[:200]}"})
     return seq

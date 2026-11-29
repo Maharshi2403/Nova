@@ -4,7 +4,7 @@ The model sees Claude Code-style tools (Read, Edit, Write, Glob, Grep, Bash, Bas
 KillShell, TodoWrite).
 Each call is validated here, translated to a brokered repo.*/cmd.* request, and its
 result rendered as tool_result text. Rust still enforces scope, paths, approvals and
-budgets on every brokered call; nothing here grants privilege.
+limits on every brokered call; nothing here grants privilege.
 """
 
 from __future__ import annotations
@@ -381,8 +381,11 @@ SPECS: dict[str, tuple[str, type[_Input], str]] = {
         "(finds and fixes the root cause of a failure), general (any other side task), or "
         "a project-defined type. Give a short description and a complete, specific prompt: "
         "the subagent cannot see your conversation. Several Task calls in one response run "
-        "in parallel, but parallel subagents are read-only. Do not use it for a single "
-        "file read or a known path: use Read, Glob or Grep directly.",
+        "in parallel (up to 32). In a git repository, parallel subagents that edit each work "
+        "in their own worktree and Nova merges their changes back afterwards; give them "
+        "disjoint files, because a change that conflicts with another is kept on a branch "
+        "instead. Do not use it for a single file read or a known path: use Read, Glob or "
+        "Grep directly.",
     ),
     "ExitPlanMode": (
         "plan.exit",
@@ -778,7 +781,6 @@ async def _exit_plan(args: ExitPlanModeInput, tool: Tool, state: ToolState) -> T
             goal=str(planner["goal"]),
             test_runners=[str(r) for r in planner["test_runners"]],
             max_tasks=int(planner["max_tasks"]),
-            task_cost_cap_usd=float(planner["task_cost_cap_usd"]),
         )
     except PlanningError as exc:
         return ToolOutcome(f"The plan is invalid: {exc}. Fix it and call ExitPlanMode again.", True)

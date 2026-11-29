@@ -158,10 +158,6 @@ pub async fn start(data_dir: impl AsRef<Path>, bind: SocketAddr) -> Result<Daemo
     harness_runtime::recovery::reconcile_interrupted(&store, unix_seconds())
         .await
         .map_err(DaemonError::Store)?;
-    store
-        .settle_finished_reservations()
-        .await
-        .map_err(DaemonError::Store)?;
     let address = listener.local_addr().map_err(DaemonError::Bind)?;
     let discovery_path = data_dir.join(PORT_FILE);
     let discovery = serde_json::to_vec(&Discovery {
@@ -457,10 +453,6 @@ struct ExecuteRequest {
     concurrency: usize,
     #[serde(default)]
     live: bool,
-    #[serde(default)]
-    run_cap_microdollars: Option<u64>,
-    #[serde(default)]
-    daily_cap_microdollars: Option<u64>,
 }
 
 async fn execute_run(
@@ -479,34 +471,14 @@ async fn execute_run(
     let settings = settings_store
         .load()
         .map_err(|error| api_error(StatusCode::CONFLICT, "invalid_settings", error))?;
-    let run_cap = request
-        .run_cap_microdollars
-        .unwrap_or(settings.run_cap_microdollars);
-    let daily_cap = request
-        .daily_cap_microdollars
-        .unwrap_or(settings.daily_cap_microdollars);
-    if run_cap == 0
-        || daily_cap == 0
-        || run_cap > daily_cap
-        || run_cap > settings.run_cap_microdollars
-        || daily_cap > settings.daily_cap_microdollars
-    {
-        return Err(api_error(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "spend_cap_exceeds_saved_default",
-            "request spend caps must be positive and no greater than saved defaults",
-        ));
-    }
     let run = load_run(&state.store, run_id).await?;
     let python = settings_store
         .python_for_daemon()
         .map_err(|error| api_error(StatusCode::SERVICE_UNAVAILABLE, "python_unavailable", error))?;
     let live = if request.live {
-        let mut config = settings.live_config().map_err(|error| {
+        let config = settings.live_config().map_err(|error| {
             api_error(StatusCode::UNPROCESSABLE_ENTITY, "live_unavailable", error)
         })?;
-        config.run_cap_microdollars = run_cap;
-        config.daily_cap_microdollars = daily_cap;
         Some(config)
     } else {
         None

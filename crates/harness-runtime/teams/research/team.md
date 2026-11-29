@@ -2,10 +2,9 @@
 name: research
 description: Topic research from several web sources, with every citation checked against its page
 use_case: research
-tools: [Read, Glob, Grep, TodoWrite, Task, WebFetch, WebSearch]
+tools: [Read, Glob, Grep, Write, Edit, TodoWrite, Task, WebFetch, WebSearch]
 checker: citations
 tier: main
-budget_usd: 1.00
 keywords: [research, compare, comparison, sources, latest, state of the art, survey, pros and cons, versus, alternatives, market, trends, evidence, studies, study, paper, papers, find out, look up, news, benchmark, benchmarks, history of, best practices, which is better, current, recent]
 ---
 You are leading Nova's research team. The user wants a question answered from current, credible sources, with every claim traceable to its source.
@@ -35,3 +34,6 @@ Rules for sources, which Nova checks after you finish:
 - Every [n] in the text must be listed, and every listed source must be cited.
 - The date in parentheses is the page's publication or update date when known; leave it out otherwise. Never guess a date.
 If a claim has no source you could fetch, say it is unverified instead of citing something.
+
+# Saving files
+When the user asks you to save, export or write something (a report, notes, an HTML page), create the file with Write instead of pasting it for them to copy. Use the path they give, or a short descriptive name in the current folder, and say where you saved it.

@@ -31,6 +31,8 @@ pub struct SessionArgs {
     pub append_system: Option<String>,
     /// `--team`; interactive sessions without it route the first message.
     pub team: Option<String>,
+    /// No full-screen dashboard while agents work.
+    pub plain: bool,
 }
 
 fn parse_mode(mode: Option<&str>) -> Result<Option<PermissionMode>, String> {
@@ -43,7 +45,7 @@ fn parse_mode(mode: Option<&str>) -> Result<Option<PermissionMode>, String> {
 }
 
 /// The repository containing the current directory, or the directory itself.
-fn project_root() -> Result<PathBuf, String> {
+pub(crate) fn project_root() -> Result<PathBuf, String> {
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
     let top = std::process::Command::new("git")
         .args(["rev-parse", "--show-toplevel"])
@@ -485,6 +487,78 @@ impl ChatUi for TerminalUi {
     }
 }
 
+/// What the lead did in this message, printed to scrollback once the dashboard closes.
+fn print_recap(style: &Style, state: &crate::dashboard::State) {
+    use crate::dashboard::Kind;
+    let mut in_code = false;
+    for entry in &state.transcript {
+        match entry.kind {
+            Kind::Tool => println!(
+                "{} {}",
+                style.paint("32", "●"),
+                style.paint("1", &entry.text)
+            ),
+            Kind::Ok => println!("{}", style.paint("2", &format!("  ⎿  {}", entry.text))),
+            Kind::Err => println!("{}", style.paint("31", &format!("  ⎿  {}", entry.text))),
+            Kind::Info => println!("{}", style.paint("2", &entry.text)),
+            Kind::Said => {
+                println!();
+                for line in entry.text.trim_end().lines() {
+                    println!("{}", render_markdown_line(style, line, &mut in_code));
+                }
+            }
+        }
+    }
+    if !state.children().is_empty() {
+        println!("\n{}", agents_table(style, state.children()));
+    }
+}
+
+/// One line per subagent: outcome, identity, effort and what it ended with.
+fn agents_table(style: &Style, agents: &[crate::dashboard::AgentView]) -> String {
+    use crate::dashboard::{Phase, clock, tokens};
+    let done = agents.iter().filter(|a| a.phase == Phase::Done).count();
+    let failed = agents.iter().filter(|a| a.phase == Phase::Failed).count();
+    let usd: f64 = agents.iter().map(|a| a.est_usd).sum();
+    let mut lines = vec![style.paint(
+        "1",
+        &format!(
+            "Agents: {} · {done} done · {failed} failed · ~${usd:.3} est.",
+            agents.len()
+        ),
+    )];
+    for agent in agents {
+        let (mark, code) = match agent.phase {
+            Phase::Done if agent.merge.as_ref().is_some_and(|m| !m.0) => ("⚠", "33"),
+            Phase::Done => ("✓", "32"),
+            Phase::Failed => ("✗", "31"),
+            _ => ("◌", "2"),
+        };
+        let summary: String = agent.activity.chars().take(70).collect();
+        lines.push(format!(
+            "  {} {:<16} {}  {}",
+            style.paint(code, mark),
+            agent.id,
+            style.paint(
+                "2",
+                &format!(
+                    "{:<6} {:>3} turns {:>3} tools {:>7} {:>6}",
+                    agent.tier,
+                    agent.turns,
+                    agent.tools,
+                    tokens(agent.output_tokens),
+                    clock(agent.elapsed())
+                )
+            ),
+            summary
+        ));
+        if let Some((ok, note)) = &agent.merge {
+            lines.push(style.paint(if *ok { "2" } else { "33" }, &format!("      ⎇ {note}")));
+        }
+    }
+    lines.join("\n")
+}
+
 /// Claude-style task list: ☒ done, ◼ in progress (highlighted), ☐ pending.
 fn render_todos(style: &Style, todos: &Value) -> String {
     let Some(items) = todos["todos"].as_array().filter(|i| !i.is_empty()) else {
@@ -544,6 +618,15 @@ impl Interrupts {
     fn end(&self) {
         *self.running.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
+    /// Interrupt the running turn from another thread (the dashboard's Ctrl-C).
+    fn trigger(&self) -> Arc<dyn Fn() + Send + Sync> {
+        let running = self.running.clone();
+        Arc::new(move || {
+            if let Some(tx) = running.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                let _ = tx.send(true);
+            }
+        })
+    }
 }
 
 const HELP: &str = "Commands:
@@ -552,16 +635,20 @@ const HELP: &str = "Commands:
   /clear             start a new conversation
   /compact           summarise older history to free context
   /cost              spend so far in this session
-  /model [ID]        show or switch the model
+  /model [ID]        pick a model from every provider, or switch to ID
   /team [NAME]       list teams or switch the team
   /export [FILE]     save the last answer as Markdown
   /resume            pick a saved session of this repository
   /init              write a NOVA.md describing this repository
-  /permissions       show the rules in force
+  /settings          change permissions, rules, review, model, search and more
+  /permissions       show and edit the permission mode and rules
   /mode [MODE]       show or set permissions: default, acceptEdits, plan, trusted
   /todos             show the current todo list
+  /agents            show the subagents of the last message and their outcome
 Custom commands load from .nova/commands, .claude/commands and .claude/skills.
 !command runs a shell command; \"# note\" saves a note to project memory.
+While agents work, a dashboard shows every agent (--plain or NOVA_PLAIN=1 turns it
+off): arrows select, Enter zooms, t hides what agents said, f shows failures only.
 Ctrl-C interrupts a running turn. Resume later with `nova chat --continue` or
 `nova chat --resume <session-id>`.";
 
@@ -642,7 +729,7 @@ pub fn chat(
     let tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     let keys = tty.then(Keys::start);
     let root = project_root()?;
-    let trusted = resolve_trust(data_dir, &root, keys.as_ref())?;
+    let mut trusted = resolve_trust(data_dir, &root, keys.as_ref())?;
     let options = options(data_dir, &args, true, trusted)?;
     let resume = match (resume, continue_last) {
         (Some(id), _) if id.is_empty() => pick_session(data_dir, &root, keys.as_ref()),
@@ -701,14 +788,16 @@ pub fn chat(
                 ("clear", "start a new conversation"),
                 ("compact", "summarise older history"),
                 ("cost", "spend so far"),
-                ("model", "show or switch the model"),
+                ("model", "pick or switch the model (all providers)"),
                 ("team", "list teams or switch the team"),
                 ("export", "save the last answer as Markdown"),
                 ("mode", "show or set the permission mode"),
                 ("resume", "pick a saved session"),
                 ("init", "write a NOVA.md for this repository"),
-                ("permissions", "show the rules in force"),
+                ("permissions", "show and edit the permission rules"),
+                ("settings", "change permissions, rules, model, search…"),
                 ("todos", "show the todo list"),
+                ("agents", "show the last subagent batch"),
                 ("exit", "leave"),
             ]
             .iter()
@@ -727,6 +816,7 @@ pub fn chat(
     let stdin = std::io::stdin();
     let mut first = initial;
     let mut last_answer = String::new();
+    let mut last_agents: Vec<crate::dashboard::AgentView> = Vec::new();
     loop {
         let line = if let Some(text) = first.take() {
             text
@@ -803,6 +893,58 @@ pub fn chat(
         }
         if let Some(command) = message.clone().strip_prefix('/') {
             let (name, rest) = command.split_once(' ').unwrap_or((command, ""));
+            // `/model` or `/models` with no id opens the picker on a terminal.
+            let picked = match (name, rest.trim(), &keys) {
+                ("model" | "models", "", Some(keys)) => {
+                    match crate::model_picker::pick(keys, data_dir, session.model_name()) {
+                        Ok(Some(id)) => {
+                            let team = session.team.name.clone();
+                            let use_case = serde_json::to_value(session.team.use_case)
+                                .ok()
+                                .and_then(|v| v.as_str().map(str::to_owned))
+                                .unwrap_or_else(|| "coding".into());
+                            let raw = RawMode::enable();
+                            let scope = crate::editor::choose(
+                                keys,
+                                &[format!("Use {id} for")],
+                                &[
+                                    "This session".to_owned(),
+                                    format!(
+                                        "This session and new {team} sessions (route {use_case})"
+                                    ),
+                                ],
+                            );
+                            drop(raw);
+                            if scope == Some(1) {
+                                match crate::providers::set_route(
+                                    &harness_runtime::provider_config::ProviderStore::new(data_dir),
+                                    &use_case,
+                                    &id,
+                                ) {
+                                    Ok(()) => println!("Default for the {team} team: {id}"),
+                                    Err(e) => println!("{e}"),
+                                }
+                            }
+                            scope.map(|_| id)
+                        }
+                        Ok(None) => {
+                            println!("model: {} (unchanged)", session.model_name());
+                            refresh_commands(&mut editor, &session);
+                            continue;
+                        }
+                        Err(e) => {
+                            println!("{e}");
+                            continue;
+                        }
+                    }
+                }
+                _ => None,
+            };
+            let (name, rest) = match &picked {
+                Some(id) => ("model", id.as_str()),
+                None if name == "models" && rest.trim().is_empty() => ("model", ""),
+                None => (if name == "models" { "model" } else { name }, rest),
+            };
             let mut send = None;
             match name {
                 "exit" | "quit" => break,
@@ -893,7 +1035,33 @@ pub fn chat(
                     }
                 }
                 "init" => send = Some(INIT_PROMPT.to_owned()),
-                "permissions" => {
+                "settings" | "permissions" if keys.is_some() => {
+                    let keys = keys.as_ref().expect("checked");
+                    let home = std::env::var_os("HOME").map(PathBuf::from);
+                    let home = home.as_deref().unwrap_or(&root);
+                    match crate::settings_menu::run(keys, data_dir, &root, home, Some(session.mode))
+                    {
+                        Ok(changes) => {
+                            let mode = changes.mode.unwrap_or(session.mode);
+                            if changes.reload {
+                                trusted =
+                                    harness_runtime::claude_compat::is_trusted(data_dir, &root);
+                                let keep =
+                                    (session.transcript_len() > 0).then(|| session.id.clone());
+                                match self::options(data_dir, &args, true, trusted)
+                                    .and_then(|o| ChatSession::open(o, keep.as_deref()))
+                                {
+                                    Ok(next) => session = next,
+                                    Err(e) => println!("settings saved, but reloading failed: {e}"),
+                                }
+                            }
+                            session.mode = mode;
+                            println!("permissions: {}", mode_name(session.mode));
+                        }
+                        Err(e) => println!("{e}"),
+                    }
+                }
+                "permissions" | "settings" => {
                     let (allow, ask, deny) = session.rules();
                     println!(
                         "mode: {}\nallow: {allow:?}\nask: {ask:?}\ndeny: {deny:?}",
@@ -910,6 +1078,10 @@ pub fn chat(
                     Err(e) => println!("{e}"),
                 },
                 "todos" => println!("{}", render_todos(&ui.style, &ui.todos())),
+                "agents" if last_agents.is_empty() => {
+                    println!("No subagents have run in this session yet.")
+                }
+                "agents" => println!("{}", agents_table(&ui.style, &last_agents)),
                 other => match session.commands.iter().find(|c| c.name == other) {
                     Some(custom) => send = Some(custom.prompt(rest)),
                     None => println!("Unknown command /{other}. Try /help."),
@@ -956,9 +1128,32 @@ pub fn chat(
             refresh_commands(&mut editor, &session);
         }
         let cancel = interrupts.begin();
-        ui.begin();
-        let result = runtime.block_on(session.send(&message, &mut ui, cancel));
-        ui.end();
+        let result = match keys.clone().filter(|_| !args.plain && ui.style.color) {
+            Some(keys) => {
+                let state = crate::dashboard::State::new(
+                    &session.team.name,
+                    session.model_name(),
+                    &mode_name(session.mode),
+                    &message,
+                );
+                let (dashboard, mut dash_ui) =
+                    crate::dashboard::Dashboard::start(state, keys, interrupts.trigger());
+                let result = runtime.block_on(session.send(&message, &mut dash_ui, cancel));
+                let state = dashboard.stop();
+                ui.screen().todos = state.todos.clone();
+                print_recap(&ui.style, &state);
+                if !state.children().is_empty() {
+                    last_agents = state.children().to_vec();
+                }
+                result
+            }
+            None => {
+                ui.begin();
+                let result = runtime.block_on(session.send(&message, &mut ui, cancel));
+                ui.end();
+                result
+            }
+        };
         interrupts.end();
         match result {
             Ok(summary) if summary.interrupted => {
@@ -1044,7 +1239,7 @@ fn setup_hint(error: String) -> String {
     }
 }
 
-fn mode_name(mode: PermissionMode) -> String {
+pub(crate) fn mode_name(mode: PermissionMode) -> String {
     serde_json::to_value(mode)
         .ok()
         .and_then(|v| v.as_str().map(str::to_owned))
@@ -1095,6 +1290,15 @@ impl ChatUi for HeadlessUi {
     }
     fn subagent(&mut self, agent: &str, event: &str) {
         self.emit(json!({"type":"system","subtype":"subagent","agent":agent,"event":event}));
+    }
+    fn agent_event(&mut self, event: &harness_runtime::observe::AgentEvent) {
+        let mut value = json!({"type":"system","subtype":"agent"});
+        if let (Some(out), Ok(Value::Object(fields))) =
+            (value.as_object_mut(), serde_json::to_value(event))
+        {
+            out.extend(fields);
+        }
+        self.emit(value);
     }
     fn ask(&mut self, _question: &str) -> Approval {
         Approval::No

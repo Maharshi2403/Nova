@@ -96,7 +96,6 @@ fn start() -> StartTask {
         max_model_turns: None,
         max_output_tokens: 100,
         timeout_seconds: 30,
-        cost_cap_usd: 0.0,
     }
 }
 
@@ -152,7 +151,7 @@ async fn heartbeats_keep_a_slow_worker_alive() {
 }
 
 #[tokio::test]
-async fn heartbeats_do_not_exhaust_message_budget() {
+async fn heartbeats_do_not_exhaust_message_limit() {
     let (_tx, rx) = watch::channel(false);
     let mut l = limits();
     l.max_messages = 1;
@@ -172,7 +171,7 @@ async fn heartbeat_flood_rejected() {
 }
 
 #[tokio::test]
-async fn model_calls_do_not_consume_tool_budget() {
+async fn model_calls_do_not_consume_tool_limit() {
     let (_tx, rx) = watch::channel(false);
     let body = "for name in ('model.authorize', 'model.complete', 'repo.read'):\n    write_frame(out, frame('tool_request', {'tool': name, 'arguments': {}}))\n    read_frame(sys.stdin.buffer)\nwrite_frame(out, frame('completed', {'summary': 'ok', 'changed_paths': [], 'claimed_tests': []}))";
     let mut w = Worker::spawn(&scripted(body)).unwrap();
@@ -213,7 +212,7 @@ async fn model_turn_limit_is_separate() {
     )
     .await;
     assert!(
-        matches!(r, Err(SuperviseError::BudgetExceeded("model turns"))),
+        matches!(r, Err(SuperviseError::LimitExceeded("model turns"))),
         "{r:?}"
     );
     assert!(w.shutdown(T).await.killed_by_supervisor);
@@ -287,31 +286,28 @@ async fn real_mock_worker_still_completes_under_supervision() {
 }
 
 #[tokio::test]
-async fn output_token_budget_stops_worker() {
+async fn output_token_limit_stops_worker() {
     let (_tx, rx) = watch::channel(false);
     let body = "write_frame(out, frame('usage', {'provider': 'mock', 'model_id': 'm', 'input_tokens': None, 'output_tokens': 101, 'cost_usd': None, 'price_source': 'unknown'}))\ntime.sleep(60)";
     let (r, w) = run(body, limits(), rx).await;
     assert!(
-        matches!(r, Err(SuperviseError::BudgetExceeded("reported usage"))),
+        matches!(r, Err(SuperviseError::LimitExceeded("reported usage"))),
         "{r:?}"
     );
     assert!(w.shutdown(T).await.killed_by_supervisor);
 }
 
 #[tokio::test]
-async fn reported_cost_budget_stops_worker() {
+async fn reported_cost_never_stops_worker() {
     let (_tx, rx) = watch::channel(false);
-    let body = "write_frame(out, frame('usage', {'provider': 'mock', 'model_id': 'm', 'input_tokens': None, 'output_tokens': None, 'cost_usd': 0.01, 'price_source': 'provider_billed'}))\ntime.sleep(60)";
+    let body = "write_frame(out, frame('usage', {'provider': 'mock', 'model_id': 'm', 'input_tokens': None, 'output_tokens': None, 'cost_usd': 1000.0, 'price_source': 'provider_billed'}))\nwrite_frame(out, frame('completed', {'summary': 'ok', 'changed_paths': [], 'claimed_tests': []}))";
     let (r, w) = run(body, limits(), rx).await;
-    assert!(
-        matches!(r, Err(SuperviseError::BudgetExceeded("reported usage"))),
-        "{r:?}"
-    );
-    assert!(w.shutdown(T).await.killed_by_supervisor);
+    assert!(matches!(r, Ok(Outcome::Completed(_))), "{r:?}");
+    assert_eq!(w.shutdown(T).await.code, Some(0));
 }
 
 #[tokio::test]
-async fn tool_budget_checked_before_broker_invocation() {
+async fn tool_limit_checked_before_broker_invocation() {
     struct CountingBroker(u32);
     impl ToolBroker for CountingBroker {
         async fn handle(&mut self, _: &ToolRequest) -> ToolResponse {
@@ -334,7 +330,7 @@ async fn tool_budget_checked_before_broker_invocation() {
     let (_tx, rx) = watch::channel(false);
     let result = supervise(&mut w, &mut session, &assignment, limits(), &mut broker, rx).await;
     assert!(
-        matches!(result, Err(SuperviseError::BudgetExceeded("tool calls"))),
+        matches!(result, Err(SuperviseError::LimitExceeded("tool calls"))),
         "{result:?}"
     );
     assert_eq!(broker.0, 1);
@@ -342,12 +338,12 @@ async fn tool_budget_checked_before_broker_invocation() {
 }
 
 #[tokio::test]
-async fn output_budget_accumulates_across_usage_messages() {
+async fn output_limit_accumulates_across_usage_messages() {
     let (_tx, rx) = watch::channel(false);
     let body = "for _ in range(2):\n    write_frame(out, frame('usage', {'provider': 'mock', 'model_id': 'm', 'input_tokens': None, 'output_tokens': 60, 'cost_usd': None, 'price_source': 'unknown'}))\ntime.sleep(60)";
     let (r, w) = run(body, limits(), rx).await;
     assert!(
-        matches!(r, Err(SuperviseError::BudgetExceeded("reported usage"))),
+        matches!(r, Err(SuperviseError::LimitExceeded("reported usage"))),
         "{r:?}"
     );
     assert!(w.shutdown(T).await.killed_by_supervisor);

@@ -6,7 +6,8 @@ The target is one main agent that takes a user task, decomposes long work into
 bounded subagent tasks, selects suitable models automatically, and delegates
 independent work across the user's configured providers. The main agent consumes
 worker results and decides whether more work is needed. Rust retains enforcement
-of permissions, concurrency, dependencies, verification, and spend caps.
+of permissions, concurrency, dependencies and verification. Spend is estimated
+and reported, never enforced.
 
 ## Verified foundations
 
@@ -29,12 +30,12 @@ Push, publish, network, deploy and destructive commands are rejected before a
 plan is proposed. Package scripts and make targets are marked for operator
 attention in the plan response and desktop review.
 
-Worker supervision budgets model completions separately from repository tool
+Worker supervision limits model completions separately from repository tool
 calls. `StartTask.max_model_turns` is optional on the wire and defaults to
 `max_tool_calls` for older workers. Heartbeat and progress frames do not spend
-the message budget, but a stream faster than one frame per 500 ms is rejected.
+the message limit, but a stream faster than one frame per 500 ms is rejected.
 The coder prompts for a terminal decision on its final model turn and reports
-a retryable `turn budget exhausted` failure if it still needs another turn.
+a retryable `turn limit reached` failure if it still needs another turn.
 
 No paid provider generation was performed. Routing tests validate selection and
 policy, not model quality or successful remote completion. The 100-task demo uses
@@ -99,7 +100,7 @@ a goal to the main agent (`crates/harness-runtime/src/orchestrator.rs`,
 `intelligence/src/harness_ai/orchestrator.py`):
 
 - Planning model: the `planning` route, else the high-tier ready model. One call,
-  output capped, estimated cost must fit the run cap; credentials stay in the
+  output capped, estimated cost recorded; credentials stay in the
   adapter process.
 - Context: up to 300 tracked file names and a README excerpt; no other contents.
 - Output: up to 8 subtasks, each with files it may edit, one test argv whose
@@ -113,20 +114,20 @@ Covered offline by `live_e2e::user_goal_is_decomposed_by_main_agent_and_complete
 (goal -> high-tier planner -> 2 subtasks routed to low/medium models -> verified,
 integrated) and `api::goal_without_connected_provider_fails_with_visible_reason`.
 Planning spend is recorded in the `planning.completed` event, not yet in
-`usage_records` or the daily budget ledger.
+`usage_records`.
 
 ## Gaps to close
 
-1. ~~Wire the planner into a Rust-owned, budgeted orchestration session.~~ Done
+1. ~~Wire the planner into a Rust-owned orchestration session.~~ Done
    (single planning pass; see above).
 2. ~~Bounded repository context.~~ Done (file names + README). The main agent
    rates complexity; Rust maps it to configured models rather than letting the
    model name model IDs.
 3. Add a durable delegation proposal contract with parent task, child tasks,
-   dependencies, acceptance criteria, and allocated budgets. Current plans are
+   dependencies and acceptance criteria. Current plans are
    immutable; extending a running plan needs an explicit persisted operation.
 4. Support bounded expansion of long tasks with limits on depth, total task count,
-   concurrency, elapsed time, and aggregate spend. Prevent duplicate delegation
+   concurrency and elapsed time. Prevent duplicate delegation
    after retries or restart.
 5. Return verified worker results to the main agent for follow-up decisions and
    final synthesis. Preserve lineage and model-selection reasons in events/UI.
@@ -141,10 +142,10 @@ Planning spend is recorded in the `planning.completed` event, not yet in
   suitable higher tier; explicit user routes remain authoritative.
 - Two configured provider fixtures receive only their assigned task and scoped
   credential. Recorded usage identifies each provider/model correctly.
-- Invalid model choices, cyclic child dependencies, excess recursion, and
-  exhausted parent/run budgets are rejected before worker dispatch.
+- Invalid model choices, cyclic child dependencies and excess recursion are
+  rejected before worker dispatch.
 - Cancellation and restart cover both planning calls and child creation;
-  delegation and billing reservations remain idempotent.
+  delegation and usage records remain idempotent.
 
 Use local scripted provider fixtures for deterministic integration coverage,
-then a separately budgeted live smoke run to verify actual provider behavior.
+then a separately authorized live smoke run to verify actual provider behavior.

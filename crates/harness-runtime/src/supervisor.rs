@@ -22,7 +22,7 @@ use crate::worker::{Worker, WorkerError};
 pub struct Limits {
     /// Longest silence tolerated between any two worker frames (heartbeats count).
     pub idle_timeout: Duration,
-    /// Wall-clock budget for the whole assignment.
+    /// Wall-clock limit for the whole assignment.
     pub deadline: Duration,
     /// Non-progress frames accepted from the worker before the attempt is aborted.
     pub max_messages: u32,
@@ -47,8 +47,8 @@ pub enum SuperviseError {
     MessageFlood(u32),
     #[error("worker sent progress or heartbeats faster than 2 per second")]
     ProgressFlood,
-    #[error("assignment budget exceeded: {0}")]
-    BudgetExceeded(&'static str),
+    #[error("assignment limit exceeded: {0}")]
+    LimitExceeded(&'static str),
     #[error("assignment cancelled")]
     Cancelled,
     #[error("worker closed its stdout before finishing")]
@@ -126,13 +126,9 @@ async fn drive<B: ToolBroker>(
     broker: &mut B,
     cancel: &mut watch::Receiver<bool>,
 ) -> Result<Outcome, SuperviseError> {
-    if start.max_output_tokens == 0
-        || start.max_tool_calls == 0
-        || start.max_model_turns == Some(0)
-        || !start.cost_cap_usd.is_finite()
-        || start.cost_cap_usd < 0.0
+    if start.max_output_tokens == 0 || start.max_tool_calls == 0 || start.max_model_turns == Some(0)
     {
-        return Err(SuperviseError::BudgetExceeded("invalid assignment limits"));
+        return Err(SuperviseError::LimitExceeded("invalid assignment limits"));
     }
     let mut tool_calls = 0u32;
     let mut model_turns = 0u32;
@@ -140,7 +136,6 @@ async fn drive<B: ToolBroker>(
     let started = Instant::now();
     let mut beats = 0u64;
     let mut output_tokens = 0u64;
-    let mut cost = 0.0f64;
     let assignment = session.start_task(start, now());
     worker
         .send(&assignment)
@@ -197,14 +192,11 @@ async fn drive<B: ToolBroker>(
                     .await
                     .map_err(SuperviseError::Protocol)?;
                 output_tokens = output_tokens.saturating_add(usage.output_tokens.unwrap_or(0));
-                if let Some(amount) = usage.cost_usd {
-                    if !amount.is_finite() || amount < 0.0 {
-                        return Err(SuperviseError::BudgetExceeded("invalid reported cost"));
-                    }
-                    cost += amount;
+                if usage.cost_usd.is_some_and(|c| !c.is_finite() || c < 0.0) {
+                    return Err(SuperviseError::Protocol("invalid reported cost".into()));
                 }
-                if output_tokens > u64::from(start.max_output_tokens) || cost > start.cost_cap_usd {
-                    return Err(SuperviseError::BudgetExceeded("reported usage"));
+                if output_tokens > u64::from(start.max_output_tokens) {
+                    return Err(SuperviseError::LimitExceeded("reported usage"));
                 }
             }
             WorkerMessage::ToolRequest {
@@ -214,18 +206,18 @@ async fn drive<B: ToolBroker>(
                 match request.tool.as_str() {
                     "model.authorize" => {
                         if model_turns >= max_model_turns {
-                            return Err(SuperviseError::BudgetExceeded("model turns"));
+                            return Err(SuperviseError::LimitExceeded("model turns"));
                         }
                     }
                     "model.complete" | "model.turn" | "model.compact" => {
                         if model_turns >= max_model_turns {
-                            return Err(SuperviseError::BudgetExceeded("model turns"));
+                            return Err(SuperviseError::LimitExceeded("model turns"));
                         }
                         model_turns += 1;
                     }
                     _ => {
                         if tool_calls >= start.max_tool_calls {
-                            return Err(SuperviseError::BudgetExceeded("tool calls"));
+                            return Err(SuperviseError::LimitExceeded("tool calls"));
                         }
                         tool_calls += 1;
                     }
