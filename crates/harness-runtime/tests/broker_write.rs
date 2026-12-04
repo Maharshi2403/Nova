@@ -517,3 +517,72 @@ async fn byte_clipped_read_does_not_authorize_rewrite() {
         .ok
     );
 }
+
+#[tokio::test]
+async fn own_writes_count_as_reads() {
+    let mut f = fx();
+    // A file the agent created can be edited, and edited again, without a fresh Read.
+    assert!(
+        patch(
+            &mut f.broker,
+            json!({"path":"src/new.py", "content":"a = 1\nb = 2\n"})
+        )
+        .await
+        .ok
+    );
+    for (old, new) in [("a = 1", "a = 10"), ("b = 2", "b = 20")] {
+        let r = patch(
+            &mut f.broker,
+            json!({"path":"src/new.py", "old":old, "new":new}),
+        )
+        .await;
+        assert!(r.ok, "{:?}", r.error);
+    }
+    assert!(
+        patch(
+            &mut f.broker,
+            json!({"path":"src/new.py", "content":"rewritten\n"})
+        )
+        .await
+        .ok
+    );
+    // A change made by someone else after the agent's write is still caught.
+    std::fs::write(f.wt.join("src/new.py"), "theirs\n").unwrap();
+    let r = patch(
+        &mut f.broker,
+        json!({"path":"src/new.py", "old":"theirs", "new":"mine"}),
+    )
+    .await;
+    assert!(err(&r).starts_with("stale"));
+}
+
+#[tokio::test]
+async fn editing_a_partly_read_file_does_not_authorize_overwrite() {
+    let mut f = fx();
+    let path = f.wt.join("src/long.py");
+    std::fs::write(
+        &path,
+        (0..50).map(|n| format!("line{n}\n")).collect::<String>(),
+    )
+    .unwrap();
+    assert!(
+        read(&mut f.broker, json!({"path":"src/long.py", "max_lines":5}))
+            .await
+            .ok
+    );
+    assert!(
+        patch(
+            &mut f.broker,
+            json!({"path":"src/long.py", "old":"line1\n", "new":"one\n"})
+        )
+        .await
+        .ok
+    );
+    // The edit itself is fine, but the agent still has not seen the whole file.
+    let r = patch(
+        &mut f.broker,
+        json!({"path":"src/long.py", "content":"lost\n"}),
+    )
+    .await;
+    assert!(err(&r).starts_with("not_fully_read"));
+}

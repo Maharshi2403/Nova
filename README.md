@@ -56,8 +56,10 @@ tool call is printed as it runs with its result below it.
 
 **Teams.** Each session runs as a team. Built in: `dev` (software development: it reproduces bugs with a failing test first,
 must pass a test, build or check run after changing code unless it says plainly the change
-is unverified, and has `reviewer`, `security-reviewer` and `test-writer` subagents;
-reviewers run on another connected provider's model when there is one) and
+is unverified, and must have a reviewer check any change to three or more code files;
+reviewers run on another connected provider's model when there is one; large work runs
+as a team loop: an architect designs and splits it into task cards that own separate
+files, implementers build each wave in parallel, then review, merge and commit) and
 `research` (answers from several web sources; it starts parallel searcher subagents for
 bigger questions and a critic for contested ones, and every citation must quote a page
 it fetched: Nova checks each quote against the page and sends the answer back when one
@@ -81,7 +83,15 @@ directly, and `/team` lists them. Headless runs use `--team` or `dev`. A team is
 folder, `.nova/teams/<name>/` in a project or `~/.nova/teams/<name>/`, with a `team.md`
 (frontmatter `name`, `description`, `use_case`, `tools`, `profile`, `checker`, `tier`,
 `keywords`, then the team's instructions) and optional `agents/*.md`
-roles that only that team can start, which may also use WebFetch and WebSearch. Project
+roles that only that team can start, which may also use WebFetch and WebSearch. Every
+team can also start the shared built-in roles: `architect`, `implementer`,
+`test-writer`, `security-reviewer`, `searcher`, `critic` and `experimenter` (a team role
+of the same name replaces one), and the lead's instructions list every agent it can
+start. When a message asks for several agents or parallel work, the session switches to
+coordinator mode: the lead loses Edit and Write, may read only five files itself before it
+starts a subagent, and is reminded during its turn after five tool calls without one, so
+the work goes to parallel subagents. When the session folder is not a repository and the
+message names a repository folder inside it, Nova tells the lead to work there. Project
 teams override personal ones, which override built-ins. `checker: tests` makes Nova check, when the agent
 finishes, that a test, build or check command passed after its last edit; if not, the
 agent is sent back (twice at most) and an answer that still fails is marked
@@ -96,8 +106,12 @@ repository, parallel subagents that edit each get their own worktree of your che
 (uncommitted and untracked files included; your index and branch are untouched). When
 the batch ends Nova applies each one's changes to your checkout in turn; a change that
 conflicts with an earlier one is not applied and is kept on a branch
-`nova/<session>/<agent>` for you to merge, and the lead is told. Outside a git repository
-parallel subagents are read-only. A subagent's approvals are asked in your terminal,
+`nova/<session>/<agent>` for you to merge, and the lead is told. A Task can name a
+`directory` inside the session folder, such as a repository the agent just created there,
+so parallel editors get worktrees of that repository. Otherwise, outside a git repository
+parallel subagents are read-only, and the lead is told why. `general` and `debugger` can
+also search and read the web. Lower `max_parallel_agents` (1-32, in `/settings` →
+Parallel agents) if your provider rate-limits parallel requests. A subagent's approvals are asked in your terminal,
 prefixed with its name (`[general#1] Run ...?`), and "always" answers apply to the whole
 session. Subagents in chat cannot start their own subagents.
 

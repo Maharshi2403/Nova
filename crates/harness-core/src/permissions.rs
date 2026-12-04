@@ -433,6 +433,11 @@ impl PermissionEngine {
                 reason: "project is not trusted for execution",
             };
         }
+        // These only read or stop a shell this agent already started, and starting it
+        // was the decision that needed permission.
+        if matches!(tool, "BashOutput" | "KillShell") {
+            return Allow;
+        }
         if !matches!(
             tool,
             "Read"

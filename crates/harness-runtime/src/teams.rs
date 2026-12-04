@@ -5,6 +5,8 @@
 //! <name>/agents/*.md  role definitions (subagent format), spawnable only in this team
 //! ```
 //!
+//! Every team can also start the shared built-in roles (`teams/agents/*.md`).
+//!
 //! Lookup order: `<root>/.nova/teams`, then `~/.nova/teams`, then the built-in teams
 //! embedded in the binary. Frontmatter is strict so typos are reported.
 
@@ -58,44 +60,57 @@ type Builtin = (
     &'static [(&'static str, &'static str)],
 );
 const BUILTIN: &[Builtin] = &[
-    (
-        "dev",
-        include_str!("../teams/dev/team.md"),
-        &[
-            (
-                "test-writer.md",
-                include_str!("../teams/dev/agents/test-writer.md"),
-            ),
-            (
-                "security-reviewer.md",
-                include_str!("../teams/dev/agents/security-reviewer.md"),
-            ),
-        ],
-    ),
-    (
-        "research",
-        include_str!("../teams/research/team.md"),
-        &[
-            (
-                "searcher.md",
-                include_str!("../teams/research/agents/searcher.md"),
-            ),
-            (
-                "critic.md",
-                include_str!("../teams/research/agents/critic.md"),
-            ),
-        ],
-    ),
+    ("dev", include_str!("../teams/dev/team.md"), &[]),
+    ("research", include_str!("../teams/research/team.md"), &[]),
     ("career", include_str!("../teams/career/team.md"), &[]),
+    ("explain", include_str!("../teams/explain/team.md"), &[]),
+];
+
+/// Built-in roles every team can start, whichever team leads (dev can start a
+/// searcher, research an implementer). A team's own role of the same name wins.
+const SHARED_ROLES: &[(&str, &str)] = &[
+    ("architect.md", include_str!("../teams/agents/architect.md")),
     (
-        "explain",
-        include_str!("../teams/explain/team.md"),
-        &[(
-            "searcher.md",
-            include_str!("../teams/explain/agents/searcher.md"),
-        )],
+        "implementer.md",
+        include_str!("../teams/agents/implementer.md"),
+    ),
+    (
+        "test-writer.md",
+        include_str!("../teams/agents/test-writer.md"),
+    ),
+    (
+        "security-reviewer.md",
+        include_str!("../teams/agents/security-reviewer.md"),
+    ),
+    ("searcher.md", include_str!("../teams/agents/searcher.md")),
+    ("critic.md", include_str!("../teams/agents/critic.md")),
+    (
+        "experimenter.md",
+        include_str!("../teams/agents/experimenter.md"),
     ),
 ];
+
+/// The shared built-in roles.
+pub fn shared_roles() -> Vec<AgentDefinition> {
+    SHARED_ROLES
+        .iter()
+        .map(|(file, text)| {
+            subagents::parse_role(text).unwrap_or_else(|e| panic!("built-in role {file}: {e}"))
+        })
+        .collect()
+}
+
+/// What a team can start: its own roles first, then the shared ones it does not
+/// replace.
+pub fn spawnable_roles(team: &Team) -> Vec<AgentDefinition> {
+    let mut roles = team.roles.clone();
+    roles.extend(
+        shared_roles()
+            .into_iter()
+            .filter(|s| !team.roles.iter().any(|r| r.name == s.name)),
+    );
+    roles
+}
 
 /// Model-facing tools a team may grant its lead.
 const TEAM_TOOLS: [&str; 18] = [

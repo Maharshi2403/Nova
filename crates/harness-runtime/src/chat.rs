@@ -152,6 +152,12 @@ pub struct ChatSession {
     search_browser: Option<crate::browser::EgoBrowser>,
     /// Edits and commands during the current user message, for the team's checker.
     activity: Vec<crate::checks::Activity>,
+    /// The user asked for parallel agents: the lead delegates every edit.
+    pub coordinator: bool,
+    /// Files the lead read itself during this message.
+    lead_reads: std::collections::BTreeSet<String>,
+    /// Subagents that may run at once (`max_parallel_agents`).
+    pub(crate) max_parallel: usize,
     /// Subagents started this session, so each gets a unique label (`explore#7`).
     spawned: usize,
     check_rounds: u32,
@@ -383,6 +389,7 @@ impl ChatSession {
             mut permissions,
             hooks,
             mut warnings,
+            max_parallel_agents,
             ..
         } = crate::permissions::load_gated(
             options.home.as_deref(),
@@ -409,13 +416,25 @@ impl ChatSession {
         let (custom, agent_errors) = crate::subagents::load_custom(&options.root);
         warnings.extend(agent_errors);
         warnings.extend(team_warnings);
-        // The team's roles come first, then the project's custom types.
-        let mut agents = team.roles.clone();
-        agents.extend(
-            custom
-                .into_iter()
-                .filter(|c| !team.roles.iter().any(|r| r.name == c.name)),
-        );
+        // The team's roles come first, then the shared roles, then the project's own.
+        let mut agents = crate::teams::spawnable_roles(&team);
+        let custom: Vec<_> = custom
+            .into_iter()
+            .filter(|c| !agents.iter().any(|r| r.name == c.name))
+            .collect();
+        agents.extend(custom);
+        let mut team = team;
+        if team
+            .tools
+            .as_ref()
+            .is_none_or(|tools| tools.iter().any(|t| t == "Task"))
+        {
+            team.prompt = format!(
+                "{}\n\n{}",
+                team.prompt,
+                crate::subagents::catalog(&agents, max_parallel_agents)
+            );
+        }
         let resumed = saved.is_some();
         let profile_block = crate::profile::prompt_block(&options.data_dir, &team.profile);
         let id = saved
@@ -525,6 +544,9 @@ impl ChatSession {
             search_browser: None,
             activity: Vec::new(),
             spawned: 0,
+            max_parallel: max_parallel_agents,
+            coordinator: false,
+            lead_reads: Default::default(),
             check_rounds: 0,
             profile_block,
         })
@@ -564,7 +586,12 @@ impl ChatSession {
         use crate::{checks, teams::Checker};
         match self.team.checker {
             Checker::None => checks::Verdict::Pass,
-            Checker::Tests => checks::tests(&self.activity, answer),
+            Checker::Tests => match checks::tests(&self.activity, answer) {
+                checks::Verdict::Pass if self.tools.iter().any(|t| t == "agent.spawn") => {
+                    checks::review(&self.activity, answer)
+                }
+                verdict => verdict,
+            },
             Checker::Citations => {
                 let used_web = self
                     .activity
@@ -911,10 +938,44 @@ impl ChatSession {
             notes.extend(outcome.context);
         }
         let mut message = message.to_owned();
+        let can_spawn = self.tools.iter().any(|t| t == "agent.spawn");
+        let fresh = self.stop_rounds == 0 && self.check_rounds == 0;
+        if fresh {
+            self.lead_reads.clear();
+        }
+        if fresh && can_spawn && crate::checks::wants_parallel(&message) {
+            // Stays on for the session, so "continue" keeps the team working.
+            self.coordinator = true;
+            notes.push(crate::checks::PARALLEL_REMINDER.to_owned());
+        }
+        if fresh {
+            for repo in crate::checks::mentioned_repositories(&self.root, &message) {
+                let relative = repo.strip_prefix(&self.root).unwrap_or(&repo);
+                notes.push(format!(
+                    "The project is the git repository {} inside the working directory. \
+                     Use paths inside it (for example {}/README.md), run commands there \
+                     (cd {} && ...), and pass directory: \"{}\" to every subagent so \
+                     parallel editors get worktrees of it.",
+                    repo.display(),
+                    relative.display(),
+                    shlex::try_quote(&repo.to_string_lossy())
+                        .map(|q| q.into_owned())
+                        .unwrap_or_default(),
+                    relative.display()
+                ));
+            }
+        }
+        let coordinating = self.coordinator && can_spawn;
+        if coordinating {
+            notes.push(crate::checks::COORDINATOR_REMINDER.to_owned());
+        }
         for note in notes.iter().rev() {
             message = format!("<system-reminder>{note}</system-reminder>\n{message}");
         }
         let mut allowed_tools = self.tools.clone();
+        if coordinating {
+            allowed_tools.retain(|t| t != "repo.patch");
+        }
         if self.mode == PermissionMode::Plan {
             allowed_tools.push("plan.present".into());
             message = format!(
@@ -1236,6 +1297,43 @@ fn deny(message: impl Into<String>) -> ToolResponse {
 
 impl ChatBroker<'_> {
     /// Allow, ask the user, or deny one mutation. Returns the error to give the model.
+    /// In coordinator mode the lead edits nothing, and reads only a few files itself
+    /// before it starts a subagent.
+    fn coordinator_refusal(&mut self, tool: &str, input: &Value) -> Option<String> {
+        if !self.session.coordinator {
+            return None;
+        }
+        if matches!(tool, "Edit" | "Write" | "MultiEdit") {
+            return Some(
+                "coordinator_mode: give this change to an implementer or general subagent \
+                 with Task"
+                    .into(),
+            );
+        }
+        if tool != "Read" {
+            return None;
+        }
+        let delegated = self
+            .session
+            .activity
+            .iter()
+            .any(|a| matches!(a, crate::checks::Activity::Spawn { .. }));
+        let path = input.get("path").and_then(Value::as_str).unwrap_or("");
+        if delegated || self.session.lead_reads.contains(path) {
+            return None;
+        }
+        if self.session.lead_reads.len() >= crate::checks::COORDINATOR_READS {
+            return Some(format!(
+                "coordinator_mode: you have read {} files yourself. Start explore \
+                 subagents with Task (several in one response) to read and summarise the \
+                 rest; you can read more files after that.",
+                self.session.lead_reads.len()
+            ));
+        }
+        self.session.lead_reads.insert(path.to_owned());
+        None
+    }
+
     fn permit(&mut self, tool: &str, input: &Value) -> Result<(), String> {
         permit_in(self.session, &mut *self.ui, tool, input, None)
     }
@@ -1660,6 +1758,8 @@ impl ToolBroker for ChatBroker<'_> {
                             "prompt": self.session.team.prompt,
                         },
                         "profile": self.session.profile_block,
+                        "coordinator": self.session.coordinator
+                            && self.session.tools.iter().any(|t| t == "agent.spawn"),
                     },
                     "runtime": self.session.live.runtime_context(),
                 });
@@ -1801,6 +1901,10 @@ impl ToolBroker for ChatBroker<'_> {
                 };
                 let tool = repo_tool_name(&normalized);
                 let input = Value::Object(normalized.arguments.clone());
+                if let Some(reason) = self.coordinator_refusal(tool, &input) {
+                    self.ui.tool_result(false, &first_line(Some(&reason)));
+                    return deny(reason);
+                }
                 if let Err(reason) = self.permit(tool, &input) {
                     self.ui.tool_result(false, &first_line(Some(&reason)));
                     return deny(reason);
@@ -1919,6 +2023,7 @@ fn repo_tool_name(request: &ToolRequest) -> &'static str {
         "repo.patch" if request.arguments.contains_key("edits") => "MultiEdit",
         "repo.patch" => "Edit",
         "cmd.run" => "Bash",
+        "cmd.kill" => "KillShell",
         _ => "BashOutput",
     }
 }

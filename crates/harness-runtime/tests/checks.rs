@@ -1,4 +1,6 @@
-use harness_runtime::checks::{Activity, Verdict, tests, unverified_section};
+use harness_runtime::checks::{
+    Activity, Verdict, review, tests, unverified_section, wants_parallel,
+};
 
 fn edit(path: &str) -> Activity {
     Activity::Edit { path: path.into() }
@@ -146,4 +148,54 @@ mod citations {
         let (_, _, errors) = parse_sources("x\nSources:\n[1] not a url line\n");
         assert_eq!(errors.len(), 1);
     }
+}
+
+#[test]
+fn requests_for_parallel_agents_are_recognised() {
+    for yes in [
+        "create complte agent handover so multiple agend can work on paralles",
+        "Use several agents for this",
+        "run subagents in parallel",
+        "split it across a team of agents",
+    ] {
+        assert!(wants_parallel(yes), "{yes}");
+    }
+    for no in [
+        "explain parallel computing",
+        "fix the user agent header",
+        "add multiple tests",
+        "what is an agenda",
+    ] {
+        assert!(!wants_parallel(no), "{no}");
+    }
+}
+
+#[test]
+fn a_change_to_several_files_needs_a_review_after_it() {
+    let spawn = |t: &str| Activity::Spawn {
+        agent_type: t.into(),
+    };
+    let three = [edit("src/a.rs"), edit("src/b.rs"), edit("src/c.rs")];
+    assert_eq!(review(&three[..2], "done"), Verdict::Pass, "two files");
+    assert_eq!(
+        review(&[edit("a.rs"), edit("a.rs"), edit("a.rs")], "done"),
+        Verdict::Pass,
+        "one file edited three times"
+    );
+    let Verdict::Fail(why) = review(&three, "done") else {
+        panic!("three files without a review must fail");
+    };
+    assert!(why.contains("src/a.rs, src/b.rs, src/c.rs"), "{why}");
+    let mut reviewed = three.to_vec();
+    reviewed.push(spawn("reviewer"));
+    assert_eq!(review(&reviewed, "done"), Verdict::Pass);
+    // A review before more edits does not cover them.
+    let mut stale = vec![edit("src/a.rs"), edit("src/b.rs"), spawn("reviewer")];
+    stale.push(edit("src/c.rs"));
+    assert!(matches!(review(&stale, "done"), Verdict::Fail(_)));
+    stale.push(spawn("explore"));
+    assert!(matches!(review(&stale, "done"), Verdict::Fail(_)));
+    assert_eq!(review(&stale, "This was not reviewed."), Verdict::Pass);
+    let docs = [edit("a.md"), edit("b.md"), edit("c.txt")];
+    assert_eq!(review(&docs, "done"), Verdict::Pass, "prose only");
 }

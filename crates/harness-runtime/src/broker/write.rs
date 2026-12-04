@@ -119,7 +119,7 @@ impl RepoWriteBroker {
         })
     }
 
-    fn patch(&self, request: &ToolRequest) -> ToolResponse {
+    fn patch(&mut self, request: &ToolRequest) -> ToolResponse {
         let args: PatchArgs = match serde_json::from_value(Value::Object(request.arguments.clone()))
         {
             Ok(a) => a,
@@ -242,6 +242,21 @@ impl RepoWriteBroker {
                 .take_while(|(a, b)| a == b)
                 .count()
         });
+        // The agent knows what it just wrote, so its next edit of this file needs no
+        // fresh Read: a whole-file write (or an edit of a fully read file) counts as a
+        // full read, and any other edit as a read of the lines shown back below.
+        let lines = new_text.lines().count();
+        let shown = (
+            start.saturating_sub(2),
+            (start.saturating_sub(2) + 8).min(lines),
+        );
+        let full_read = args.content.is_some() || self.read.ledger.read_all(&full);
+        self.read.ledger.record(
+            &full,
+            new_text.as_bytes(),
+            lines,
+            if full_read { (0, lines) } else { shown },
+        );
         let snippet = new_text
             .lines()
             .enumerate()

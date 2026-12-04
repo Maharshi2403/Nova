@@ -59,6 +59,7 @@ MAX_PLAN_NUDGES = 2
 
 COMPACT_THRESHOLD = 0.85  # fraction of the context window that triggers compaction (CC-08)
 TODO_STALE_CALLS = 10  # tool calls without a TodoWrite before a reminder (CC-09)
+DELEGATE_STALE_CALLS = 5  # a coordinating lead's tool calls without a Task before a reminder
 
 
 def system_prompt(root: str, tools: list[ToolSpec] | None = None, project_memory: str = "") -> str:
@@ -298,6 +299,8 @@ async def _converse(assignment: StartTask, tool: Tool, emit: Emit) -> Completed 
     last_failure: tuple[str, str] | None = None
     repeats = 0
     calls_since_todo = 0
+    calls_since_task = 0
+    coordinator = isinstance(chat, dict) and chat.get("coordinator") is True
     total_calls = 0
     final_text = ""
 
@@ -485,6 +488,7 @@ async def _converse(assignment: StartTask, tool: Tool, emit: Emit) -> Completed 
             else:
                 last_failure, repeats = None, 0
             total_calls += 1
+            calls_since_task = 0 if call.name == "Task" else calls_since_task + 1
             if call.name == "TodoWrite" and not outcome.is_error:
                 calls_since_todo = 0
                 emit("progress", {"message": f"todos: {render_todos(state.todos)}"[:1000]})
@@ -515,6 +519,16 @@ async def _converse(assignment: StartTask, tool: Tool, emit: Emit) -> Completed 
                 )
             )
             calls_since_todo = 0
+        if coordinator and calls_since_task >= DELEGATE_STALE_CALLS:
+            pending.append(
+                reminder(
+                    f"You have made {calls_since_task} tool calls yourself without starting a "
+                    "subagent. The user asked for parallel agents: hand the next steps to "
+                    "subagents now, with several Task calls in one response (explore to read "
+                    "code, architect to plan, implementer or general to change files)."
+                )
+            )
+            calls_since_task = 0
         if repeats >= REPEAT_FAILURE_LIMIT:
             pending.append(
                 reminder(

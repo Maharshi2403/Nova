@@ -298,6 +298,50 @@ pub async fn join_all<F: std::future::Future + Unpin>(mut futures: Vec<F>) -> Ve
     done.into_iter().flatten().collect()
 }
 
+/// Built-in type names, in the order they are listed.
+pub const BUILTIN_TYPES: [&str; 4] = ["explore", "general", "debugger", "reviewer"];
+
+/// Resolve a subagent type for a chat lead: as [`resolve`], except that `general` and
+/// `debugger` may also search and read the web (docs, error messages, APIs).
+pub fn resolve_for_chat(name: &str, custom: &[AgentDefinition]) -> Option<AgentDefinition> {
+    let mut def = resolve(name, custom)?;
+    if builtin(name).is_some() && matches!(name, "general" | "debugger") {
+        def.tools
+            .extend(["WebFetch".to_owned(), "WebSearch".to_owned()]);
+    }
+    Some(def)
+}
+
+/// The prompt section listing every type a chat lead can start, so it knows what it
+/// can delegate to.
+pub fn catalog(custom: &[AgentDefinition], max_parallel: usize) -> String {
+    let mut lines = vec![
+        "# Agents you can start with Task".to_owned(),
+        format!(
+            "Use these subagent_type values. Up to {max_parallel} run at once when you \
+             put several Task calls in one response; more wait their turn."
+        ),
+    ];
+    let defs = BUILTIN_TYPES
+        .iter()
+        .filter_map(|n| resolve_for_chat(n, custom))
+        .chain(custom.iter().cloned());
+    for def in defs {
+        lines.push(format!(
+            "- {}: {} ({}; tools: {})",
+            def.name,
+            def.description,
+            if def.read_only {
+                "read-only"
+            } else {
+                "can edit files"
+            },
+            def.tools.join(", ")
+        ));
+    }
+    lines.join("\n")
+}
+
 /// Resolve a subagent type: built-ins first, then custom definitions.
 pub fn resolve(name: &str, custom: &[AgentDefinition]) -> Option<AgentDefinition> {
     builtin(name).or_else(|| custom.iter().find(|d| d.name == name).cloned())

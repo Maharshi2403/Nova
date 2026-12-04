@@ -142,3 +142,14 @@ fn malformed_rules_fail_closed() {
         );
     }
 }
+
+#[test]
+fn background_shell_output_and_kill_are_allowed() {
+    // Reading or stopping a shell the agent started needs no second approval.
+    for mode in [Default, Plan, AcceptEdits, Trusted] {
+        let e = engine(mode, &[], &[], &[]);
+        for tool in ["BashOutput", "KillShell"] {
+            assert_eq!(e.decide(tool, &json!({"shell_id":"s1"})), Allow, "{tool}");
+        }
+    }
+}

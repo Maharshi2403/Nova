@@ -36,6 +36,13 @@ impl ReadLedger {
         Ok(())
     }
 
+    /// Whether every line of the file was read since its last change.
+    pub fn read_all(&self, path: &Path) -> bool {
+        self.0
+            .get(path)
+            .is_some_and(|e| e.ranges.first() == Some(&(0, e.lines)))
+    }
+
     /// Record only lines actually returned without clipping; hashes cover the whole file.
     pub fn record(
         &mut self,

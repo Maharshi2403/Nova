@@ -14,6 +14,10 @@ struct SettingsFile {
     /// When the reviewer stage runs (CC-18); the highest-precedence file wins.
     #[serde(default)]
     review: Option<crate::review::ReviewMode>,
+    /// How many chat subagents may run at once (1..=32); the highest-precedence file
+    /// wins. Lower it when a provider rate-limits parallel requests.
+    #[serde(default)]
+    max_parallel_agents: Option<usize>,
 }
 
 /// Everything the authority reads from the settings layers.
@@ -22,6 +26,8 @@ pub struct LoadedSettings {
     pub permissions: PermissionSettings,
     pub hooks: harness_core::hooks::HooksConfig,
     pub review: crate::review::ReviewMode,
+    /// Chat subagents that may run at once.
+    pub max_parallel_agents: usize,
     /// Parts of `.claude` files Nova could not use.
     pub warnings: Vec<String>,
 }
@@ -82,6 +88,7 @@ fn load_layers(
     let mut settings = PermissionSettings::default();
     let mut hooks = harness_core::hooks::HooksConfig::new();
     let mut review = None;
+    let mut max_parallel = None;
     let mut warnings = Vec::new();
     let mut layers: Vec<(std::path::PathBuf, bool, bool)> = Vec::new();
     if let Some(user) = user {
@@ -109,6 +116,15 @@ fn load_layers(
             let parsed: SettingsFile =
                 serde_json::from_slice(&bytes).map_err(|_| "invalid permission settings")?;
             review = parsed.review.or(review);
+            if let Some(n) = parsed.max_parallel_agents {
+                if !(1..=crate::subagents::MAX_CONCURRENT).contains(&n) {
+                    return Err(format!(
+                        "max_parallel_agents must be 1..={}",
+                        crate::subagents::MAX_CONCURRENT
+                    ));
+                }
+                max_parallel = Some(n);
+            }
             (parsed.permissions, parsed.hooks)
         };
         if project && !project_trusted {
@@ -137,6 +153,7 @@ fn load_layers(
         permissions: settings,
         hooks,
         review: review.unwrap_or_default(),
+        max_parallel_agents: max_parallel.unwrap_or(crate::subagents::MAX_CONCURRENT),
         warnings,
     })
 }

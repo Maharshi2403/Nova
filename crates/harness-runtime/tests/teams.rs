@@ -18,9 +18,9 @@ fn the_builtin_dev_team_loads() {
     let dev = teams.iter().find(|t| t.name == "dev").unwrap();
     assert_eq!(dev.source, "built-in");
     assert_eq!(dev.checker, Checker::Tests);
-    let roles: Vec<&str> = dev.roles.iter().map(|r| r.name.as_str()).collect();
-    assert_eq!(roles, ["test-writer", "security-reviewer"]);
+    assert!(dev.roles.is_empty(), "built-in roles are shared");
     assert!(dev.prompt.contains("software development team"));
+    assert!(dev.prompt.contains("team loop"));
     assert!(dev.keywords.contains(&"bug".to_owned()));
 }
 
@@ -116,9 +116,12 @@ fn the_builtin_research_team_has_its_roles_and_checker() {
     let dir = tempfile::tempdir().unwrap();
     let research = teams::find("research", dir.path(), None).unwrap();
     assert_eq!(research.checker, Checker::Citations);
-    let roles: Vec<&str> = research.roles.iter().map(|r| r.name.as_str()).collect();
-    assert_eq!(roles, ["searcher", "critic"]);
-    assert!(research.roles[0].tools.contains(&"WebSearch".to_owned()));
+    let roles: Vec<String> = teams::spawnable_roles(&research)
+        .into_iter()
+        .map(|r| r.name)
+        .collect();
+    assert!(roles.contains(&"searcher".to_owned()));
+    assert!(roles.contains(&"critic".to_owned()));
     assert_eq!(
         route(
             "Research the latest vector databases and compare them",
@@ -137,7 +140,11 @@ fn the_builtin_explain_team_reads_the_learning_profile() {
     let explain = teams::find("explain", dir.path(), None).unwrap();
     assert_eq!(explain.profile, [Section::About, Section::Learning]);
     assert_eq!(explain.checker, Checker::Citations);
-    assert_eq!(explain.roles[0].name, "searcher");
+    assert!(
+        teams::spawnable_roles(&explain)
+            .iter()
+            .any(|r| r.name == "searcher")
+    );
     assert!(explain.prompt.contains("check questions"));
     let (all, _) = teams::load(dir.path(), None);
     assert_eq!(
@@ -165,4 +172,60 @@ fn explain_and_research_teams_can_save_files() {
         assert!(tools.iter().any(|t| t == "Write"), "{name}: {tools:?}");
         assert!(team.prompt.contains("create the file with Write"), "{name}");
     }
+}
+
+#[test]
+fn every_team_can_start_every_shared_role() {
+    let dir = tempfile::tempdir().unwrap();
+    let shared: Vec<String> = teams::shared_roles().into_iter().map(|r| r.name).collect();
+    assert_eq!(
+        shared,
+        [
+            "architect",
+            "implementer",
+            "test-writer",
+            "security-reviewer",
+            "searcher",
+            "critic",
+            "experimenter"
+        ]
+    );
+    let (all, warnings) = teams::load(dir.path(), None);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    for team in &all {
+        let names: Vec<String> = teams::spawnable_roles(team)
+            .into_iter()
+            .map(|r| r.name)
+            .collect();
+        assert_eq!(names, shared, "team {}", team.name);
+    }
+    let role = |name: &str| {
+        teams::shared_roles()
+            .into_iter()
+            .find(|r| r.name == name)
+            .unwrap()
+    };
+    // Who may edit, and who reads the web.
+    assert!(!role("implementer").read_only);
+    assert!(role("implementer").tools.contains(&"WebSearch".to_owned()));
+    assert!(role("security-reviewer").read_only);
+    assert!(role("searcher").read_only);
+    assert!(!role("experimenter").read_only);
+}
+
+#[test]
+fn a_team_role_replaces_the_shared_role_of_the_same_name() {
+    let dir = tempfile::tempdir().unwrap();
+    write_team(dir.path(), "study", "description: Study\n", "Teach.");
+    std::fs::write(
+        dir.path().join(".nova/teams/study/agents/searcher.md"),
+        "---\nname: searcher\ndescription: Our own searcher\ntools: WebFetch\n---\nSearch.\n",
+    )
+    .unwrap();
+    let study = teams::find("study", dir.path(), None).unwrap();
+    let roles = teams::spawnable_roles(&study);
+    let searchers: Vec<_> = roles.iter().filter(|r| r.name == "searcher").collect();
+    assert_eq!(searchers.len(), 1);
+    assert_eq!(searchers[0].description, "Our own searcher");
+    assert_eq!(roles.len(), teams::shared_roles().len());
 }

@@ -213,6 +213,24 @@ pub fn set_review(path: &Path, review: ReviewMode) -> Result<(), String> {
     })
 }
 
+/// Save how many subagents may run at once; `None` restores the default.
+pub fn set_parallel(path: &Path, n: Option<usize>) -> Result<(), String> {
+    edit(path, |map| match n {
+        Some(n) => {
+            map.insert("max_parallel_agents".into(), n.into());
+        }
+        None => {
+            map.remove("max_parallel_agents");
+        }
+    })
+}
+
+fn parallel_of(map: &Map<String, Value>) -> Option<usize> {
+    map.get("max_parallel_agents")
+        .and_then(Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok())
+}
+
 fn mode_of(map: &Map<String, Value>) -> Option<PermissionMode> {
     map.get("permissions")
         .and_then(|p| p.get("mode"))
@@ -304,6 +322,13 @@ impl Menu<'_> {
             .unwrap_or((ReviewMode::default(), None))
     }
 
+    fn saved_parallel(&self) -> (usize, Option<Scope>) {
+        [Scope::Local, Scope::Project, Scope::User]
+            .into_iter()
+            .find_map(|s| Some((parallel_of(&self.file(s).ok()?)?, Some(s))))
+            .unwrap_or((harness_runtime::subagents::MAX_CONCURRENT, None))
+    }
+
     fn all_rules(&self, list: List) -> Vec<(String, Scope)> {
         Scope::ALL
             .into_iter()
@@ -330,6 +355,11 @@ impl Menu<'_> {
                     .and_then(|v| v.as_str().map(str::to_owned))
                     .unwrap_or_default(),
                 review_scope.map_or(" (default)".into(), |s| format!(" ({})", s.label()))
+            );
+            let (parallel, parallel_scope) = self.saved_parallel();
+            let parallel = format!(
+                "{parallel} at once{}",
+                parallel_scope.map_or(" (default)".into(), |s| format!(" ({})", s.label()))
             );
             let store = ProviderStore::new(self.data_dir);
             let settings = store.load().unwrap_or_default();
@@ -363,6 +393,7 @@ impl Menu<'_> {
                 format!("Ask rules            {}", count(List::Ask)),
                 format!("Deny rules           {}", count(List::Deny)),
                 format!("Code review          {review}"),
+                format!("Parallel agents      {parallel}"),
                 format!("Default model        {model}"),
                 format!("Web search           {search}"),
                 format!("Worker Python        {python}"),
@@ -383,13 +414,14 @@ impl Menu<'_> {
                 2 => self.rules(List::Ask),
                 3 => self.rules(List::Deny),
                 4 => self.review(),
-                5 => crate::model_picker::pick_default_with(self.keys, self.data_dir).map(|m| {
+                5 => self.parallel(),
+                6 => crate::model_picker::pick_default_with(self.keys, self.data_dir).map(|m| {
                     println!("{m}");
                     self.changes.reload = true;
                 }),
-                6 => self.search(),
-                7 => self.python(),
-                8 => self.trust(),
+                7 => self.search(),
+                8 => self.python(),
+                9 => self.trust(),
                 _ => return Ok(()),
             };
             if let Err(e) = outcome {
@@ -546,6 +578,41 @@ impl Menu<'_> {
         println!(
             "Saved code review: {}",
             choices[i].1.split_whitespace().next().unwrap_or("")
+        );
+        Ok(())
+    }
+
+    fn parallel(&mut self) -> Result<(), String> {
+        let max = harness_runtime::subagents::MAX_CONCURRENT;
+        let choices: Vec<Option<usize>> = [None, Some(1), Some(2), Some(4), Some(8), Some(16)]
+            .into_iter()
+            .chain([Some(max)])
+            .collect();
+        let options: Vec<String> = choices
+            .iter()
+            .map(|c| match c {
+                None => format!("default ({max})"),
+                Some(1) => "1        one at a time".to_owned(),
+                Some(n) => format!("{n}"),
+            })
+            .collect();
+        let Some(i) = ask(
+            self.keys,
+            &[
+                "Parallel agents: how many subagents may run at once".to_owned(),
+                "Lower it if your provider rate-limits parallel requests.".to_owned(),
+            ],
+            &options,
+        ) else {
+            return Ok(());
+        };
+        let Some(scope) = self.pick_scope("Save where?") else {
+            return Ok(());
+        };
+        self.save(scope, |path| set_parallel(path, choices[i]))?;
+        println!(
+            "Saved parallel agents: {}",
+            choices[i].map_or(format!("default ({max})"), |n| n.to_string())
         );
         Ok(())
     }
@@ -750,6 +817,25 @@ mod tests {
         assert_eq!(loaded.review, ReviewMode::Off);
         set_mode(&path, None).unwrap();
         assert_eq!(mode_of(&read_file(&path).unwrap()), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn parallel_agents_round_trip_and_are_bounded() {
+        let dir = temp();
+        let path = Scope::Local.path(&dir, &dir);
+        let load = || harness_runtime::permissions::load_all_settings(None, &dir);
+        assert_eq!(
+            load().unwrap().max_parallel_agents,
+            harness_runtime::subagents::MAX_CONCURRENT
+        );
+        set_parallel(&path, Some(4)).unwrap();
+        assert_eq!(parallel_of(&read_file(&path).unwrap()), Some(4));
+        assert_eq!(load().unwrap().max_parallel_agents, 4);
+        set_parallel(&path, Some(0)).unwrap();
+        assert!(load().unwrap_err().contains("max_parallel_agents"));
+        set_parallel(&path, None).unwrap();
+        assert_eq!(parallel_of(&read_file(&path).unwrap()), None);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

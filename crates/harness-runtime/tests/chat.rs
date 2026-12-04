@@ -2083,3 +2083,290 @@ async fn browser_search_without_ego_lite_is_off_with_a_warning() {
             .any(|w| w.contains("Ego Lite, which is not installed"))
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_lead_sees_every_agent_it_can_start() {
+    let (port, seen) = fake(vec![(say("ok"), 0)]).await;
+    let f = fixture(port, "NOVA_CHAT_KEY_CATALOG").await;
+    for team in ["dev", "research"] {
+        let mut opts = options(&f, true, None);
+        opts.team = Some(team.into());
+        let mut session = ChatSession::open(opts, None).unwrap();
+        session
+            .send("hi", &mut Ui::default(), idle())
+            .await
+            .unwrap();
+        let system = system_of(seen.lock().unwrap().last().unwrap());
+        assert!(
+            system.contains("Agents you can start with Task"),
+            "{system}"
+        );
+        for role in [
+            "explore",
+            "debugger",
+            "architect",
+            "implementer",
+            "test-writer",
+            "security-reviewer",
+            "searcher",
+            "critic",
+            "experimenter",
+        ] {
+            assert!(
+                system.contains(&format!("- {role}: ")),
+                "{team} lacks {role}"
+            );
+        }
+        assert!(system.contains("Up to 32 run at once"), "{system}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_for_parallel_agents_reminds_the_lead_to_delegate() {
+    let (port, seen) = fake(vec![(say("ok"), 0), (say("ok"), 0)]).await;
+    let f = fixture(port, "NOVA_CHAT_KEY_PARALLEL_HINT").await;
+    let mut session = ChatSession::open(options(&f, true, None), None).unwrap();
+    session
+        .send(
+            "create a handover so multiple agents can work in parallel",
+            &mut Ui::default(),
+            idle(),
+        )
+        .await
+        .unwrap();
+    session
+        .send("thanks", &mut Ui::default(), idle())
+        .await
+        .unwrap();
+    let seen = seen.lock().unwrap();
+    let reminder = "The user asked for several agents or parallel work";
+    assert!(seen[0]["messages"].to_string().contains(reminder));
+    let last = seen[1]["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()
+        .to_string();
+    assert!(
+        !last.contains(reminder),
+        "only on the message that asked: {last}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn parallel_writers_can_work_in_a_repository_inside_the_session_folder() {
+    let task = |file: &str, dir: Option<&str>| {
+        let mut input = json!({"description":format!("create {file}"),
+            "prompt":format!("Create {file}"),"subagent_type":"implementer"});
+        if let Some(dir) = dir {
+            input["directory"] = dir.into();
+        }
+        ("Task", input)
+    };
+    let (port, seen) = fake_routed(vec![
+        (
+            "build it",
+            vec![
+                calls(&[task("one.txt", Some("proj")), task("two.txt", Some("proj"))]),
+                {
+                    // Tool-call ids must differ from the first batch's.
+                    let mut second = calls(&[task("three.txt", None), task("four.txt", None)]);
+                    for (i, call) in second["choices"][0]["message"]["tool_calls"]
+                        .as_array_mut()
+                        .unwrap()
+                        .iter_mut()
+                        .enumerate()
+                    {
+                        call["id"] = format!("n{i}").into();
+                    }
+                    second
+                },
+                say("Built."),
+            ],
+        ),
+        ("Create one.txt", writer("one.txt", "1\n")),
+        ("Create two.txt", writer("two.txt", "2\n")),
+        ("Create three.txt", writer("three.txt", "3\n")),
+        ("Create four.txt", writer("four.txt", "4\n")),
+    ])
+    .await;
+    let f = fixture(port, "NOVA_CHAT_KEY_PARALLEL_SUBDIR").await;
+    // The session runs in a plain folder; the project is a new repository inside it.
+    let home = f.data.parent().unwrap().join("home");
+    std::fs::create_dir(&home).unwrap();
+    std::fs::rename(&f.repo, home.join("proj")).unwrap();
+    let mut opts = options(&f, true, Some("acceptEdits"));
+    opts.root = home.canonicalize().unwrap();
+    let mut session = ChatSession::open(opts, None).unwrap();
+    let reply = session
+        .send("build it", &mut Ui::default(), idle())
+        .await
+        .unwrap();
+    assert_eq!(reply.text, "Built.");
+    let proj = home.join("proj");
+    assert_eq!(
+        std::fs::read_to_string(proj.join("one.txt")).unwrap(),
+        "1\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(proj.join("two.txt")).unwrap(),
+        "2\n"
+    );
+    // Without directory the writers could not edit, and the lead is told why.
+    assert!(!home.join("three.txt").exists());
+    let last = seen.lock().unwrap().last().unwrap()["messages"].to_string();
+    assert_eq!(last.matches("applied to the checkout").count(), 2, "{last}");
+    assert_eq!(
+        last.matches("ran read-only and changed no files").count(),
+        2
+    );
+    assert!(last.contains("Pass directory"), "{last}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_directory_must_stay_inside_the_session_folder() {
+    let (port, seen) = fake(vec![
+        (
+            call(
+                "Task",
+                json!({"description":"x","prompt":"y","subagent_type":"explore",
+                    "directory":"../elsewhere"}),
+            ),
+            0,
+        ),
+        (say("ok"), 0),
+    ])
+    .await;
+    let f = fixture(port, "NOVA_CHAT_KEY_TASK_DIR_ESCAPE").await;
+    std::fs::create_dir(f.repo.parent().unwrap().join("elsewhere")).unwrap();
+    let mut session = ChatSession::open(options(&f, true, None), None).unwrap();
+    session
+        .send("go", &mut Ui::default(), idle())
+        .await
+        .unwrap();
+    let result = seen.lock().unwrap()[1]["messages"].to_string();
+    assert!(result.contains("is outside"), "{result}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_to_several_files_is_sent_back_for_a_review() {
+    let write = |f: &str| call("Write", json!({"file_path":f,"content":"x = 1\n"}));
+    let (port, seen) = fake(vec![
+        (write("a.py"), 0),
+        (write("b.py"), 0),
+        (write("c.py"), 0),
+        (call("Bash", json!({"command":"test -f a.py"})), 0),
+        (say("done"), 0),
+        (say("Tests pass; this was not reviewed."), 0),
+    ])
+    .await;
+    let f = fixture(port, "NOVA_CHAT_KEY_REVIEW_CHECK").await;
+    let mut opts = options(&f, true, Some("trusted"));
+    opts.team = Some("dev".into());
+    let mut session = ChatSession::open(opts, None).unwrap();
+    let reply = session
+        .send("add three modules", &mut Ui::default(), idle())
+        .await
+        .unwrap();
+    assert_eq!(reply.text, "Tests pass; this was not reviewed.");
+    let seen = seen.lock().unwrap();
+    let feedback = seen[5]["messages"].to_string();
+    assert!(
+        feedback.contains("no reviewer checked the change")
+            && feedback.contains("a.py, b.py, c.py"),
+        "{feedback}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn asking_for_parallel_agents_makes_the_lead_a_coordinator() {
+    let read = |f: &str| call("Read", json!({"file_path": f}));
+    let (port, seen) = fake(vec![
+        (read("f1.txt"), 0),
+        (read("f2.txt"), 0),
+        (read("f3.txt"), 0),
+        (read("f4.txt"), 0),
+        (read("f5.txt"), 0),
+        (read("f6.txt"), 0),
+        (say("planned"), 0),
+        (say("still coordinating"), 0),
+    ])
+    .await;
+    let f = fixture(port, "NOVA_CHAT_KEY_COORDINATOR").await;
+    for n in 1..=6 {
+        std::fs::write(f.repo.join(format!("f{n}.txt")), format!("{n}\n")).unwrap();
+    }
+    let mut session = ChatSession::open(options(&f, true, Some("trusted")), None).unwrap();
+    session
+        .send(
+            "improve this using multiple agents in parallel",
+            &mut Ui::default(),
+            idle(),
+        )
+        .await
+        .unwrap();
+    assert!(session.coordinator);
+    // A follow-up without the words keeps the lead coordinating.
+    session
+        .send("continue", &mut Ui::default(), idle())
+        .await
+        .unwrap();
+    let seen = seen.lock().unwrap();
+    for request in [&seen[0], &seen[7]] {
+        let tools = tool_names_of(request);
+        assert!(tools.contains(&"Task".to_owned()), "{tools:?}");
+        assert!(
+            !tools
+                .iter()
+                .any(|t| matches!(t.as_str(), "Edit" | "Write" | "MultiEdit")),
+            "{tools:?}"
+        );
+        assert!(request["messages"].to_string().contains("Coordinator mode"));
+    }
+    // Five reads are fine; the sixth file is refused until a subagent is started.
+    let last = seen[6]["messages"].to_string();
+    assert!(
+        last.contains("coordinator_mode: you have read 5 files"),
+        "{last}"
+    );
+    // And the worker reminds the lead mid-turn to delegate.
+    assert!(last.contains("without starting a subagent"), "{last}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lead_without_the_request_keeps_its_edit_tools() {
+    let (port, seen) = fake(vec![(say("ok"), 0)]).await;
+    let f = fixture(port, "NOVA_CHAT_KEY_NOT_COORDINATOR").await;
+    let mut session = ChatSession::open(options(&f, true, None), None).unwrap();
+    session
+        .send("fix the typo in README.md", &mut Ui::default(), idle())
+        .await
+        .unwrap();
+    assert!(!session.coordinator);
+    let tools = tool_names_of(&seen.lock().unwrap()[0]);
+    assert!(tools.contains(&"Edit".to_owned()), "{tools:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repository_named_in_the_message_is_pointed_out() {
+    let (port, seen) = fake(vec![(say("ok"), 0)]).await;
+    let f = fixture(port, "NOVA_CHAT_KEY_REPO_HINT").await;
+    let home = f.data.parent().unwrap().join("home");
+    std::fs::create_dir(&home).unwrap();
+    std::fs::rename(&f.repo, home.join("order-book")).unwrap();
+    std::fs::create_dir_all(home.join("unrelated/.git")).unwrap();
+    let mut opts = options(&f, true, None);
+    opts.root = home.canonicalize().unwrap();
+    let mut session = ChatSession::open(opts, None).unwrap();
+    session
+        .send("improve this order book", &mut Ui::default(), idle())
+        .await
+        .unwrap();
+    let first = seen.lock().unwrap()[0]["messages"].to_string();
+    assert!(
+        first.contains("The project is the git repository")
+            && first.contains("directory: \\\"order-book\\\""),
+        "{first}"
+    );
+    assert!(!first.contains("directory: \\\"unrelated"), "{first}");
+}

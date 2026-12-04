@@ -835,6 +835,9 @@ impl Broker {
             description: String,
             prompt: String,
             subagent_type: String,
+            /// Chat only: a task's subagents always work in the task's worktree.
+            #[serde(default)]
+            directory: Option<String>,
         }
         #[derive(serde::Deserialize)]
         #[serde(deny_unknown_fields)]
@@ -860,6 +863,13 @@ impl Broker {
                 "invalid_arguments: 1..={} tasks per call",
                 subagents::MAX_BATCH
             ));
+        }
+        if args.tasks.iter().any(|t| t.directory.is_some()) {
+            return fail(
+                "invalid_arguments: directory is not available here; subagents work in this \
+                 task's worktree"
+                    .into(),
+            );
         }
         let mut defs = Vec::with_capacity(count);
         for spec in &args.tasks {

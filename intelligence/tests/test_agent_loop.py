@@ -559,7 +559,14 @@ def test_parallel_task_calls_are_one_rust_batch_in_order() -> None:
         [
             call("t1", "Task", description="one", prompt="Find A.", subagent_type="explore"),
             call("g1", "Glob", pattern="*.py"),
-            call("t2", "Task", description="two", prompt="Find B.", subagent_type="explore"),
+            call(
+                "t2",
+                "Task",
+                description="two",
+                prompt="Find B.",
+                subagent_type="explore",
+                directory="proj",
+            ),
             call("t3", "Task", description="bad", prompt=""),
         ],
         [text("Done.")],
@@ -568,6 +575,9 @@ def test_parallel_task_calls_are_one_rust_batch_in_order() -> None:
     run(broker, extra_tools=("agent.spawn",))
     spawns = [args for name, args in broker.broker_calls if name == "agent.spawn"]
     assert len(spawns) == 1 and [t["description"] for t in spawns[0]["tasks"]] == ["one", "two"]
+    # The working folder is sent only when the model gives one.
+    assert "directory" not in spawns[0]["tasks"][0]
+    assert spawns[0]["tasks"][1]["directory"] == "proj"
     results = results_of(broker.user_messages()[1])
     assert [r.tool_use_id for r in results] == ["t1", "g1", "t2", "t3"]
     assert "report for one" in results[0].content and "report for two" in results[2].content

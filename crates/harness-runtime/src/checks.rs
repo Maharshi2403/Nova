@@ -26,6 +26,127 @@ pub enum Activity {
     },
     /// A web search or page fetch.
     Web { url: String },
+    /// A subagent the lead started.
+    Spawn { agent_type: String },
+}
+
+/// Whether a user message asks for several agents or parallel work.
+pub fn wants_parallel(message: &str) -> bool {
+    let lower = message.to_lowercase();
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric() && c != '-')
+        .filter(|w| !w.is_empty())
+        .collect();
+    let agents = words.iter().any(|w| {
+        ["agent", "subagent", "sub-agent"]
+            .iter()
+            .any(|a| w.starts_with(a))
+            || *w == "agend"
+    });
+    // "parallel", and misspellings such as "paralles" or "parallely".
+    let parallel = words
+        .iter()
+        .any(|w| w.starts_with("parall") || w.starts_with("concurren"));
+    agents
+        && (parallel
+            || words
+                .iter()
+                .any(|w| ["multiple", "several", "many", "team"].contains(w)))
+}
+
+/// What Nova tells the lead when the user asked for parallel agents.
+pub const PARALLEL_REMINDER: &str = "The user asked for several agents or parallel work. \
+    Split the work into independent parts and start them as subagents with Task, one call \
+    each in a single response, so they run at the same time. Do only the coordination, \
+    merging and final checks yourself.";
+
+/// Files a coordinating lead may read itself before it has started a subagent.
+pub const COORDINATOR_READS: usize = 5;
+
+/// What Nova tells a lead in coordinator mode.
+pub const COORDINATOR_REMINDER: &str = "Coordinator mode: the user asked for parallel \
+    agents, so in this session you coordinate and do not edit files yourself (Edit and \
+    Write are not available to you). Map the code with explore subagents, have an \
+    architect plan the work, and give every change to implementer, test-writer, debugger \
+    or general subagents, several at once in one response. You can still read a few \
+    files, run tests and git commands, and check the merged result.";
+
+/// Git repositories directly inside `root` whose folder name the message mentions
+/// (`limit-order-book` matches "limit order book"). Empty when `root` is one itself.
+pub fn mentioned_repositories(root: &std::path::Path, message: &str) -> Vec<std::path::PathBuf> {
+    if root.join(".git").exists() {
+        return Vec::new();
+    }
+    let words = |text: &str| {
+        let words: Vec<String> = text
+            .to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(str::to_owned)
+            .collect();
+        format!(" {} ", words.join(" "))
+    };
+    let message = words(message);
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut found: Vec<std::path::PathBuf> = entries
+        .flatten()
+        .take(500)
+        .map(|e| e.path())
+        .filter(|p| p.join(".git").exists())
+        .filter(|p| {
+            let name = p.file_name().map(|n| n.to_string_lossy().into_owned());
+            name.is_some_and(|n| {
+                let n = words(&n);
+                n.trim().len() >= 3 && message.contains(&n)
+            })
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+/// Edited non-prose files from which a review is expected.
+pub const REVIEW_AFTER_FILES: usize = 3;
+
+/// `review` (teams that check tests): a change to [`REVIEW_AFTER_FILES`] or more files
+/// needs a reviewer or security-reviewer started after its last edit, unless the
+/// answer says plainly that it was not reviewed.
+pub fn review(activity: &[Activity], answer: &str) -> Verdict {
+    let Some(last_edit) = activity
+        .iter()
+        .rposition(|a| matches!(a, Activity::Edit { path } if !is_prose(path)))
+    else {
+        return Verdict::Pass;
+    };
+    let mut edited: Vec<&str> = activity
+        .iter()
+        .filter_map(|a| match a {
+            Activity::Edit { path } if !is_prose(path) => Some(path.as_str()),
+            _ => None,
+        })
+        .collect();
+    edited.sort_unstable();
+    edited.dedup();
+    if edited.len() < REVIEW_AFTER_FILES || answer.to_lowercase().contains("not reviewed") {
+        return Verdict::Pass;
+    }
+    let reviewed = activity[last_edit..].iter().any(|a| {
+        matches!(a, Activity::Spawn { agent_type }
+            if agent_type == "reviewer" || agent_type == "security-reviewer")
+    });
+    if reviewed {
+        return Verdict::Pass;
+    }
+    Verdict::Fail(format!(
+        "you changed {} files ({}) and no reviewer checked the change after the last edit. \
+         Start a reviewer subagent with the diff (and a security-reviewer if the change is \
+         security-sensitive), fix what it finds, and run the tests again. If a review is \
+         not possible here, say plainly that the change was not reviewed.",
+        edited.len(),
+        edited.join(", ")
+    ))
 }
 
 /// Words that mark a command as a test, build or check run.

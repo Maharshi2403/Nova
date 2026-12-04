@@ -101,6 +101,10 @@ pub(super) async fn spawn(
         description: String,
         prompt: String,
         subagent_type: String,
+        /// A folder inside the session root to work in, such as a repository the
+        /// lead created there.
+        #[serde(default)]
+        directory: Option<String>,
     }
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -122,10 +126,10 @@ pub(super) async fn spawn(
         if spec.prompt.trim().is_empty() || spec.prompt.len() > 32 * 1024 {
             return deny("invalid_arguments: prompt must be 1..=32 KiB");
         }
-        match subagents::resolve(&spec.subagent_type, &session.agents) {
+        match subagents::resolve_for_chat(&spec.subagent_type, &session.agents) {
             Some(def) => defs.push(def),
             None => {
-                let mut names: Vec<String> = ["general", "explore", "reviewer", "debugger"]
+                let mut names: Vec<String> = subagents::BUILTIN_TYPES
                     .iter()
                     .map(|n| (*n).to_owned())
                     .collect();
@@ -138,19 +142,42 @@ pub(super) async fn spawn(
             }
         }
     }
+    let mut bases = Vec::with_capacity(count);
+    for spec in &args.tasks {
+        match spec.directory.as_deref() {
+            None => bases.push(session.root.clone()),
+            Some(dir) => match work_directory(&session.root, dir) {
+                Ok(path) => bases.push(path),
+                Err(reason) => return deny(reason),
+            },
+        }
+    }
     // Several children in one batch would edit the same checkout, so parallel writers
     // each get their own git worktree, merged back when the batch ends. Outside a git
     // repository top, parallel children stay read-only.
     let concurrent = count > 1;
     let planning = session.mode == PermissionMode::Plan;
     let wants_write = |def: &AgentDefinition| !def.read_only && !planning;
+    let mut writer_bases = defs
+        .iter()
+        .zip(&bases)
+        .filter(|(def, _)| wants_write(def))
+        .map(|(_, base)| base);
+    let writer_base = writer_bases.next().cloned();
+    if concurrent && writer_bases.any(|b| Some(b) != writer_base.as_ref()) {
+        return deny(
+            "invalid_arguments: subagents that edit in one parallel batch must share one \
+             directory",
+        );
+    }
+    let writer_base = writer_base.unwrap_or_else(|| session.root.clone());
     let snapshot = if concurrent && defs.iter().any(&wants_write) {
         let dir = session.data_dir.join("worktrees").join(format!(
             "chat-{}-{}",
             session.id.chars().take(8).collect::<String>(),
             session.spawned
         ));
-        match crate::chat_worktrees::Snapshot::take(&session.root, &dir, &session.id).await {
+        match crate::chat_worktrees::Snapshot::take(&writer_base, &dir, &session.id).await {
             Ok(snapshot) => snapshot,
             Err(e) => {
                 ui.subagent("Task", &format!("parallel edits unavailable: {e}"));
@@ -160,9 +187,22 @@ pub(super) async fn spawn(
     } else {
         None
     };
+    // Tell the lead why its writers could not edit, so it can fix the call.
+    let downgrade =
+        (concurrent && snapshot.is_none() && defs.iter().any(&wants_write)).then(|| {
+            format!(
+                "[Nova: this subagent ran read-only and changed no files: parallel edits need \
+             their directory to be the top of a git repository, and {} is not. Pass \
+             directory (the repository folder inside {}), or start editing subagents one \
+             at a time.]",
+                writer_base.display(),
+                session.root.display()
+            )
+        });
+    let mut downgraded = Vec::with_capacity(count);
     let mut prepared = Vec::with_capacity(count);
     let mut lanes: Vec<Option<crate::chat_worktrees::Lane>> = Vec::with_capacity(count);
-    for (spec, def) in args.tasks.into_iter().zip(defs) {
+    for ((spec, def), base) in args.tasks.into_iter().zip(defs).zip(bases) {
         session.spawned += 1;
         let index = session.spawned;
         let label = format!("{}#{index}", def.name);
@@ -177,9 +217,8 @@ pub(super) async fn spawn(
             _ => None,
         };
         let writes = wants_write(&def) && (!concurrent || lane.is_some());
-        let root = lane
-            .as_ref()
-            .map_or_else(|| session.root.clone(), |l| l.path.clone());
+        downgraded.push(wants_write(&def) && !writes);
+        let root = lane.as_ref().map_or(base, |l| l.path.clone());
         match prepare(
             session,
             &def,
@@ -190,6 +229,9 @@ pub(super) async fn spawn(
             spec.prompt,
         ) {
             Ok(mut child) => {
+                session.activity.push(crate::checks::Activity::Spawn {
+                    agent_type: child.agent_type.clone(),
+                });
                 child.live.set_delta_sink(ui.agent_delta_sink(&child.label));
                 ui.agent_event(&AgentEvent::Spawned {
                     id: child.label.clone(),
@@ -215,6 +257,7 @@ pub(super) async fn spawn(
             }
         }
     }
+    let max_parallel = session.max_parallel.max(1);
     let python = session.python.clone();
     let project_memory = session.project_memory.clone();
     let hooks = session.hooks.clone();
@@ -234,7 +277,7 @@ pub(super) async fn spawn(
         session: &mut *session,
         ui: &mut *ui,
     });
-    let slots = Semaphore::new(subagents::MAX_CONCURRENT);
+    let slots = Semaphore::new(max_parallel);
     let reports = {
         let futures: Vec<Pin<Box<dyn Future<Output = Report> + '_>>> = prepared
             .into_iter()
@@ -305,7 +348,7 @@ pub(super) async fn spawn(
         snapshot.finish().await;
     }
     let mut results = Vec::with_capacity(reports.len());
-    for (report, merge) in reports.into_iter().zip(merges) {
+    for ((report, merge), downgraded) in reports.into_iter().zip(merges).zip(downgraded) {
         let (ok, mut text) = match &report.outcome {
             Ok(text) => (true, text.clone()),
             Err(reason) => (
@@ -331,6 +374,10 @@ pub(super) async fn spawn(
             text.push_str(&format!(
                 "\n[Nova: this subagent worked in its own worktree; {merge}]"
             ));
+        }
+        if let (true, Some(note)) = (downgraded, &downgrade) {
+            text.push('\n');
+            text.push_str(note);
         }
         let hook = session
             .run_hook(
@@ -366,6 +413,21 @@ pub(super) async fn spawn(
         result: Some(json!({ "results": results })),
         error: None,
     }
+}
+
+/// The folder a subagent works in: `dir` (relative to the session root, or absolute)
+/// must be an existing directory inside it.
+fn work_directory(root: &Path, dir: &str) -> Result<PathBuf, String> {
+    let bad = |why: &str| format!("invalid_arguments: directory {dir:?} {why}");
+    let real_root = std::fs::canonicalize(root).map_err(|e| bad(&e.to_string()))?;
+    let path = std::fs::canonicalize(root.join(dir)).map_err(|_| bad("does not exist"))?;
+    if !path.is_dir() {
+        return Err(bad("is not a folder"));
+    }
+    if !path.starts_with(&real_root) {
+        return Err(bad(&format!("is outside {}", root.display())));
+    }
+    Ok(path)
 }
 
 /// Build one child: model for its tier, its task limits, tool grants and brokers.

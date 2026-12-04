@@ -191,6 +191,7 @@ class TaskInput(_Input):
     description: str = Field(min_length=1, max_length=200)
     prompt: str = Field(min_length=1, max_length=32_000)
     subagent_type: str = Field(default="general", min_length=1, max_length=64)
+    directory: str | None = Field(default=None, min_length=1, max_length=1024)
 
 
 class TodoWriteInput(_Input):
@@ -379,13 +380,16 @@ SPECS: dict[str, tuple[str, type[_Input], str]] = {
         "search; use it for broad searches across many files so their contents stay out "
         "of your context), reviewer (read-only review returning a VERDICT line), debugger "
         "(finds and fixes the root cause of a failure), general (any other side task), or "
-        "a project-defined type. Give a short description and a complete, specific prompt: "
+        "a team role listed in your instructions (architect, implementer, test-writer, "
+        "searcher, critic and others). Give a short description and a complete, specific prompt: "
         "the subagent cannot see your conversation. Several Task calls in one response run "
         "in parallel (up to 32). In a git repository, parallel subagents that edit each work "
         "in their own worktree and Nova merges their changes back afterwards; give them "
         "disjoint files, because a change that conflicts with another is kept on a branch "
-        "instead. Do not use it for a single file read or a known path: use Read, Glob or "
-        "Grep directly.",
+        "instead. directory (optional) is the folder to work in, inside the working "
+        "directory, such as a repository you created there; parallel editors need it to be "
+        "a repository's top folder. Do not use it for a single file read or a known path: "
+        "use Read, Glob or Grep directly.",
     ),
     "ExitPlanMode": (
         "plan.exit",
@@ -732,7 +736,7 @@ async def run_tasks(raws: list[dict[str, Any]], tool: Tool) -> list[ToolOutcome]
             )
             continue
         try:
-            valid.append(TaskInput.model_validate(raw).model_dump())
+            valid.append(TaskInput.model_validate(raw).model_dump(exclude_none=True))
             outcomes.append(None)
         except ValidationError as exc:
             problems = "; ".join(
